@@ -126,15 +126,17 @@ pub(crate) fn short_cwd(cwd: &str) -> String {
 
 /// Start the watcher. Spawns the actor (canonical-map owner) and the poll thread
 /// that feeds it, and returns a sender the hook IPC layer uses to push events
-/// into the same actor. Returns immediately.
-pub fn start<R: Runtime>(app: AppHandle<R>) -> WatcherTx {
+/// into the same actor. The `registry` is the shared read-only mirror the actor
+/// refreshes on each emit, for commands to resolve sessions from. Returns
+/// immediately.
+pub fn start<R: Runtime>(app: AppHandle<R>, registry: crate::state::SessionRegistry) -> WatcherTx {
     let (tx, rx) = std::sync::mpsc::channel::<WatcherMsg>();
 
     // Actor: the single owner of the canonical session map. All transition
     // logging + frontend emits happen here, fed by both producers below.
     {
         let app = app.clone();
-        std::thread::spawn(move || actor::run(app, rx));
+        std::thread::spawn(move || actor::run(app, rx, registry));
     }
 
     // Poll thread: scan + liveness every cycle, then hand the alive set to the

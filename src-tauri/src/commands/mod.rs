@@ -8,3 +8,4 @@
 // the function, which a re-export would not carry.
 
 pub mod focus_window;
+pub mod get_sessions;

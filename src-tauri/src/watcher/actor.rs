@@ -16,6 +16,7 @@
 
 use super::{short_cwd, Activity, SessionSnapshot};
 use crate::logging;
+use crate::state::SessionRegistry;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use tauri::{AppHandle, Emitter, Runtime};
@@ -103,16 +104,16 @@ fn fuse_activity(
 }
 
 /// Run the actor loop. Returns only when every sender has dropped (app shutdown).
-pub fn run<R: Runtime>(app: AppHandle<R>, rx: Receiver<WatcherMsg>) {
+pub fn run<R: Runtime>(app: AppHandle<R>, rx: Receiver<WatcherMsg>, registry: SessionRegistry) {
     let mut sessions: HashMap<String, Fused> = HashMap::new();
     let mut pending: HashMap<String, PendingHook> = HashMap::new();
 
     while let Ok(msg) = rx.recv() {
         match msg {
             WatcherMsg::Poll(snapshots) => {
-                apply_poll(&app, &mut sessions, &mut pending, snapshots)
+                apply_poll(&app, &mut sessions, &mut pending, snapshots, &registry)
             }
-            WatcherMsg::Hook(sig) => apply_hook(&app, &mut sessions, &mut pending, sig),
+            WatcherMsg::Hook(sig) => apply_hook(&app, &mut sessions, &mut pending, sig, &registry),
         }
     }
     logging::log("watcher actor stopped (all producers dropped)");
@@ -125,6 +126,7 @@ fn apply_poll<R: Runtime>(
     sessions: &mut HashMap<String, Fused>,
     pending: &mut HashMap<String, PendingHook>,
     snapshots: Vec<SessionSnapshot>,
+    registry: &SessionRegistry,
 ) {
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -187,7 +189,7 @@ fn apply_poll<R: Runtime>(
         }
     }
 
-    emit(app, sessions);
+    emit(app, sessions, registry);
 }
 
 /// Apply one hook event. May flip activity immediately (no poll wait) and emit.
@@ -196,6 +198,7 @@ fn apply_hook<R: Runtime>(
     sessions: &mut HashMap<String, Fused>,
     pending: &mut HashMap<String, PendingHook>,
     sig: HookSignal,
+    registry: &SessionRegistry,
 ) {
     // SessionEnd: the session is wrapping up. Membership stays poll-driven (the
     // process can briefly outlive the hook), so we only clear the hook overlay
@@ -215,7 +218,7 @@ fn apply_hook<R: Runtime>(
             }
         }
         if changed {
-            emit(app, sessions);
+            emit(app, sessions, registry);
         }
         return;
     }
@@ -251,7 +254,7 @@ fn apply_hook<R: Runtime>(
         }
     }
     if changed {
-        emit(app, sessions);
+        emit(app, sessions, registry);
     }
 }
 
@@ -268,9 +271,17 @@ fn maybe_notify<R: Runtime>(
     }
 }
 
-fn emit<R: Runtime>(app: &AppHandle<R>, sessions: &HashMap<String, Fused>) {
-    let list: Vec<&SessionSnapshot> = sessions.values().map(|f| &f.snap).collect();
+fn emit<R: Runtime>(
+    app: &AppHandle<R>,
+    sessions: &HashMap<String, Fused>,
+    registry: &SessionRegistry,
+) {
+    // One owned list serves both consumers: the frontend event and the shared
+    // registry that commands resolve sessions from. The clone is cheap (a few
+    // entries per ~2.5s cycle).
+    let list: Vec<SessionSnapshot> = sessions.values().map(|f| f.snap.clone()).collect();
     let _ = app.emit("sessions-update", &list);
+    *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
 }
 
 fn log_started(f: &Fused) {

@@ -28,10 +28,9 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
 
   const focus = () => {
     if (!session.ide) return;
-    void invoke("focus_window", {
-      sessionId: session.session_id,
-      hwnd: session.ide.hwnd,
-    }).catch(() => {
+    // The backend resolves the live window from session_id (and verifies the
+    // handle still belongs to the IDE process), so we send only the id.
+    void invoke("focus_window", { sessionId: session.session_id }).catch(() => {
       // Phase 4 surfaces denial (e.g. elevated IDE) as a tooltip; swallow for now.
     });
   };

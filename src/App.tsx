@@ -8,6 +8,7 @@
 import { useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { SessionList } from "@/components/SessionList";
 import { useSessions } from "@/store/sessions";
 import type { Session } from "@/types";
@@ -22,6 +23,12 @@ function App() {
     // replace the store contents each time.
     const pending = listen<Session[]>("sessions-update", (e) => {
       setSessions(e.payload);
+    });
+    // Seed immediately so the panel isn't blank until the next poll emit (~2.5s).
+    // Subscribe first, then seed; skip the seed if a live event already arrived,
+    // so a slow seed can't overwrite fresher data.
+    void invoke<Session[]>("get_sessions").then((list) => {
+      if (!useSessions.getState().ready) setSessions(list);
     });
     return () => {
       void pending.then((unlisten) => unlisten());

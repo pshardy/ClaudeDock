@@ -9,6 +9,7 @@ mod hooks;
 mod ipc;
 mod logging;
 mod notify;
+mod state;
 mod watcher;
 mod win;
 
@@ -48,9 +49,12 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        // The frontend's only intent back to the backend (Phase 3): focus a
-        // session's IDE window by the HWND it already holds in the snapshot.
-        .invoke_handler(tauri::generate_handler![commands::focus_window::focus_window])
+        // Frontend → backend intents: focus a session's IDE window by id, and
+        // pull the current session list to seed the panel on open.
+        .invoke_handler(tauri::generate_handler![
+            commands::focus_window::focus_window,
+            commands::get_sessions::get_sessions
+        ])
         .setup(|app| {
             // Phase 1a detection layer: dual-sink logging + headless session watcher.
             let log_path = app
@@ -59,9 +63,13 @@ pub fn run() {
                 .unwrap_or_else(|_| std::path::PathBuf::from("."))
                 .join("debug.log");
             logging::init(log_path);
+            // Shared read-only mirror of the canonical session list. The actor
+            // refreshes it on every emit; commands resolve sessions from it.
+            let registry = state::new_registry();
+            app.manage(registry.clone());
             // The watcher returns the sender the hook layer pushes events into,
             // so both feed one actor that fuses poll + hook state per session.
-            let hook_tx = watcher::start(app.handle().clone());
+            let hook_tx = watcher::start(app.handle().clone(), registry);
             // Phase 1b: ingest hook events (replay buffered + listen on the pipe).
             ipc::start(app.handle().clone(), hook_tx);
             // Phase 1c: read-only check that the hooks are installed + current.
