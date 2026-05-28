@@ -1,0 +1,386 @@
+// Watcher actor: the single owner of the canonical session map.
+//
+// Two producers feed it over one channel:
+//   - the poll thread sends `Poll(snapshots)` every cycle (discovery + liveness
+//     + poll-derived activity); poll is authoritative for *membership*.
+//   - the hook IPC layer sends `Hook(signal)` the instant an event arrives; a
+//     hook is authoritative for *activity* on IDE-hosted sessions, which omit
+//     `status` and would otherwise read as Unknown forever.
+//
+// The actor fuses the two per session_id (freshest real signal wins; `Unknown`
+// is "no opinion"), logs every STARTED/CHANGE/ENDED transition, and emits the
+// fused list to the frontend. Centralizing all transition logic here means
+// exactly one place decides a session's state — no shared locks, no poll-vs-hook
+// race, and a hook can flip state immediately instead of waiting for the next
+// 2.5s poll (the push-latency the Phase 1 gate is about).
+
+use super::{short_cwd, Activity, SessionSnapshot};
+use crate::logging;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::Receiver;
+use tauri::{AppHandle, Emitter, Runtime};
+
+pub type WatcherTx = std::sync::mpsc::Sender<WatcherMsg>;
+
+/// Messages into the actor.
+pub enum WatcherMsg {
+    /// One poll cycle's worth of sessions whose process is confirmed alive.
+    Poll(Vec<SessionSnapshot>),
+    /// One hook event, distilled to what fusion needs.
+    Hook(HookSignal),
+}
+
+/// A hook event reduced to the fields the actor fuses on.
+pub struct HookSignal {
+    pub session_id: String,
+    pub event: String,
+    pub ts: i64,
+}
+
+/// Canonical per-session state: the latest poll snapshot beside the latest hook
+/// signal, kept separately so we can re-fuse whenever either side updates.
+/// `snap.activity` always holds the *fused* (displayed) value.
+struct Fused {
+    snap: SessionSnapshot,
+    poll_activity: Activity,
+    poll_ts: Option<i64>,
+    hook_activity: Option<Activity>,
+    hook_ts: Option<i64>,
+    /// IDE window resolved once at discovery (Phase 1d). The process tree is
+    /// stable for a session's life, so we cache it here and stamp it onto each
+    /// refreshed snapshot rather than re-walking every poll.
+    ide: Option<crate::win::IdeWindow>,
+}
+
+/// A hook that arrived before the poll loop discovered its session. Held until
+/// the session shows up in a poll cycle, then folded in. (Only hooks that assert
+/// an activity are worth stashing.)
+struct PendingHook {
+    activity: Activity,
+    ts: i64,
+}
+
+/// Fuse a session's poll + hook state into one activity.
+fn fuse(f: &Fused) -> Activity {
+    fuse_activity(&f.poll_activity, f.poll_ts, f.hook_activity.as_ref(), f.hook_ts)
+}
+
+/// The pure fusion rule. Freshest real signal wins; `Unknown` counts as "no
+/// opinion" and never beats a real state. A missing timestamp sorts oldest
+/// (ts=0). On an exact-ts tie the hook wins, since hooks are the primary
+/// channel. Kept scalar (no `Fused`/`SessionSnapshot`) so it is directly
+/// unit-testable.
+fn fuse_activity(
+    poll: &Activity,
+    poll_ts: Option<i64>,
+    hook: Option<&Activity>,
+    hook_ts: Option<i64>,
+) -> Activity {
+    let candidates = [
+        (poll.clone(), poll_ts.unwrap_or(0), false),
+        (
+            hook.cloned().unwrap_or(Activity::Unknown),
+            hook_ts.unwrap_or(0),
+            true,
+        ),
+    ];
+    let mut best: Option<(Activity, i64, bool)> = None;
+    for (act, ts, is_hook) in candidates {
+        if act == Activity::Unknown {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((_, best_ts, best_is_hook)) => {
+                ts > *best_ts || (ts == *best_ts && is_hook && !*best_is_hook)
+            }
+        };
+        if better {
+            best = Some((act, ts, is_hook));
+        }
+    }
+    best.map(|(a, _, _)| a).unwrap_or(Activity::Unknown)
+}
+
+/// Run the actor loop. Returns only when every sender has dropped (app shutdown).
+pub fn run<R: Runtime>(app: AppHandle<R>, rx: Receiver<WatcherMsg>) {
+    let mut sessions: HashMap<String, Fused> = HashMap::new();
+    let mut pending: HashMap<String, PendingHook> = HashMap::new();
+
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WatcherMsg::Poll(snapshots) => {
+                apply_poll(&app, &mut sessions, &mut pending, snapshots)
+            }
+            WatcherMsg::Hook(sig) => apply_hook(&app, &mut sessions, &mut pending, sig),
+        }
+    }
+    logging::log("watcher actor stopped (all producers dropped)");
+}
+
+/// Apply one poll cycle. Poll is the membership authority: any session not in
+/// this set has ended (process dead or file gone) and is dropped.
+fn apply_poll<R: Runtime>(
+    app: &AppHandle<R>,
+    sessions: &mut HashMap<String, Fused>,
+    pending: &mut HashMap<String, PendingHook>,
+    snapshots: Vec<SessionSnapshot>,
+) {
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for snap in snapshots {
+        let id = snap.session_id.clone();
+        seen.insert(id.clone());
+        let poll_activity = snap.activity.clone();
+        let poll_ts = snap.updated_at;
+
+        match sessions.get_mut(&id) {
+            Some(f) => {
+                let before = f.snap.activity.clone();
+                f.snap = snap; // refresh all poll-derived fields
+                f.snap.ide = f.ide.clone(); // re-stamp the cached IDE window
+                f.poll_activity = poll_activity;
+                f.poll_ts = poll_ts;
+                let after = fuse(f);
+                f.snap.activity = after.clone();
+                if before != after {
+                    log_change(f, &before, &after, "poll");
+                    maybe_notify(app, &before, &after, &f.snap);
+                }
+            }
+            None => {
+                // Resolve the hosting IDE window once, here at discovery.
+                let ide = crate::win::resolve_ide_window(snap.pid);
+                let mut f = Fused {
+                    snap,
+                    poll_activity,
+                    poll_ts,
+                    hook_activity: None,
+                    hook_ts: None,
+                    ide: ide.clone(),
+                };
+                f.snap.ide = ide;
+                // Fold in a hook that beat us to discovery.
+                if let Some(p) = pending.remove(&id) {
+                    f.hook_activity = Some(p.activity);
+                    f.hook_ts = Some(p.ts);
+                }
+                f.snap.activity = fuse(&f);
+                log_started(&f);
+                log_resolve(&f);
+                // A session discovered already Waiting (an adopted pending hook)
+                // is a fresh edge into Waiting from nothing.
+                maybe_notify(app, &Activity::Unknown, &f.snap.activity.clone(), &f.snap);
+                sessions.insert(id, f);
+            }
+        }
+    }
+
+    let gone: Vec<String> = sessions
+        .keys()
+        .filter(|k| !seen.contains(*k))
+        .cloned()
+        .collect();
+    for id in gone {
+        if let Some(f) = sessions.remove(&id) {
+            log_ended(&f, &id);
+        }
+    }
+
+    emit(app, sessions);
+}
+
+/// Apply one hook event. May flip activity immediately (no poll wait) and emit.
+fn apply_hook<R: Runtime>(
+    app: &AppHandle<R>,
+    sessions: &mut HashMap<String, Fused>,
+    pending: &mut HashMap<String, PendingHook>,
+    sig: HookSignal,
+) {
+    // SessionEnd: the session is wrapping up. Membership stays poll-driven (the
+    // process can briefly outlive the hook), so we only clear the hook overlay
+    // and let poll-absence log the ENDED. Also drop any unclaimed pending hook.
+    if sig.event == "SessionEnd" {
+        pending.remove(&sig.session_id);
+        let mut changed = false;
+        if let Some(f) = sessions.get_mut(&sig.session_id) {
+            let before = f.snap.activity.clone();
+            f.hook_activity = None;
+            f.hook_ts = None;
+            let after = fuse(f);
+            f.snap.activity = after.clone();
+            if before != after {
+                log_change(f, &before, &after, "hook");
+                changed = true;
+            }
+        }
+        if changed {
+            emit(app, sessions);
+        }
+        return;
+    }
+
+    // SessionStart asserts no activity (discovery only); Notification/Stop do.
+    let Some(activity) = Activity::from_hook(&sig.event) else {
+        return;
+    };
+
+    let mut changed = false;
+    match sessions.get_mut(&sig.session_id) {
+        Some(f) => {
+            let before = f.snap.activity.clone();
+            f.hook_activity = Some(activity);
+            f.hook_ts = Some(sig.ts);
+            let after = fuse(f);
+            f.snap.activity = after.clone();
+            if before != after {
+                log_change(f, &before, &after, "hook");
+                maybe_notify(app, &before, &after, &f.snap);
+                changed = true;
+            }
+        }
+        None => {
+            // Hook beat poll discovery — stash it for the poll loop to fold in.
+            pending.insert(
+                sig.session_id.clone(),
+                PendingHook {
+                    activity,
+                    ts: sig.ts,
+                },
+            );
+        }
+    }
+    if changed {
+        emit(app, sessions);
+    }
+}
+
+/// Fire a notification when a session *enters* the Waiting state (the edge, not
+/// the level). Centralized so every transition site shares one rule.
+fn maybe_notify<R: Runtime>(
+    app: &AppHandle<R>,
+    before: &Activity,
+    after: &Activity,
+    snap: &SessionSnapshot,
+) {
+    if *after == Activity::Waiting && *before != Activity::Waiting {
+        crate::notify::dispatcher::on_waiting(app, snap);
+    }
+}
+
+fn emit<R: Runtime>(app: &AppHandle<R>, sessions: &HashMap<String, Fused>) {
+    let list: Vec<&SessionSnapshot> = sessions.values().map(|f| &f.snap).collect();
+    let _ = app.emit("sessions-update", &list);
+}
+
+fn log_started(f: &Fused) {
+    logging::log(&format!(
+        "STARTED pid={} {} [{}] v={} activity={:?} name={:?} ({})",
+        f.snap.pid,
+        short_cwd(&f.snap.cwd),
+        f.snap.host,
+        f.snap.version.as_deref().unwrap_or("?"),
+        f.snap.activity,
+        f.snap.name,
+        f.snap.session_id,
+    ));
+}
+
+fn log_change(f: &Fused, old: &Activity, new: &Activity, via: &str) {
+    logging::log(&format!(
+        "CHANGE  pid={} {} [{}] {:?} -> {:?} via={}",
+        f.snap.pid,
+        short_cwd(&f.snap.cwd),
+        f.snap.host,
+        old,
+        new,
+        via,
+    ));
+}
+
+fn log_resolve(f: &Fused) {
+    match &f.ide {
+        Some(w) => logging::log(&format!(
+            "RESOLVE session={} -> {} hwnd=0x{:X} ide_pid={} \"{}\"",
+            f.snap.session_id, w.host, w.hwnd, w.pid, w.title,
+        )),
+        None => logging::log(&format!(
+            "RESOLVE session={} -> no IDE window (host={}, focus disabled)",
+            f.snap.session_id, f.snap.host,
+        )),
+    }
+}
+
+fn log_ended(f: &Fused, id: &str) {
+    logging::log(&format!(
+        "ENDED   pid={} {} [{}] ({})",
+        f.snap.pid,
+        short_cwd(&f.snap.cwd),
+        f.snap.host,
+        id,
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ide_session_gets_state_from_hook() {
+        // The core case: IDE-hosted session never writes `status` (poll=Unknown),
+        // so the hook is the only signal.
+        let got = fuse_activity(&Activity::Unknown, None, Some(&Activity::Waiting), Some(100));
+        assert_eq!(got, Activity::Waiting);
+    }
+
+    #[test]
+    fn ide_session_without_hook_is_unknown() {
+        // No poll status, no hook yet → honestly Unknown, never guessed.
+        let got = fuse_activity(&Activity::Unknown, None, None, None);
+        assert_eq!(got, Activity::Unknown);
+    }
+
+    #[test]
+    fn fresher_poll_beats_older_hook() {
+        // CLI session: poll status is newer than a stale hook → poll wins.
+        let got = fuse_activity(&Activity::Busy, Some(200), Some(&Activity::Waiting), Some(100));
+        assert_eq!(got, Activity::Busy);
+    }
+
+    #[test]
+    fn fresher_hook_beats_older_poll() {
+        let got = fuse_activity(&Activity::Idle, Some(100), Some(&Activity::Waiting), Some(200));
+        assert_eq!(got, Activity::Waiting);
+    }
+
+    #[test]
+    fn exact_tie_prefers_hook() {
+        // Equal timestamps: the primary channel (hook) wins.
+        let got = fuse_activity(&Activity::Busy, Some(100), Some(&Activity::Idle), Some(100));
+        assert_eq!(got, Activity::Idle);
+    }
+
+    #[test]
+    fn unknown_poll_never_beats_real_hook_even_if_newer() {
+        // Unknown is "no opinion": a newer Unknown poll must not clobber a real
+        // hook state.
+        let got = fuse_activity(&Activity::Unknown, Some(999), Some(&Activity::Waiting), Some(100));
+        assert_eq!(got, Activity::Waiting);
+    }
+
+    #[test]
+    fn poll_only_when_no_hook() {
+        let got = fuse_activity(&Activity::Busy, Some(100), None, None);
+        assert_eq!(got, Activity::Busy);
+    }
+
+    #[test]
+    fn from_hook_maps_only_notification_and_stop() {
+        assert_eq!(Activity::from_hook("Notification"), Some(Activity::Waiting));
+        assert_eq!(Activity::from_hook("Stop"), Some(Activity::Idle));
+        // Discovery-only / removal / unknown assert nothing.
+        assert_eq!(Activity::from_hook("SessionStart"), None);
+        assert_eq!(Activity::from_hook("SessionEnd"), None);
+        assert_eq!(Activity::from_hook("Whatever"), None);
+    }
+}

@@ -1,0 +1,178 @@
+// Phase 1a detection layer: poll the sessions dir, confirm liveness, derive a
+// canonical per-session snapshot, and log every transition. No UI — the gate
+// for this phase is watching transitions appear in debug.log in real time.
+//
+// A plain OS thread (not async) drives the 2.5s loop: liveness is a sync Win32
+// call and the work per cycle is trivial, so tokio buys nothing here yet. The
+// named-pipe hook server in Phase 1b will introduce the async runtime.
+
+mod actor;
+pub mod pid_liveness;
+pub mod sessions_poll;
+
+pub use actor::{HookSignal, WatcherMsg, WatcherTx};
+
+use crate::logging;
+use sessions_poll::RawSessionFile;
+use std::time::Duration;
+use tauri::{AppHandle, Manager, Runtime};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(2500);
+
+/// Activity inferred from the session file's `status` field. `Unknown` is the
+/// honest answer for IDE-hosted sessions that don't write `status` — those will
+/// later fall back to JSONL inference; for now we surface them as Unknown
+/// rather than guessing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Activity {
+    Busy,
+    Idle,
+    /// Blocked on the user (a Notification hook fired). This is the signal the
+    /// notification dispatcher (Phase 2) keys off — and the only activity that
+    /// IDE-hosted sessions, which never write `status`, can reach.
+    Waiting,
+    Unknown,
+}
+
+impl Activity {
+    fn from_status(status: &Option<String>) -> Activity {
+        match status.as_deref() {
+            Some("busy") => Activity::Busy,
+            Some("idle") => Activity::Idle,
+            _ => Activity::Unknown,
+        }
+    }
+
+    /// The activity a hook event asserts, if any. `Notification` means Claude is
+    /// blocked on the user; `Stop` means the turn finished (idle). `SessionStart`
+    /// is discovery-only and asserts nothing; `SessionEnd` is handled as a
+    /// removal by the actor, not here. Unknown events assert nothing.
+    fn from_hook(event: &str) -> Option<Activity> {
+        match event {
+            "Notification" => Some(Activity::Waiting),
+            "Stop" => Some(Activity::Idle),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical view of one running session, emitted to the frontend and logged.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionSnapshot {
+    pub pid: u32,
+    pub session_id: String,
+    pub cwd: String,
+    pub host: String,
+    pub name: Option<String>,
+    pub activity: Activity,
+    pub status_raw: Option<String>,
+    pub updated_at: Option<i64>,
+    pub version: Option<String>,
+    pub kind: Option<String>,
+    pub started_at: Option<i64>,
+    /// The IDE window hosting this session (Phase 1d), resolved once at
+    /// discovery and cached. `None` for CLI/Desktop/SDK sessions or when no
+    /// window could be resolved.
+    pub ide: Option<crate::win::IdeWindow>,
+}
+
+fn host_from_entrypoint(entrypoint: &Option<String>) -> String {
+    match entrypoint.as_deref() {
+        Some("claude-vscode") => "VS Code".to_string(),
+        Some("cli") => "CLI".to_string(),
+        Some("claude-desktop") => "Desktop".to_string(),
+        Some("sdk-ts") => "SDK".to_string(),
+        // Keep unknown entrypoints verbatim (e.g. a future "claude-rider").
+        Some(other) => other.to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
+fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
+    let activity = Activity::from_status(&raw.status);
+    let host = host_from_entrypoint(&raw.entrypoint);
+    SessionSnapshot {
+        pid: raw.pid,
+        host,
+        activity,
+        name: raw.name,
+        status_raw: raw.status,
+        updated_at: raw.updated_at,
+        version: raw.version,
+        kind: raw.kind,
+        started_at: raw.started_at,
+        session_id: raw.session_id,
+        cwd: raw.cwd,
+        // Resolved by the actor at discovery (needs the PID + Win32); the poll
+        // layer only knows the session file.
+        ide: None,
+    }
+}
+
+/// Last two path segments of a cwd, for compact logs (`worktrees/project`).
+pub(crate) fn short_cwd(cwd: &str) -> String {
+    let normalized = cwd.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => cwd.to_string(),
+        [only] => only.to_string(),
+        [.., parent, last] => format!("{parent}/{last}"),
+    }
+}
+
+/// Start the watcher. Spawns the actor (canonical-map owner) and the poll thread
+/// that feeds it, and returns a sender the hook IPC layer uses to push events
+/// into the same actor. Returns immediately.
+pub fn start<R: Runtime>(app: AppHandle<R>) -> WatcherTx {
+    let (tx, rx) = std::sync::mpsc::channel::<WatcherMsg>();
+
+    // Actor: the single owner of the canonical session map. All transition
+    // logging + frontend emits happen here, fed by both producers below.
+    {
+        let app = app.clone();
+        std::thread::spawn(move || actor::run(app, rx));
+    }
+
+    // Poll thread: scan + liveness every cycle, then hand the alive set to the
+    // actor. A plain OS thread (not async): liveness is a sync Win32 call and
+    // per-cycle work is trivial, so tokio buys nothing here.
+    let poll_tx = tx.clone();
+    std::thread::spawn(move || {
+        let sessions_dir = match app.path().home_dir() {
+            Ok(home) => home.join(".claude").join("sessions"),
+            Err(e) => {
+                logging::log(&format!("FATAL: cannot resolve home dir: {e}"));
+                return;
+            }
+        };
+        logging::log(&format!("watching: {}", sessions_dir.display()));
+
+        loop {
+            let (records, parse_errors) = sessions_poll::scan(&sessions_dir);
+            if parse_errors > 0 {
+                logging::log(&format!(
+                    "(skipped {parse_errors} unparseable session file(s) this cycle)"
+                ));
+            }
+
+            // Keep only sessions whose process is actually alive.
+            let mut alive: Vec<SessionSnapshot> = Vec::new();
+            for record in records {
+                if pid_liveness::is_alive(record.pid) {
+                    alive.push(to_snapshot(record));
+                }
+            }
+
+            if poll_tx.send(WatcherMsg::Poll(alive)).is_err() {
+                break; // actor gone → app shutting down
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    });
+
+    tx
+}

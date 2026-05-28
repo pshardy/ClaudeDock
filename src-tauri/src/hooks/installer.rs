@@ -1,0 +1,279 @@
+// Idempotent merge of our hook entries into settings.json, with a safe write.
+//
+// Safety contract (the plan's highest-impact "don't corrupt the user's config"
+// risk): never overwrite on parse failure (a non-JSON settings.json aborts the
+// install untouched); back up the original to settings.json.bak before the
+// first mutation; write to settings.json.new + fsync + atomic rename so a crash
+// mid-write can't truncate the live file.
+
+use super::{command_for, HOOK_EVENTS, MARKER};
+use serde_json::{json, Value};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+/// What the install changed, for the log line.
+pub struct InstallReport {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub backed_up: bool,
+}
+
+impl fmt::Display for InstallReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "added={:?} updated={:?} unchanged={:?} backup_written={}",
+            self.added, self.updated, self.unchanged, self.backed_up
+        )
+    }
+}
+
+pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, String> {
+    let mut root = read_settings(settings_path)?;
+    let obj = root
+        .as_object_mut()
+        .ok_or("settings.json root is not a JSON object; refusing to modify")?;
+
+    let hooks_val = obj.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = hooks_val
+        .as_object_mut()
+        .ok_or("settings.json `hooks` is not an object; refusing to modify")?;
+
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    let mut unchanged = Vec::new();
+
+    for event in HOOK_EVENTS {
+        let desired = command_for(event, helper);
+        let groups_val = hooks.entry(*event).or_insert_with(|| json!([]));
+        let groups = groups_val
+            .as_array_mut()
+            .ok_or_else(|| format!("hooks.{event} is not an array; refusing to modify"))?;
+
+        // Find an existing entry of ours (by marker) anywhere under this event.
+        let mut found = false;
+        for group in groups.iter_mut() {
+            let Some(hook_list) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+                continue;
+            };
+            for hook in hook_list.iter_mut() {
+                let is_ours = hook
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| c.contains(MARKER));
+                if !is_ours {
+                    continue;
+                }
+                found = true;
+                let current = hook
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_default();
+                if current == desired {
+                    unchanged.push(event.to_string());
+                } else if let Some(o) = hook.as_object_mut() {
+                    // Path moved (e.g. dev → installed). Rewrite in place.
+                    o.insert("type".to_string(), json!("command"));
+                    o.insert("command".to_string(), json!(desired));
+                    updated.push(event.to_string());
+                }
+            }
+        }
+
+        if !found {
+            groups.push(json!({
+                "hooks": [ { "type": "command", "command": desired } ]
+            }));
+            added.push(event.to_string());
+        }
+    }
+
+    let changed = !added.is_empty() || !updated.is_empty();
+    let backed_up = if changed {
+        atomic_write(settings_path, &root)?
+    } else {
+        false
+    };
+
+    Ok(InstallReport {
+        added,
+        updated,
+        unchanged,
+        backed_up,
+    })
+}
+
+/// Read + parse settings.json. Missing or empty file → empty object (a fresh
+/// install). A non-empty file that fails to parse is an error: we must not
+/// clobber a config we don't understand.
+fn read_settings(path: &Path) -> Result<Value, String> {
+    if !path.exists() {
+        return Ok(json!({}));
+    }
+    let txt = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if txt.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&txt)
+        .map_err(|e| format!("{} is not valid JSON ({e}); refusing to modify", path.display()))
+}
+
+/// Backup → temp file → fsync → atomic rename. Returns whether a backup was made.
+fn atomic_write(path: &Path, root: &Value) -> Result<bool, String> {
+    let pretty = serde_json::to_string_pretty(root).map_err(|e| format!("serialize: {e}"))?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid settings.json path")?;
+
+    let mut backed_up = false;
+    if path.exists() {
+        let bak = path.with_file_name(format!("{name}.bak"));
+        fs::copy(path, &bak).map_err(|e| format!("backup to {}: {e}", bak.display()))?;
+        backed_up = true;
+    }
+
+    let tmp = path.with_file_name(format!("{name}.new"));
+    {
+        let mut file = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        file.write_all(pretty.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(backed_up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install;
+    use crate::hooks::{verifier, HELPER_EXE, HOOK_EVENTS};
+    use std::path::{Path, PathBuf};
+
+    /// Unique temp dir so parallel test threads don't collide.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("claudedock_test_{tag}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn helper(dir: &Path) -> PathBuf {
+        dir.join(HELPER_EXE)
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn fresh_install_adds_all_hooks_and_verifies() {
+        let dir = temp_dir("fresh");
+        let settings = dir.join("settings.json");
+        let h = helper(&dir);
+
+        let report = install(&settings, &h).unwrap();
+        assert_eq!(report.added.len(), HOOK_EVENTS.len());
+        assert!(report.updated.is_empty());
+        assert!(report.unchanged.is_empty());
+        assert!(!report.backed_up, "no prior file → no backup");
+
+        let status = verifier::verify(&settings, &h).unwrap();
+        assert!(status.all_good());
+        assert_eq!(status.present.len(), HOOK_EVENTS.len());
+
+        let v = read_json(&settings);
+        assert!(v["hooks"]["Notification"].is_array());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_install_is_idempotent() {
+        let dir = temp_dir("idempotent");
+        let settings = dir.join("settings.json");
+        let h = helper(&dir);
+
+        install(&settings, &h).unwrap();
+        let again = install(&settings, &h).unwrap();
+        assert_eq!(again.unchanged.len(), HOOK_EVENTS.len());
+        assert!(again.added.is_empty());
+        assert!(again.updated.is_empty());
+        assert!(!again.backed_up, "no change → no write → no backup");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moved_helper_path_rewrites_in_place() {
+        let dir = temp_dir("moved");
+        let settings = dir.join("settings.json");
+        let h1 = helper(&dir);
+        let h2 = dir.join("relocated").join(HELPER_EXE);
+
+        install(&settings, &h1).unwrap();
+        let report = install(&settings, &h2).unwrap();
+        assert_eq!(report.updated.len(), HOOK_EVENTS.len());
+        assert!(report.added.is_empty());
+        assert!(report.backed_up, "prior file existed → backup written");
+        assert!(settings.with_file_name("settings.json.bak").exists());
+
+        assert!(verifier::verify(&settings, &h2).unwrap().all_good());
+        assert_eq!(verifier::verify(&settings, &h1).unwrap().stale.len(), HOOK_EVENTS.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_settings_is_refused_untouched() {
+        let dir = temp_dir("malformed");
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{ not valid json ").unwrap();
+        let before = std::fs::read_to_string(&settings).unwrap();
+
+        assert!(install(&settings, &helper(&dir)).is_err());
+
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(before, after, "malformed config must be left untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_unrelated_keys_and_existing_user_hooks() {
+        let dir = temp_dir("preserve");
+        let settings = dir.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"model":"sonnet","hooks":{"Notification":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .unwrap();
+
+        let report = install(&settings, &helper(&dir)).unwrap();
+        // Notification had only a foreign hook, so ours is added as a new group.
+        assert!(report.added.contains(&"Notification".to_string()));
+
+        let v = read_json(&settings);
+        assert_eq!(v["model"], "sonnet", "unrelated key preserved");
+
+        let groups = v["hooks"]["Notification"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "user's group kept, ours appended");
+        let kept_echo = groups
+            .iter()
+            .any(|g| g["hooks"][0]["command"] == "echo hi");
+        assert!(kept_echo, "user's own hook must survive");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

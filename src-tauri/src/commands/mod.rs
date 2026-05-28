@@ -1,0 +1,10 @@
+// Tauri commands: the typed RPC surface the frontend invokes. Each command is a
+// user *intent* (focus this session, …); the backend owns all Win32 / filesystem
+// work behind it so the frontend stays a dumb renderer.
+//
+// Submodules are `pub` so `tauri::generate_handler!` can reach each command at
+// its full path (e.g. `commands::focus_window::focus_window`) — the macro needs
+// the hidden helper items the `#[tauri::command]` attribute generates alongside
+// the function, which a re-export would not carry.
+
+pub mod focus_window;
