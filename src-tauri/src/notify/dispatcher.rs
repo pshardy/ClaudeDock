@@ -60,7 +60,7 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     let title = format!("Claude needs input — {host}");
     let body = format!("{location} is waiting for your response.");
 
-    match super::toast(app, &title, &body) {
+    match super::toast(app, sid, &title, &body) {
         Ok(()) => logging::log(&format!("NOTIFY session={sid} host={host} ({location})")),
         Err(e) => logging::log(&format!("NOTIFY failed session={sid}: {e}")),
     }

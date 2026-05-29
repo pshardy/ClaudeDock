@@ -13,12 +13,14 @@ use crate::state::SessionRegistry;
 use crate::win::{self, FocusOutcome};
 use tauri::State;
 
-/// Focus the IDE window hosting `session_id`. Returns a user-facing error string
-/// when the session has no window, the window is gone, the handle no longer
-/// belongs to the session, or the OS refuses the foreground change.
-#[tauri::command]
-pub fn focus_window(session_id: String, registry: State<'_, SessionRegistry>) -> Result<(), String> {
-    // Resolve the current IDE window for this session, server-side.
+/// Resolve the current IDE window for `session_id` from the shared registry and
+/// bring it to the foreground. Returns the raw `FocusOutcome` (callers map it).
+///
+/// Resolving server-side from the registry — rather than trusting a handle from
+/// the caller — means a window that closed and had its HWND recycled to another
+/// process can't trick us into focusing a stranger's window. Shared by the
+/// `focus_window` command (panel click) and the toast-click handler (lib.rs).
+pub fn focus_session(session_id: &str, registry: &SessionRegistry) -> FocusOutcome {
     let ide = {
         let guard = registry.lock().unwrap_or_else(|p| p.into_inner());
         guard
@@ -27,7 +29,7 @@ pub fn focus_window(session_id: String, registry: State<'_, SessionRegistry>) ->
             .and_then(|s| s.ide.clone())
     };
     let Some(ide) = ide else {
-        return Err("This session has no focusable window.".into());
+        return FocusOutcome::NoWindow;
     };
 
     let outcome = win::focus_ide_window(ide.hwnd, ide.pid);
@@ -37,8 +39,15 @@ pub fn focus_window(session_id: String, registry: State<'_, SessionRegistry>) ->
         ide.pid,
         outcome.label()
     ));
+    outcome
+}
 
-    match outcome {
+/// Focus the IDE window hosting `session_id`. Returns a user-facing error string
+/// when the session has no window, the window is gone, the handle no longer
+/// belongs to the session, or the OS refuses the foreground change.
+#[tauri::command]
+pub fn focus_window(session_id: String, registry: State<'_, SessionRegistry>) -> Result<(), String> {
+    match focus_session(&session_id, registry.inner()) {
         FocusOutcome::Ok => Ok(()),
         FocusOutcome::NoWindow => Err("This session has no focusable window.".into()),
         FocusOutcome::Gone => Err("That window no longer exists.".into()),

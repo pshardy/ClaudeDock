@@ -26,6 +26,10 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
+# Phase 5 persistence: remember panel geometry across launches, and offer an
+# opt-in launch-on-login toggle. Both are driven from Rust (no JS surface).
+tauri-plugin-window-state = "2"
+tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -35,10 +39,6 @@ chrono = "0.4"
 tokio = { version = "1", features = ["net", "io-util"] }
 
 [target.'cfg(windows)'.dependencies]
-# Phase 4 polish: own the toast so its app identity is "ClaudeDock", not the
-# PowerShell fallback the notification plugin uses for unpackaged/dev builds.
-# (Already present transitively via tauri-plugin-notification; pinned direct.)
-tauri-winrt-notification = "0.7"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
@@ -52,5 +52,9 @@ windows = { version = "0.61", features = [
     # registry and stamp it onto this process so toasts read as "ClaudeDock".
     "Win32_System_Registry",
     "Win32_UI_Shell",
+    # Hand-built toast XML so we can set a protocol-activation launch arg
+    # (claudedock://focus/<session_id>) the click handler reads back.
+    "Data_Xml_Dom",
+    "UI_Notifications",
 ] }
 

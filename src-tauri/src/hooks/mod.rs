@@ -7,8 +7,10 @@
 // place rather than duplicating. The verifier (read-only) runs every launch and
 // logs whether the hooks are present and point at the current exe.
 //
-// Auto-install with a consent dialog is Phase 4; for now install is triggered
-// explicitly from the tray menu, and we never mutate settings.json on startup.
+// Install is user-driven: the first-run consent dialog and the tray's
+// "Install / update Claude hooks" item both route through the `install_hooks`
+// command (commands::hooks). We never mutate settings.json on startup — the
+// startup pass is the read-only verifier below.
 
 pub mod installer;
 pub mod verifier;
@@ -58,22 +60,3 @@ pub fn verify_on_startup<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Tray-triggered install. Logs the outcome; on any failure settings.json is
-/// left untouched (a `.bak` is written before the first mutation).
-pub fn install_from_menu<R: Runtime>(app: &AppHandle<R>) {
-    let (Some(settings), Some(helper)) = (settings_path(app), helper_path()) else {
-        logging::log("hook install aborted: cannot resolve settings.json or helper path");
-        return;
-    };
-    if !helper.exists() {
-        logging::log(&format!(
-            "hook install aborted: helper missing at {} (build the claude-dock-hook bin first)",
-            helper.display()
-        ));
-        return;
-    }
-    match installer::install(&settings, &helper) {
-        Ok(report) => logging::log(&format!("hook install OK: {report}")),
-        Err(e) => logging::log(&format!("hook install FAILED (settings.json untouched): {e}")),
-    }
-}

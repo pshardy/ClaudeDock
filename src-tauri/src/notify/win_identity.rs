@@ -45,6 +45,12 @@ pub fn register<R: Runtime>(app: &AppHandle<R>, aumid: &str) {
         crate::logging::log(&format!("toast identity: registry write failed: {e}"));
     }
 
+    // The toast's launch URI uses the claudedock:// scheme; register it so a
+    // click ShellExecutes back into this exe (single-instance routes the focus).
+    if let Err(e) = register_protocol() {
+        crate::logging::log(&format!("toast identity: protocol registration failed: {e}"));
+    }
+
     // Stamp the AUMID onto this process (taskbar grouping + attribution).
     let h = HSTRING::from(aumid);
     match unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(h.as_ptr())) } {
@@ -78,12 +84,41 @@ fn spill_icon<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 
 /// Create HKCU\Software\Classes\AppUserModelId\<aumid> with DisplayName (+IconUri).
 fn register_aumid(aumid: &str, icon: Option<&Path>) -> Result<(), String> {
-    let subkey = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{aumid}"));
+    with_key(&format!("Software\\Classes\\AppUserModelId\\{aumid}"), |k| {
+        set_sz(k, w!("DisplayName"), "ClaudeDock")?;
+        if let Some(p) = icon {
+            set_sz(k, w!("IconUri"), &p.to_string_lossy())?;
+        }
+        Ok(())
+    })
+}
+
+/// Register the `claudedock://` URL scheme under HKCU so toast clicks (which
+/// ShellExecute the launch URI) reopen this exe with the URI as its argument.
+/// Re-registers each launch so the command path tracks the current exe.
+fn register_protocol() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let command = format!("\"{}\" \"%1\"", exe.display());
+
+    // HKCU\Software\Classes\claudedock : (Default)="URL:ClaudeDock", "URL Protocol"=""
+    with_key("Software\\Classes\\claudedock", |k| {
+        set_sz(k, w!(""), "URL:ClaudeDock Protocol")?;
+        set_sz(k, w!("URL Protocol"), "")
+    })?;
+    // ...\claudedock\shell\open\command : (Default)="<exe> "%1""
+    with_key("Software\\Classes\\claudedock\\shell\\open\\command", |k| {
+        set_sz(k, w!(""), &command)
+    })
+}
+
+/// Create (or open) an HKCU subkey, run `f` against it, and always close it.
+fn with_key(subkey: &str, f: impl FnOnce(HKEY) -> Result<(), String>) -> Result<(), String> {
+    let sub = HSTRING::from(subkey);
     let mut hkey = HKEY::default();
     let rc = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
+            PCWSTR(sub.as_ptr()),
             None,
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
@@ -94,17 +129,9 @@ fn register_aumid(aumid: &str, icon: Option<&Path>) -> Result<(), String> {
         )
     };
     if !rc.is_ok() {
-        return Err(format!("RegCreateKeyEx -> {rc:?}"));
+        return Err(format!("RegCreateKeyEx({subkey}) -> {rc:?}"));
     }
-
-    let result = (|| {
-        set_sz(hkey, w!("DisplayName"), "ClaudeDock")?;
-        if let Some(p) = icon {
-            set_sz(hkey, w!("IconUri"), &p.to_string_lossy())?;
-        }
-        Ok(())
-    })();
-
+    let result = f(hkey);
     unsafe {
         let _ = RegCloseKey(hkey);
     }

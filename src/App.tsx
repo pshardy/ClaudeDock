@@ -66,6 +66,23 @@ function App() {
   }, []);
 
   useEffect(() => {
+    // The tray's "Install / update Claude hooks" item asks us to show the
+    // consent dialog on demand (so a manual install also gets the prompt + the
+    // exact entries), regardless of whether hooks are already current.
+    const pending = listen("open-hook-consent", () => {
+      void invoke<ConsentState>("hook_consent_state").then((state) => {
+        setConsent(state);
+        const w = getCurrentWindow();
+        void w.show();
+        void w.setFocus();
+      });
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
     if (!focusError) return;
     const t = setTimeout(() => setFocusError(null), 6000);
     return () => clearTimeout(t);

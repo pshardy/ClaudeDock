@@ -30,20 +30,23 @@ pub fn init_identity<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 #[cfg(not(windows))]
 pub fn init_identity<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
 
-/// Raise a native toast. On Windows we own the AUMID so it reads "ClaudeDock";
-/// elsewhere we defer to the cross-platform notification plugin.
+/// Raise a native toast for `session_id`. On Windows we own the AUMID (so it
+/// reads "ClaudeDock") and tag a protocol-activation launch arg so a click
+/// focuses the session; elsewhere we defer to the cross-platform plugin.
 pub fn toast<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
+    session_id: &str,
     title: &str,
     body: &str,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = app; // toast identity is process-wide; no handle needed here
-        win_toast::show(APP_USER_MODEL_ID, title, body)
+        win_toast::show(APP_USER_MODEL_ID, session_id, title, body)
     }
     #[cfg(not(windows))]
     {
+        let _ = session_id; // click-to-focus is Windows-only for now
         use tauri_plugin_notification::NotificationExt;
         app.notification()
             .builder()
