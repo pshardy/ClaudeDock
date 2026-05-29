@@ -151,8 +151,10 @@ fn apply_poll<R: Runtime>(
                 }
             }
             None => {
-                // Resolve the hosting IDE window once, here at discovery.
-                let ide = crate::win::resolve_ide_window(snap.pid);
+                // Resolve the hosting IDE window once, here at discovery. Pass
+                // the cwd so IDEs that host multiple project windows in one
+                // process (Rider) resolve to *this* session's window.
+                let ide = crate::win::resolve_ide_window(snap.pid, &snap.cwd);
                 let mut f = Fused {
                     snap,
                     poll_activity,

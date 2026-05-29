@@ -41,5 +41,8 @@ windows = { version = "0.61", features = [
     # Phase 1d: parent-PID walk (ToolHelp snapshot) + window resolution.
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_WindowsAndMessaging",
+    # Phase 4 focus polish: token-elevation probe (detect "IDE is elevated,
+    # tray is not" denials). AttachThreadInput is already under WindowsAndMessaging.
+    "Win32_Security",
 ] }
 

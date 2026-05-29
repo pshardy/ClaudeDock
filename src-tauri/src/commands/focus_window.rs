@@ -3,17 +3,14 @@
 // The command takes only `session_id`. It resolves the *current* window from the
 // shared session registry (the actor's read-only mirror) rather than trusting a
 // handle from the frontend — so a window that closed and had its HWND recycled
-// to another process can't trick us into focusing a stranger's window: we both
-// re-read the live handle and verify it still belongs to the IDE process we
-// resolved it from (GetWindowThreadProcessId == ide.pid).
-//
-// Phase 4 keeps the foreground call itself minimal. Windows' foreground lock
-// means a raw SetForegroundWindow can be denied unless the caller recently
-// handled input — which it just did (the user clicked our panel), so it
-// generally succeeds. The deeper UIPI mitigation (AllowSetForegroundWindow /
-// AttachThreadInput / elevated-IDE detection) is the next Phase 4 task.
+// to another process can't trick us into focusing a stranger's window. The
+// recycling/identity and foreground-lock handling all live in `win::focus`; here
+// we only resolve the session, delegate, log, and translate the outcome into a
+// user-facing message the panel surfaces on failure.
 
+use crate::logging;
 use crate::state::SessionRegistry;
+use crate::win::{self, FocusOutcome};
 use tauri::State;
 
 /// Focus the IDE window hosting `session_id`. Returns a user-facing error string
@@ -32,61 +29,26 @@ pub fn focus_window(session_id: String, registry: State<'_, SessionRegistry>) ->
     let Some(ide) = ide else {
         return Err("This session has no focusable window.".into());
     };
-    focus_impl(&session_id, ide.hwnd, ide.pid)
-}
 
-#[cfg(windows)]
-fn focus_impl(session_id: &str, hwnd: isize, expected_pid: u32) -> Result<(), String> {
-    use crate::logging;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
+    let outcome = win::focus_ide_window(ide.hwnd, ide.pid);
+    logging::log(&format!(
+        "FOCUS session={session_id} hwnd=0x{:X} pid={} -> {}",
+        ide.hwnd,
+        ide.pid,
+        outcome.label()
+    ));
 
-    if hwnd == 0 {
-        return Err("This session has no focusable window.".into());
+    match outcome {
+        FocusOutcome::Ok => Ok(()),
+        FocusOutcome::NoWindow => Err("This session has no focusable window.".into()),
+        FocusOutcome::Gone => Err("That window no longer exists.".into()),
+        FocusOutcome::Recycled => Err("That window no longer belongs to the session.".into()),
+        FocusOutcome::DeniedElevated => Err(
+            "Can't focus this window — the IDE is running as administrator. \
+             Restart ClaudeDock as administrator to focus it."
+                .into(),
+        ),
+        FocusOutcome::Denied => Err("Windows wouldn't bring that window forward.".into()),
+        FocusOutcome::Unsupported => Err("Window focus is only supported on Windows.".into()),
     }
-    let h = HWND(hwnd as *mut core::ffi::c_void);
-
-    // SAFETY: pure Win32 calls on a handle we only read and foreground. An
-    // invalid/stale handle is rejected by IsWindow, and a recycled handle now
-    // owned by a different process is rejected by the PID check, both before any
-    // state-changing call.
-    unsafe {
-        if !IsWindow(Some(h)).as_bool() {
-            logging::log(&format!(
-                "FOCUS session={session_id} hwnd=0x{hwnd:X} -> stale (window gone)"
-            ));
-            return Err("That window no longer exists.".into());
-        }
-        // Identity guard against HWND recycling: confirm the handle still belongs
-        // to the IDE process we resolved it from.
-        let mut wpid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut wpid));
-        if wpid != expected_pid {
-            logging::log(&format!(
-                "FOCUS session={session_id} hwnd=0x{hwnd:X} -> pid mismatch (got {wpid}, expected {expected_pid}); handle recycled"
-            ));
-            return Err("That window no longer belongs to the session.".into());
-        }
-        if IsIconic(h).as_bool() {
-            // Restore a minimized window first, else SetForegroundWindow only
-            // flashes the taskbar button.
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-        let ok = SetForegroundWindow(h).as_bool();
-        logging::log(&format!(
-            "FOCUS session={session_id} hwnd=0x{hwnd:X} pid={expected_pid} -> set_foreground={ok}"
-        ));
-        if ok {
-            Ok(())
-        } else {
-            Err("Windows denied the focus change.".into())
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn focus_impl(_session_id: &str, _hwnd: isize, _expected_pid: u32) -> Result<(), String> {
-    Err("Window focus is only supported on Windows.".into())
 }

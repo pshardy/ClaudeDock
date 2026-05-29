@@ -16,11 +16,63 @@
 // IDE — those sessions degrade to discovery-only, never a wrong window.
 
 #[cfg(windows)]
+mod focus;
+#[cfg(windows)]
 mod foreground;
 #[cfg(windows)]
 mod hwnd_resolver;
 #[cfg(windows)]
 mod process_tree;
+
+/// Result of a focus attempt. Maps 1:1 to the user-facing outcome the
+/// `focus_window` command reports. Platform-independent so the command can match
+/// it on every target; only the Windows path constructs the real variants.
+pub enum FocusOutcome {
+    /// The window was brought to the foreground.
+    Ok,
+    /// The session has no resolvable window (hwnd == 0).
+    NoWindow,
+    /// The handle no longer refers to a live window.
+    Gone,
+    /// The handle was recycled to a different process — refused on purpose.
+    Recycled,
+    /// Refused because the IDE is elevated and we are not (UIPI). Relaunching
+    /// ClaudeDock as administrator would fix it.
+    DeniedElevated,
+    /// Refused by the OS for another reason (e.g. residual foreground lock).
+    Denied,
+    /// Focus is not supported on this platform. Only constructed off-Windows.
+    #[cfg_attr(windows, allow(dead_code))]
+    Unsupported,
+}
+
+impl FocusOutcome {
+    /// Short tag for the debug log.
+    pub fn label(&self) -> &'static str {
+        match self {
+            FocusOutcome::Ok => "ok",
+            FocusOutcome::NoWindow => "no-window",
+            FocusOutcome::Gone => "stale (window gone)",
+            FocusOutcome::Recycled => "pid mismatch (handle recycled)",
+            FocusOutcome::DeniedElevated => "denied (IDE elevated, tray not)",
+            FocusOutcome::Denied => "denied (foreground lock)",
+            FocusOutcome::Unsupported => "unsupported (non-Windows)",
+        }
+    }
+}
+
+/// Bring the IDE window `hwnd` to the foreground, verifying it still belongs to
+/// `expected_pid`. See `focus.rs` for the foreground-lock handling. Always
+/// `Unsupported` off-Windows.
+#[cfg(windows)]
+pub fn focus_ide_window(hwnd: isize, expected_pid: u32) -> FocusOutcome {
+    focus::bring_to_foreground(hwnd, expected_pid)
+}
+
+#[cfg(not(windows))]
+pub fn focus_ide_window(_hwnd: isize, _expected_pid: u32) -> FocusOutcome {
+    FocusOutcome::Unsupported
+}
 
 /// True iff the window with this raw handle is the foreground window. Used to
 /// suppress notifications when the hosting IDE is already focused. Always false
@@ -47,12 +99,14 @@ pub struct IdeWindow {
 }
 
 /// Resolve the IDE window hosting a session by walking from its PID to the IDE
-/// process, then finding that process's main window. Returns `None` for non-IDE
-/// sessions (CLI / Desktop / SDK) or when no visible titled window is found.
+/// process, then finding that process's window for this session. `cwd` (the
+/// session's working directory) disambiguates IDEs that host several project
+/// windows in one process (e.g. Rider). Returns `None` for non-IDE sessions
+/// (CLI / Desktop / SDK) or when no visible titled window is found.
 #[cfg(windows)]
-pub fn resolve_ide_window(session_pid: u32) -> Option<IdeWindow> {
+pub fn resolve_ide_window(session_pid: u32, cwd: &str) -> Option<IdeWindow> {
     let (ide_pid, host) = process_tree::find_ide_host(session_pid)?;
-    let (hwnd, title) = hwnd_resolver::main_window(ide_pid)?;
+    let (hwnd, title) = hwnd_resolver::main_window(ide_pid, cwd)?;
     Some(IdeWindow {
         host,
         pid: ide_pid,
@@ -62,6 +116,6 @@ pub fn resolve_ide_window(session_pid: u32) -> Option<IdeWindow> {
 }
 
 #[cfg(not(windows))]
-pub fn resolve_ide_window(_session_pid: u32) -> Option<IdeWindow> {
+pub fn resolve_ide_window(_session_pid: u32, _cwd: &str) -> Option<IdeWindow> {
     None
 }
