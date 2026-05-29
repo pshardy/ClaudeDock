@@ -29,6 +29,9 @@ pub enum WatcherMsg {
     Poll(Vec<SessionSnapshot>),
     /// One hook event, distilled to what fusion needs.
     Hook(HookSignal),
+    /// User toggled notification muting for a session (Phase 4). Routed through
+    /// the actor so it stays the single writer of the session map.
+    SetMuted { session_id: String, muted: bool },
 }
 
 /// A hook event reduced to the fields the actor fuses on.
@@ -51,6 +54,9 @@ struct Fused {
     /// stable for a session's life, so we cache it here and stamp it onto each
     /// refreshed snapshot rather than re-walking every poll.
     ide: Option<crate::win::IdeWindow>,
+    /// User mute flag (Phase 4). Like `ide`, this is actor-owned state stamped
+    /// onto each refreshed snapshot so a poll cycle can't clobber it.
+    muted: bool,
 }
 
 /// A hook that arrived before the poll loop discovered its session. Held until
@@ -114,6 +120,9 @@ pub fn run<R: Runtime>(app: AppHandle<R>, rx: Receiver<WatcherMsg>, registry: Se
                 apply_poll(&app, &mut sessions, &mut pending, snapshots, &registry)
             }
             WatcherMsg::Hook(sig) => apply_hook(&app, &mut sessions, &mut pending, sig, &registry),
+            WatcherMsg::SetMuted { session_id, muted } => {
+                apply_set_muted(&app, &mut sessions, session_id, muted, &registry)
+            }
         }
     }
     logging::log("watcher actor stopped (all producers dropped)");
@@ -141,6 +150,7 @@ fn apply_poll<R: Runtime>(
                 let before = f.snap.activity.clone();
                 f.snap = snap; // refresh all poll-derived fields
                 f.snap.ide = f.ide.clone(); // re-stamp the cached IDE window
+                f.snap.muted = f.muted; // re-stamp the actor-owned mute flag
                 f.poll_activity = poll_activity;
                 f.poll_ts = poll_ts;
                 let after = fuse(f);
@@ -162,6 +172,7 @@ fn apply_poll<R: Runtime>(
                     hook_activity: None,
                     hook_ts: None,
                     ide: ide.clone(),
+                    muted: false,
                 };
                 f.snap.ide = ide;
                 // Fold in a hook that beat us to discovery.
@@ -254,6 +265,38 @@ fn apply_hook<R: Runtime>(
                 },
             );
         }
+    }
+    if changed {
+        emit(app, sessions, registry);
+    }
+}
+
+/// Toggle a session's mute flag (Phase 4). Mute is forward-looking: it never
+/// recalls a toast already shown, only suppresses future ones (the dispatcher
+/// reads `snap.muted`). Re-emits so the panel reflects the new flag at once.
+/// No-ops if the session is gone or already in the requested state.
+fn apply_set_muted<R: Runtime>(
+    app: &AppHandle<R>,
+    sessions: &mut HashMap<String, Fused>,
+    session_id: String,
+    muted: bool,
+    registry: &SessionRegistry,
+) {
+    let mut changed = false;
+    match sessions.get_mut(&session_id) {
+        Some(f) if f.muted != muted => {
+            f.muted = muted;
+            f.snap.muted = muted;
+            logging::log(&format!(
+                "MUTE    session={session_id} muted={muted} ({})",
+                short_cwd(&f.snap.cwd)
+            ));
+            changed = true;
+        }
+        Some(_) => {} // already in the requested state — nothing to do
+        None => logging::log(&format!(
+            "MUTE    session={session_id} muted={muted} (no such session)"
+        )),
     }
     if changed {
         emit(app, sessions, registry);

@@ -132,7 +132,8 @@ pub fn run() {
             commands::get_sessions::get_sessions,
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,
-            commands::hooks::skip_hook_consent
+            commands::hooks::skip_hook_consent,
+            commands::set_muted::set_session_muted
         ])
         .setup(|app| {
             // Phase 1a detection layer: dual-sink logging + headless session watcher.
@@ -162,9 +163,12 @@ pub fn run() {
             app.manage(registry.clone());
             // The watcher returns the sender the hook layer pushes events into,
             // so both feed one actor that fuses poll + hook state per session.
-            let hook_tx = watcher::start(app.handle().clone(), registry);
+            let watcher_tx = watcher::start(app.handle().clone(), registry);
+            // The mute command (Phase 4) also reaches the actor through this
+            // sender, so expose a clone as managed state for it to resolve.
+            app.manage(watcher_tx.clone());
             // Phase 1b: ingest hook events (replay buffered + listen on the pipe).
-            ipc::start(app.handle().clone(), hook_tx);
+            ipc::start(app.handle().clone(), watcher_tx);
             // Phase 1c: read-only check that the hooks are installed + current.
             hooks::verify_on_startup(app.handle());
 

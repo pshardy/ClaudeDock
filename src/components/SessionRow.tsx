@@ -5,7 +5,8 @@
 // every backend emit (~2.5s), so `now` is recomputed by the parent each time.
 
 import { invoke } from "@tauri-apps/api/core";
-import { AppWindow, Code, ExternalLink, Terminal } from "lucide-react";
+import { AppWindow, BellOff, Code, ExternalLink, Terminal } from "lucide-react";
+import { ContextMenu } from "radix-ui";
 import type { ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
@@ -41,52 +42,89 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       });
   };
 
+  const toggleMute = () => {
+    // Fire-and-forget: the actor flips the flag and re-emits, so the muted
+    // indicator follows from the next `sessions-update`. The only failure is the
+    // actor being gone (app exiting), where there's nothing left to mute.
+    void invoke("set_session_muted", {
+      sessionId: session.session_id,
+      muted: !session.muted,
+    }).catch(() => {});
+  };
+
   return (
-    <div
-      role={focusable ? "button" : undefined}
-      tabIndex={focusable ? 0 : undefined}
-      onClick={focusable ? focus : undefined}
-      onKeyDown={
-        focusable
-          ? (e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                focus();
-              }
-            }
-          : undefined
-      }
-      title={title}
-      className={cn(
-        "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
-        focusable
-          ? "cursor-pointer hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          : "cursor-default",
-      )}
-    >
-      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="truncate text-sm font-medium text-foreground">
-            {session.name?.trim() || basename(session.cwd)}
-          </span>
-          {focusable && (
-            <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild>
+        <div
+          role={focusable ? "button" : undefined}
+          tabIndex={focusable ? 0 : undefined}
+          onClick={focusable ? focus : undefined}
+          onKeyDown={
+            focusable
+              ? (e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    focus();
+                  }
+                }
+              : undefined
+          }
+          title={title}
+          className={cn(
+            "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
+            focusable
+              ? "cursor-pointer hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              : "cursor-default",
+            // Muted rows read as dialed-down so the silence is obvious at a glance.
+            session.muted && "opacity-60",
           )}
-        </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span className="truncate">{shortPath(session.cwd)}</span>
-          <span aria-hidden>·</span>
-          <span className="shrink-0">{session.host}</span>
-          {stamp != null && (
-            <>
+        >
+          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="truncate text-sm font-medium text-foreground">
+                {session.name?.trim() || basename(session.cwd)}
+              </span>
+              {focusable && (
+                <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+              )}
+            </div>
+            <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="truncate">{shortPath(session.cwd)}</span>
               <span aria-hidden>·</span>
-              <span className="shrink-0 tabular-nums">{relativeTime(stamp, now)}</span>
-            </>
+              <span className="shrink-0">{session.host}</span>
+              {stamp != null && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span className="shrink-0 tabular-nums">{relativeTime(stamp, now)}</span>
+                </>
+              )}
+            </div>
+          </div>
+          {session.muted && (
+            <span
+              title="Notifications muted — right-click to unmute"
+              className="shrink-0 text-muted-foreground"
+            >
+              <BellOff className="h-3.5 w-3.5" aria-label="Notifications muted" />
+            </span>
           )}
+          <StatusBadge activity={session.activity} />
         </div>
-      </div>
-      <StatusBadge activity={session.activity} />
-    </div>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content
+          className="z-50 min-w-[11rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
+        >
+          <ContextMenu.Item
+            onSelect={toggleMute}
+            className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
+          >
+            <BellOff className="h-3.5 w-3.5" />
+            {session.muted ? "Unmute notifications" : "Mute notifications"}
+          </ContextMenu.Item>
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
   );
 }

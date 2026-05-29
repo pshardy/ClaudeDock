@@ -75,6 +75,11 @@ pub struct SessionSnapshot {
     /// discovery and cached. `None` for CLI/Desktop/SDK sessions or when no
     /// window could be resolved.
     pub ide: Option<crate::win::IdeWindow>,
+    /// User muted notifications for this session (Phase 4). Actor-owned: the poll
+    /// layer always emits `false` and the actor re-stamps the real value onto each
+    /// refreshed snapshot, exactly like the cached `ide` window above. In-memory
+    /// only — mute lasts the session's lifetime, not across app restarts.
+    pub muted: bool,
 }
 
 fn host_from_entrypoint(entrypoint: &Option<String>) -> String {
@@ -107,6 +112,9 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         // Resolved by the actor at discovery (needs the PID + Win32); the poll
         // layer only knows the session file.
         ide: None,
+        // Mute is actor-owned; the poll layer never sets it (re-stamped by the
+        // actor across refreshes, like `ide`).
+        muted: false,
     }
 }
 

@@ -51,4 +51,7 @@ export interface Session {
   kind: string | null;
   started_at: number | null;
   ide: IdeWindow | null;
+  /** User muted notifications for this session (right-click → Mute). In-memory
+   *  on the backend; resets when the session ends or the app restarts. */
+  muted: boolean;
 }

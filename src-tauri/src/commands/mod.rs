@@ -10,3 +10,4 @@
 pub mod focus_window;
 pub mod get_sessions;
 pub mod hooks;
+pub mod set_muted;

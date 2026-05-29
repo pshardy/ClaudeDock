@@ -1,5 +1,6 @@
 // Decide whether a "waiting" transition should raise a native toast, and raise
-// it. Two suppression gates, both logged:
+// it. Three suppression gates, all logged:
+//   0. muted      — the user muted notifications for this session.
 //   1. foreground — the hosting IDE window is already the active window.
 //   2. debounce   — we already fired for this session within DEBOUNCE.
 
@@ -23,6 +24,12 @@ fn last_fired() -> &'static Mutex<HashMap<String, Instant>> {
 /// A session just entered the Waiting state. Fire a toast unless suppressed.
 pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     let sid = &snap.session_id;
+
+    // Gate 0: the user muted this session → never toast it.
+    if snap.muted {
+        logging::log(&format!("SUPPRESS notify session={sid} reason=muted"));
+        return;
+    }
 
     // Gate 1: the hosting IDE is already foreground → the user sees it; no toast.
     if let Some(ide) = &snap.ide {
