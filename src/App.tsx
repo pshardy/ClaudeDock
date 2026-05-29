@@ -13,10 +13,16 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { Pin, PinOff } from "lucide-react";
 import { SessionList } from "@/components/SessionList";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { useSessions } from "@/store/sessions";
 import type { ConsentState, Session } from "@/types";
+
+// localStorage key for the pin (always-on-top) preference. Persisted in the
+// WebView2 data dir, so it survives relaunches. Default is pinned, matching the
+// window's `alwaysOnTop: true` config and the app's prior behavior.
+const PIN_KEY = "claudedock.pinned";
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);
@@ -28,6 +34,9 @@ function App() {
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
+  // Pin = always-on-top. Read once from localStorage; the effect below applies
+  // it to the OS window and re-persists on every toggle.
+  const [pinned, setPinned] = useState(() => localStorage.getItem(PIN_KEY) !== "false");
 
   useEffect(() => {
     // The backend emits the full canonical list on every change, so we just
@@ -88,9 +97,20 @@ function App() {
     return () => clearTimeout(t);
   }, [focusError, setFocusError]);
 
+  useEffect(() => {
+    // Reconcile the OS always-on-top flag with the remembered pin state — on
+    // mount (the window starts pinned per its config) and on every toggle — and
+    // persist the choice. skipTaskbar is left as-is: pinning only governs
+    // whether other windows may cover the panel.
+    void getCurrentWindow().setAlwaysOnTop(pinned);
+    localStorage.setItem(PIN_KEY, String(pinned));
+  }, [pinned]);
+
   const hidePanel = () => {
     void getCurrentWindow().hide();
   };
+
+  const togglePin = () => setPinned((p) => !p);
 
   const handleInstall = () => {
     setInstalling(true);
@@ -121,15 +141,37 @@ function App() {
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={hidePanel}
-          title="Hide to tray (re-open from the tray icon)"
-          aria-label="Hide to tray"
-          className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          ✕
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={togglePin}
+            aria-label={pinned ? "Unpin panel" : "Pin panel on top"}
+            aria-pressed={pinned}
+            title={
+              pinned
+                ? "Pinned — stays on top of other windows. Click to unpin."
+                : "Unpinned — other windows can cover it. Click to keep on top."
+            }
+            className={`flex h-6 w-6 items-center justify-center rounded transition-colors hover:bg-accent hover:text-foreground ${
+              pinned ? "text-foreground" : "text-muted-foreground"
+            }`}
+          >
+            {pinned ? (
+              <Pin className="h-3.5 w-3.5" />
+            ) : (
+              <PinOff className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={hidePanel}
+            title="Hide to tray (re-open from the tray icon)"
+            aria-label="Hide to tray"
+            className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            ✕
+          </button>
+        </div>
       </header>
 
       <SessionList />
