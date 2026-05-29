@@ -10,6 +10,7 @@ import type { ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
 import { basename, relativeTime, shortPath } from "@/lib/format";
+import { useSessions } from "@/store/sessions";
 import type { Session } from "@/types";
 
 // Hosts come from `host_from_entrypoint` in Rust: "VS Code", "CLI", "Desktop",
@@ -29,10 +30,15 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
   const focus = () => {
     if (!session.ide) return;
     // The backend resolves the live window from session_id (and verifies the
-    // handle still belongs to the IDE process), so we send only the id.
-    void invoke("focus_window", { sessionId: session.session_id }).catch(() => {
-      // Phase 4 surfaces denial (e.g. elevated IDE) as a tooltip; swallow for now.
-    });
+    // handle still belongs to the IDE process), so we send only the id. On
+    // failure (e.g. an elevated IDE we can't foreground) it returns a
+    // user-facing message we surface as a transient banner.
+    const { setFocusError } = useSessions.getState();
+    void invoke("focus_window", { sessionId: session.session_id })
+      .then(() => setFocusError(null))
+      .catch((err: unknown) => {
+        setFocusError(typeof err === "string" ? err : "Couldn't focus that window.");
+      });
   };
 
   return (

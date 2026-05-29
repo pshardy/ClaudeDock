@@ -1,0 +1,144 @@
+// Frontend-facing hook commands backing the first-run consent flow (Phase 4).
+//
+// On launch the panel calls `hook_consent_state`. If it reports "needs_consent"
+// the panel shows ConsentDialog with the exact commands we'd write, and the user
+// either installs (`install_hooks`) or skips (`skip_hook_consent`). Skipping
+// drops a marker in the app data dir so we don't nag every launch; once the
+// hooks are actually present-and-current the state reads "ok" regardless of the
+// marker, so a later manual/menu install silently satisfies the prompt too.
+//
+// The heavy lifting (idempotent merge, atomic write, read-only verify) stays in
+// `crate::hooks`; these are thin wrappers that also own the consent marker, which
+// lives in app data dir (Phase 5 will fold it into tauri-plugin-store).
+
+use crate::hooks::{self, installer, verifier, HOOK_EVENTS};
+use crate::logging;
+use serde::Serialize;
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+
+/// One installable hook: the lifecycle event and the exact command we'd register.
+#[derive(Serialize)]
+pub struct HookEntry {
+    pub event: String,
+    pub command: String,
+}
+
+/// What the panel needs to decide whether (and what) to prompt.
+#[derive(Serialize)]
+pub struct ConsentState {
+    /// "ok" (installed + current), "needs_consent", "skipped", or "error".
+    pub status: String,
+    /// Whether the bundled helper exe is present (install fails without it).
+    pub helper_present: bool,
+    /// Absolute path of the settings.json we'd modify (shown in the dialog).
+    pub settings_path: String,
+    /// The exact entries we'd install, for display.
+    pub entries: Vec<HookEntry>,
+    /// Human-readable detail (verify summary, or an error explanation).
+    pub detail: String,
+}
+
+/// Marker file recording an explicit user skip. Presence = "don't prompt".
+fn skip_marker(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("hook-consent-skipped"))
+}
+
+/// Report whether the consent dialog should show, and the data to show in it.
+#[tauri::command]
+pub fn hook_consent_state(app: AppHandle) -> ConsentState {
+    let (Some(settings), Some(helper)) = (hooks::settings_path(&app), hooks::helper_path()) else {
+        return ConsentState {
+            status: "error".into(),
+            helper_present: false,
+            settings_path: String::new(),
+            entries: Vec::new(),
+            detail: "Could not resolve settings.json or the helper path.".into(),
+        };
+    };
+
+    let helper_present = helper.exists();
+    let settings_path = settings.display().to_string();
+    let entries: Vec<HookEntry> = HOOK_EVENTS
+        .iter()
+        .map(|event| HookEntry {
+            event: (*event).to_string(),
+            command: hooks::command_for(event, &helper),
+        })
+        .collect();
+
+    let (status, detail) = match verifier::verify(&settings, &helper) {
+        Ok(st) if st.all_good() => ("ok", st.summary()),
+        Ok(st) => {
+            if skip_marker(&app).map(|p| p.exists()).unwrap_or(false) {
+                (
+                    "skipped",
+                    "Hook setup was skipped; install later from the tray menu.".to_string(),
+                )
+            } else {
+                ("needs_consent", st.summary())
+            }
+        }
+        // A malformed settings.json can't be safely auto-written — surface it but
+        // don't prompt (the panel only shows the dialog for "needs_consent").
+        Err(e) => ("error", e),
+    };
+
+    ConsentState {
+        status: status.to_string(),
+        helper_present,
+        settings_path,
+        entries,
+        detail,
+    }
+}
+
+/// Install (or update) our hooks on user consent. Mirrors the tray-menu install
+/// but also clears any prior skip marker so the state stays consistent.
+#[tauri::command]
+pub fn install_hooks(app: AppHandle) -> Result<String, String> {
+    let (Some(settings), Some(helper)) = (hooks::settings_path(&app), hooks::helper_path()) else {
+        return Err("Could not resolve settings.json or the helper path.".into());
+    };
+    if !helper.exists() {
+        return Err(format!(
+            "The hook helper is missing at {}. Rebuild claude-dock-hook, then try again.",
+            helper.display()
+        ));
+    }
+    match installer::install(&settings, &helper) {
+        Ok(report) => {
+            logging::log(&format!("hook install (consent) OK: {report}"));
+            if let Some(marker) = skip_marker(&app) {
+                let _ = std::fs::remove_file(marker);
+            }
+            Ok(format!(
+                "Installed {} Claude hooks. New sessions will report their state.",
+                HOOK_EVENTS.len()
+            ))
+        }
+        Err(e) => {
+            logging::log(&format!(
+                "hook install (consent) FAILED (settings.json untouched): {e}"
+            ));
+            Err(e)
+        }
+    }
+}
+
+/// Record that the user declined the first-run install so we stop prompting.
+#[tauri::command]
+pub fn skip_hook_consent(app: AppHandle) -> Result<(), String> {
+    let Some(marker) = skip_marker(&app) else {
+        return Err("Could not resolve the app data directory.".into());
+    };
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&marker, b"skipped\n").map_err(|e| format!("Could not record the skip: {e}"))?;
+    logging::log("hook consent skipped by user");
+    Ok(())
+}

@@ -17,6 +17,25 @@ export interface IdeWindow {
   title: string;
 }
 
+/** One hook we'd register in settings.json, shown in the consent dialog.
+ *  Mirrors `commands::hooks::HookEntry`. */
+export interface HookEntry {
+  /** Lifecycle event the hook fires on (Notification / Stop / …). */
+  event: string;
+  /** The exact command string written to settings.json. */
+  command: string;
+}
+
+/** First-run hook consent state. Mirrors `commands::hooks::ConsentState`.
+ *  Only `needs_consent` should surface the dialog. */
+export interface ConsentState {
+  status: "ok" | "needs_consent" | "skipped" | "error";
+  helper_present: boolean;
+  settings_path: string;
+  entries: HookEntry[];
+  detail: string;
+}
+
 /** One running Claude Code session, as the watcher actor sees it. */
 export interface Session {
   pid: number;

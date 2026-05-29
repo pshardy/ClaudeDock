@@ -53,7 +53,10 @@ pub fn run() {
         // pull the current session list to seed the panel on open.
         .invoke_handler(tauri::generate_handler![
             commands::focus_window::focus_window,
-            commands::get_sessions::get_sessions
+            commands::get_sessions::get_sessions,
+            commands::hooks::hook_consent_state,
+            commands::hooks::install_hooks,
+            commands::hooks::skip_hook_consent
         ])
         .setup(|app| {
             // Phase 1a detection layer: dual-sink logging + headless session watcher.

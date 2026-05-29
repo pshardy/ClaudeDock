@@ -11,11 +11,17 @@ interface SessionState {
   /** True once the first `sessions-update` has arrived — distinguishes "still
    *  connecting" from "connected, zero sessions". */
   ready: boolean;
+  /** User-facing message from the last failed focus attempt (e.g. an elevated
+   *  IDE we can't foreground), or null. App shows it as a transient banner. */
+  focusError: string | null;
   setSessions: (sessions: Session[]) => void;
+  setFocusError: (message: string | null) => void;
 }
 
 export const useSessions = create<SessionState>((set) => ({
   sessions: [],
   ready: false,
+  focusError: null,
   setSessions: (sessions) => set({ sessions, ready: true }),
+  setFocusError: (focusError) => set({ focusError }),
 }));
