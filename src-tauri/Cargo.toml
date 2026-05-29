@@ -56,5 +56,9 @@ windows = { version = "0.61", features = [
     # (claudedock://focus/<session_id>) the click handler reads back.
     "Data_Xml_Dom",
     "UI_Notifications",
+    # Smart-pin (win::topmost): a system-wide foreground WinEvent hook plus
+    # monitor geometry to tell maximized from full-screen windows.
+    "Win32_UI_Accessibility",
+    "Win32_Graphics_Gdi",
 ] }
 

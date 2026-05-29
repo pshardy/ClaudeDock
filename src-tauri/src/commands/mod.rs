@@ -7,7 +7,9 @@
 // the hidden helper items the `#[tauri::command]` attribute generates alongside
 // the function, which a re-export would not carry.
 
+pub mod dev;
 pub mod focus_window;
 pub mod get_sessions;
 pub mod hooks;
 pub mod set_muted;
+pub mod set_pin_mode;

@@ -23,6 +23,10 @@ mod foreground;
 mod hwnd_resolver;
 #[cfg(windows)]
 mod process_tree;
+// Smart-pin z-order watcher. `pub` so the `set_pin_mode` command and startup wiring
+// in lib.rs can reach it. Windows-only (no-op elsewhere; the command guards it).
+#[cfg(windows)]
+pub mod topmost;
 
 /// Result of a focus attempt. Maps 1:1 to the user-facing outcome the
 /// `focus_window` command reports. Platform-independent so the command can match

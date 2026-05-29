@@ -128,12 +128,14 @@ pub fn run() {
         // Frontend → backend intents: focus a session's IDE window by id, and
         // pull the current session list to seed the panel on open.
         .invoke_handler(tauri::generate_handler![
+            commands::dev::dev_heartbeat,
             commands::focus_window::focus_window,
             commands::get_sessions::get_sessions,
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
-            commands::set_muted::set_session_muted
+            commands::set_muted::set_session_muted,
+            commands::set_pin_mode::set_pin_mode
         ])
         .setup(|app| {
             // Phase 1a detection layer: dual-sink logging + headless session watcher.
@@ -157,6 +159,18 @@ pub fn run() {
                     "Test notification — this should be attributed to ClaudeDock.",
                 );
             }
+            // Capture the dock window's handle and start the smart-pin z-order
+            // watcher (Windows-only). The frontend sends the desired pin state via
+            // the `set_pin_mode` command once it mounts; the watcher then keeps the
+            // dock above all windows except the one you're actively using.
+            #[cfg(windows)]
+            if let Some(dock) = app.get_webview_window("main") {
+                match dock.hwnd() {
+                    Ok(h) => win::topmost::init(h.0 as isize),
+                    Err(e) => logging::log(&format!("pin: could not resolve dock HWND: {e}")),
+                }
+            }
+
             // Shared read-only mirror of the canonical session list. The actor
             // refreshes it on every emit; commands resolve sessions from it.
             let registry = state::new_registry();
@@ -178,6 +192,31 @@ pub fn run() {
             let argv: Vec<String> = std::env::args().collect();
             if let Some(session_id) = parse_focus_url(&argv) {
                 handle_focus_request(app.handle(), session_id);
+            }
+
+            // Dev-only webview self-heal. Debug builds load the panel from the
+            // Vite dev server; if it's momentarily unreachable the webview gets
+            // stuck on a "can't reach this page" error and never retries. The
+            // frontend pings `dev_heartbeat`; if those pings stop for a few
+            // seconds the page is stuck, so reload it — it recovers as soon as
+            // the dev server is back, no full restart needed. No-op in release
+            // (embedded frontend; the watchdog and the frontend ping are both
+            // compiled out / skipped).
+            #[cfg(debug_assertions)]
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    if commands::dev::since_last_heartbeat() > std::time::Duration::from_secs(6) {
+                        if let Some(win) = handle.get_webview_window("main") {
+                            let _ = handle.run_on_main_thread(move || {
+                                let _ = win.reload();
+                            });
+                            logging::log("dev: webview unresponsive >6s; reloading to recover dev-server connection");
+                            commands::dev::touch_heartbeat();
+                        }
+                    }
+                });
             }
 
             let show_item =

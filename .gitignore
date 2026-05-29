@@ -12,6 +12,12 @@ dist
 dist-ssr
 *.local
 
+# Local-only Claude preview/dev launch config (machine-specific)
+/.claude/launch.json
+
+# Ad-hoc debug screenshots (repo root only; real icons live under src-tauri/icons)
+/*.png
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -13,16 +13,35 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { Pin, PinOff } from "lucide-react";
+import { Check, Pin, PinOff } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { SessionList } from "@/components/SessionList";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { useSessions } from "@/store/sessions";
 import type { ConsentState, Session } from "@/types";
 
-// localStorage key for the pin (always-on-top) preference. Persisted in the
-// WebView2 data dir, so it survives relaunches. Default is pinned, matching the
-// window's `alwaysOnTop: true` config and the app's prior behavior.
+// Pin behavior. "always" floats above every window; "smart" floats but yields
+// below whichever window you're actively using; "off" is a normal window. The
+// backend (win::topmost) enforces it; we just pick and persist the choice.
+type PinMode = "always" | "smart" | "off";
+
+const PIN_MODES: { value: PinMode; label: string; hint: string }[] = [
+  { value: "always", label: "Always on top", hint: "Float above every window." },
+  { value: "smart", label: "Smart", hint: "Yield to the window you're using." },
+  { value: "off", label: "Unpinned", hint: "Normal window — others can cover it." },
+];
+
+// localStorage key for the pin preference (persisted in the WebView2 data dir, so
+// it survives relaunches). Default "always" matches the window's `alwaysOnTop`
+// config; old boolean values are migrated.
 const PIN_KEY = "claudedock.pinned";
+
+function readPinMode(): PinMode {
+  const v = localStorage.getItem(PIN_KEY);
+  if (v === "always" || v === "smart" || v === "off") return v;
+  if (v === "false") return "off"; // migrate the old unpinned boolean
+  return "always"; // default (and old "true" / unset)
+}
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);
@@ -34,9 +53,9 @@ function App() {
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
-  // Pin = always-on-top. Read once from localStorage; the effect below applies
-  // it to the OS window and re-persists on every toggle.
-  const [pinned, setPinned] = useState(() => localStorage.getItem(PIN_KEY) !== "false");
+  // Pin mode. Read once from localStorage; the effect below applies it to the OS
+  // window (via the backend) and re-persists on every change.
+  const [pinMode, setPinMode] = useState<PinMode>(readPinMode);
 
   useEffect(() => {
     // The backend emits the full canonical list on every change, so we just
@@ -98,19 +117,28 @@ function App() {
   }, [focusError, setFocusError]);
 
   useEffect(() => {
-    // Reconcile the OS always-on-top flag with the remembered pin state — on
-    // mount (the window starts pinned per its config) and on every toggle — and
-    // persist the choice. skipTaskbar is left as-is: pinning only governs
-    // whether other windows may cover the panel.
-    void getCurrentWindow().setAlwaysOnTop(pinned);
-    localStorage.setItem(PIN_KEY, String(pinned));
-  }, [pinned]);
+    // Dev only: the debug build loads from the Vite dev server, which can briefly
+    // disconnect and strand the webview on an error page. Ping the backend so its
+    // watchdog can reload us if these pings stop. Compiled to a no-op in
+    // production builds (which embed the frontend and never disconnect).
+    if (!import.meta.env.DEV) return;
+    const ping = () => void invoke("dev_heartbeat").catch(() => {});
+    ping();
+    const id = window.setInterval(ping, 2000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    // The backend owns the window behavior; we send the chosen mode — on mount
+    // (the window starts pinned per its config) and on every change — and
+    // remember it. See win::topmost / the set_pin_mode command.
+    void invoke("set_pin_mode", { mode: pinMode }).catch(() => {});
+    localStorage.setItem(PIN_KEY, pinMode);
+  }, [pinMode]);
 
   const hidePanel = () => {
     void getCurrentWindow().hide();
   };
-
-  const togglePin = () => setPinned((p) => !p);
 
   const handleInstall = () => {
     setInstalling(true);
@@ -142,26 +170,56 @@ function App() {
           )}
         </div>
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={togglePin}
-            aria-label={pinned ? "Unpin panel" : "Pin panel on top"}
-            aria-pressed={pinned}
-            title={
-              pinned
-                ? "Pinned — stays on top of other windows. Click to unpin."
-                : "Unpinned — other windows can cover it. Click to keep on top."
-            }
-            className={`flex h-6 w-6 items-center justify-center rounded transition-colors hover:bg-accent hover:text-foreground ${
-              pinned ? "text-foreground" : "text-muted-foreground"
-            }`}
-          >
-            {pinned ? (
-              <Pin className="h-3.5 w-3.5" />
-            ) : (
-              <PinOff className="h-3.5 w-3.5" />
-            )}
-          </button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                aria-label="Pin mode"
+                title={`Pin: ${PIN_MODES.find((m) => m.value === pinMode)!.label}`}
+                className={`flex h-6 w-6 items-center justify-center rounded outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-accent ${
+                  pinMode === "always" ? "text-foreground" : "text-muted-foreground"
+                }`}
+              >
+                {pinMode === "off" ? (
+                  <PinOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Pin className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                align="end"
+                sideOffset={6}
+                // Don't return focus to the trigger on close. Radix's default
+                // refocus leaves the pin button focused (a stray focus ring) and,
+                // because the button sits in the drag-region header, that parked
+                // focus is what made a later activating click start a stuck window
+                // drag. Dropping focus back to the body restores the known-good
+                // state the window has on first open.
+                onCloseAutoFocus={(e) => e.preventDefault()}
+                className="z-50 min-w-[14rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
+              >
+                {PIN_MODES.map((m) => (
+                  <DropdownMenu.Item
+                    key={m.value}
+                    onSelect={() => setPinMode(m.value)}
+                    className="flex cursor-pointer select-none items-start gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent"
+                  >
+                    <Check
+                      className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                        pinMode === m.value ? "opacity-100" : "opacity-0"
+                      }`}
+                    />
+                    <span className="flex flex-col">
+                      <span className="font-medium text-foreground">{m.label}</span>
+                      <span className="text-muted-foreground">{m.hint}</span>
+                    </span>
+                  </DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
           <button
             type="button"
             onClick={hidePanel}
