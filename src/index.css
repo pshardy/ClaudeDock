@@ -126,5 +126,32 @@
     }
   html {
     @apply font-sans;
+    /* The app is dark-only; hint native UI (scrollbars, controls, selection). */
+    color-scheme: dark;
     }
+}
+
+/* Themed scrollbars. WebView2 is Chromium, so we style the classic webkit
+   scrollbar — defining any rule opts out of the default white Fluent one. Colors
+   use theme tokens so they track the palette. Kept outside @layer base so the
+   pseudo-element rules aren't subject to layer ordering. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: var(--muted-foreground);
+  /* Transparent border + padding-box clip = a slim, inset rounded thumb. */
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--foreground);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
