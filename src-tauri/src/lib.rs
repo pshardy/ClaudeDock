@@ -66,6 +66,19 @@ pub fn run() {
                 .unwrap_or_else(|_| std::path::PathBuf::from("."))
                 .join("debug.log");
             logging::init(log_path);
+            // Register our toast identity so notifications read as "ClaudeDock"
+            // (not the PowerShell fallback). Best-effort; never fails startup.
+            notify::init_identity(app.handle());
+            // Diagnostic: `CLAUDEDOCK_TEST_TOAST=1` fires one toast at launch so
+            // the attribution name/icon can be eyeballed without waiting for a
+            // real "waiting" transition. No-op in normal runs.
+            if std::env::var_os("CLAUDEDOCK_TEST_TOAST").is_some() {
+                let _ = notify::toast(
+                    app.handle(),
+                    "ClaudeDock",
+                    "Test notification — this should be attributed to ClaudeDock.",
+                );
+            }
             // Shared read-only mirror of the canonical session list. The actor
             // refreshes it on every emit; commands resolve sessions from it.
             let registry = state::new_registry();

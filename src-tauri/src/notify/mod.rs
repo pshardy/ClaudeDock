@@ -7,3 +7,49 @@
 // suppression is logged with a reason, so the Phase 2 gate is auditable.
 
 pub mod dispatcher;
+
+#[cfg(windows)]
+mod win_identity;
+#[cfg(windows)]
+mod win_toast;
+
+/// Our toast AppUserModelID. Matches the bundle identifier so dev builds (where
+/// we register it ourselves) and installed builds (where the notification plugin
+/// would stamp this same id) attribute toasts identically.
+#[cfg(windows)]
+const APP_USER_MODEL_ID: &str = "com.claudedock.dev";
+
+/// Register the toast identity (AUMID + "ClaudeDock" display name + icon) so
+/// Windows stops attributing our toasts to PowerShell. Call once at startup;
+/// a no-op off Windows.
+#[cfg(windows)]
+pub fn init_identity<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    win_identity::register(app, APP_USER_MODEL_ID);
+}
+
+#[cfg(not(windows))]
+pub fn init_identity<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
+
+/// Raise a native toast. On Windows we own the AUMID so it reads "ClaudeDock";
+/// elsewhere we defer to the cross-platform notification plugin.
+pub fn toast<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = app; // toast identity is process-wide; no handle needed here
+        win_toast::show(APP_USER_MODEL_ID, title, body)
+    }
+    #[cfg(not(windows))]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        app.notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+            .map_err(|e| e.to_string())
+    }
+}

@@ -35,6 +35,10 @@ chrono = "0.4"
 tokio = { version = "1", features = ["net", "io-util"] }
 
 [target.'cfg(windows)'.dependencies]
+# Phase 4 polish: own the toast so its app identity is "ClaudeDock", not the
+# PowerShell fallback the notification plugin uses for unpackaged/dev builds.
+# (Already present transitively via tauri-plugin-notification; pinned direct.)
+tauri-winrt-notification = "0.7"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
@@ -44,5 +48,9 @@ windows = { version = "0.61", features = [
     # Phase 4 focus polish: token-elevation probe (detect "IDE is elevated,
     # tray is not" denials). AttachThreadInput is already under WindowsAndMessaging.
     "Win32_Security",
+    # Toast identity: register our AppUserModelID (DisplayName + icon) in the
+    # registry and stamp it onto this process so toasts read as "ClaudeDock".
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
 ] }
 

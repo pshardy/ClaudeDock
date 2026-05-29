@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Runtime};
-use tauri_plugin_notification::NotificationExt;
 
 /// Don't re-toast the same session more often than this.
 const DEBOUNCE: Duration = Duration::from_secs(5);
@@ -61,7 +60,7 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     let title = format!("Claude needs input — {host}");
     let body = format!("{location} is waiting for your response.");
 
-    match app.notification().builder().title(&title).body(&body).show() {
+    match super::toast(app, &title, &body) {
         Ok(()) => logging::log(&format!("NOTIFY session={sid} host={host} ({location})")),
         Err(e) => logging::log(&format!("NOTIFY failed session={sid}: {e}")),
     }
