@@ -1,11 +1,15 @@
 // Phase 1c: install / verify the Claude Code hooks that feed our IPC server.
 //
-// We register four hooks in ~/.claude/settings.json — Notification, Stop,
-// SessionStart, SessionEnd — each invoking the bundled claude-dock-hook.exe
-// with the hook name as an argument. Install is idempotent: entries are keyed
-// by the `claude-dock-hook` marker substring, so re-running updates the path in
-// place rather than duplicating. The verifier (read-only) runs every launch and
-// logs whether the hooks are present and point at the current exe.
+// We register seven hooks in ~/.claude/settings.json, each invoking the bundled
+// claude-dock-hook.exe with the hook name as an argument:
+//   - lifecycle: Notification, Stop, SessionStart, SessionEnd
+//   - activity:  UserPromptSubmit, PreToolUse, PostToolUse
+// The activity set gives IDE-hosted sessions (VS Code writes no `status` and the
+// extension suppresses the Notification hook) crisp push-based Busy/Waiting
+// instead of leaning on the 2.5s transcript poll. Install is idempotent: entries
+// are keyed by the `claude-dock-hook` marker substring, so re-running updates the
+// path in place rather than duplicating. The verifier (read-only) runs every
+// launch and logs whether the hooks are present and point at the current exe.
 //
 // Install is user-driven: the first-run consent dialog and the tray's
 // "Install / update Claude hooks" item both route through the `install_hooks`
@@ -19,8 +23,18 @@ use crate::logging;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Runtime};
 
-/// Hooks we register. All four are matcher-less session-lifecycle hooks.
-pub const HOOK_EVENTS: &[&str] = &["Notification", "Stop", "SessionStart", "SessionEnd"];
+/// Hooks we register. All are installed matcher-less: for the tool events
+/// (`PreToolUse`/`PostToolUse`) an omitted matcher means "all tools" per the
+/// hooks reference, and the non-tool events ignore matchers entirely.
+pub const HOOK_EVENTS: &[&str] = &[
+    "Notification",
+    "Stop",
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+];
 
 /// Bundled helper filename, expected next to the running tray exe.
 pub const HELPER_EXE: &str = "claude-dock-hook.exe";

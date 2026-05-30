@@ -1,7 +1,10 @@
 // claude-dock-hook.exe — the bundled hook helper Claude Code invokes.
 //
-// Claude Code runs this on Notification / Stop / SessionStart / SessionEnd,
-// passing the hook payload on stdin and the hook name as argv[1]. We wrap the
+// Claude Code runs this on the hooks in hooks::HOOK_EVENTS (Notification, Stop,
+// SessionStart, SessionEnd, UserPromptSubmit, PreToolUse, PostToolUse), passing
+// the hook payload on stdin and the hook name as argv[1]. This shim is
+// event-agnostic — it forwards whatever argv[1] it's given — so the set can grow
+// without touching it. We wrap the
 // payload in the versioned envelope (see ipc::event_schema — kept in sync by
 // hand, since linking the Tauri lib into this shim would bloat it from KBs to
 // MBs) and deliver it to the tray:

@@ -36,6 +36,15 @@ pub enum Activity {
     Unknown,
 }
 
+/// Tool calls that block waiting for the user, so a session sitting on one is
+/// `Waiting` (it should prompt you), not `Busy`: `AskUserQuestion` is a question
+/// with options, `ExitPlanMode` presents a plan for approval. Shared by the
+/// `PreToolUse` hook mapping (`Activity::from_hook`) and the transcript
+/// inferencer (`jsonl_infer`) so the push and pull channels agree. Other tools
+/// (Bash, Edit, …) run unattended, and a permission gate on them is not
+/// distinguishable from normal execution, so they stay `Busy`.
+pub(crate) const BLOCKING_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
+
 impl Activity {
     fn from_status(status: &Option<String>) -> Activity {
         match status.as_deref() {
@@ -45,14 +54,26 @@ impl Activity {
         }
     }
 
-    /// The activity a hook event asserts, if any. `Notification` means Claude is
-    /// blocked on the user; `Stop` means the turn finished (idle). `SessionStart`
-    /// is discovery-only and asserts nothing; `SessionEnd` is handled as a
-    /// removal by the actor, not here. Unknown events assert nothing.
-    fn from_hook(event: &str) -> Option<Activity> {
+    /// The activity a hook event asserts, if any.
+    /// - `Notification` → blocked on the user (`Waiting`). The VS Code extension
+    ///   owns its prompt UX and suppresses *this* hook, so VS Code sessions never
+    ///   see it — but they DO fire the lifecycle/activity hooks below.
+    /// - `UserPromptSubmit` / `PostToolUse` → a turn is in progress (`Busy`).
+    /// - `PreToolUse` → `Busy`, unless the tool blocks for the user (a question:
+    ///   `BLOCKING_TOOLS`), which is `Waiting` — surfacing it the instant it's
+    ///   asked rather than waiting for the transcript poll to notice.
+    /// - `Stop` → the turn finished (`Idle`).
+    /// `SessionStart` is discovery-only and `SessionEnd` is handled as a removal
+    /// by the actor, not here; both (and any unknown event) assert nothing.
+    fn from_hook(event: &str, tool_name: Option<&str>) -> Option<Activity> {
         match event {
             "Notification" => Some(Activity::Waiting),
             "Stop" => Some(Activity::Idle),
+            "UserPromptSubmit" | "PostToolUse" => Some(Activity::Busy),
+            "PreToolUse" => Some(match tool_name {
+                Some(t) if BLOCKING_TOOLS.contains(&t) => Activity::Waiting,
+                _ => Activity::Busy,
+            }),
             _ => None,
         }
     }

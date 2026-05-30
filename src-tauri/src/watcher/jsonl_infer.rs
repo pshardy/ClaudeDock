@@ -163,8 +163,12 @@ fn mtime_ms(path: &Path) -> Option<i64> {
 /// Read the file tail and classify from the last *meaningful* record. We scan
 /// backwards past records that assert nothing (metadata: last-prompt, ai-title,
 /// mode, attachments, ...) and decide on the first one that does:
-///   - `assistant` → classify by its `stop_reason` (tool_use=Busy, done=Idle),
-///     unless a `user` record is newer (a freshly submitted prompt) → Busy.
+///   - `assistant` → Busy if it has a `tool_use` block (Waiting if that tool
+///     blocks for you), else classify by `stop_reason`; a newer `user` record (a
+///     fresh prompt or tool_result) overrides to Busy. We key on the block, not
+///     `stop_reason`, because the VS Code extension splits a message into one
+///     record per content block and labels tool calls `end_turn` — so the tail
+///     is unreliable for "done", and only "working" can be read from it directly.
 ///   - `system`/`compact_boundary` reached before any `assistant` → Idle. After
 ///     `/compact` the transcript ends with the boundary plus re-injected summary
 ///     and `user` records; those are context, not a pending prompt, so the
@@ -209,16 +213,23 @@ fn read_tail_activity(path: &Path) -> Option<Activity> {
                 if trailing_user {
                     return Some(Activity::Busy);
                 }
+                // Classify by content blocks, not `stop_reason`. VS Code writes one
+                // record per block (thinking / text / tool_use), each carrying the
+                // *message's* stop_reason — and tool-invoking records are often
+                // labelled `end_turn`, so trusting stop_reason misreads active tool
+                // work as Idle and flaps the state. A blocking tool (a question /
+                // plan approval) is Waiting; any other tool_use block means work
+                // continues (Busy); only a tool-less record falls back to stop_reason.
+                if assistant_awaits_user(&v) {
+                    return Some(Activity::Waiting);
+                }
+                if assistant_has_tool_use(&v) {
+                    return Some(Activity::Busy);
+                }
                 let stop_reason = v
                     .get("message")
                     .and_then(|m| m.get("stop_reason"))
                     .and_then(|s| s.as_str());
-                // A pending tool call that blocks for you — a question
-                // (AskUserQuestion) or plan approval (ExitPlanMode) — means Claude
-                // is waiting on you, even though `stop_reason` is `tool_use`.
-                if stop_reason == Some("tool_use") && assistant_awaits_user(&v) {
-                    return Some(Activity::Waiting);
-                }
                 return Some(classify(stop_reason));
             }
             Some("system")
@@ -239,15 +250,22 @@ fn read_tail_activity(path: &Path) -> Option<Activity> {
     }
 }
 
-/// Tool calls that always block waiting for the user, so a session sitting on
-/// one is `Waiting` (it should prompt you), not `Busy`. `AskUserQuestion` is a
-/// question with options; `ExitPlanMode` presents a plan for approval. Other
-/// tools (Bash, Edit, ...) run on their own, and a permission gate on them is not
-/// distinguishable from normal execution in the transcript, so they stay Busy.
-const BLOCKING_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
+/// True if the assistant record contains any `tool_use` content block — i.e.
+/// Claude is invoking a tool, so work continues regardless of `stop_reason`.
+fn assistant_has_tool_use(v: &serde_json::Value) -> bool {
+    v.get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+        })
+}
 
 /// True if the assistant record's content includes a `tool_use` for a tool that
-/// blocks for the user (see `BLOCKING_TOOLS`).
+/// blocks for the user (see `super::BLOCKING_TOOLS`, shared with the `PreToolUse`
+/// hook mapping so push and pull agree).
 fn assistant_awaits_user(v: &serde_json::Value) -> bool {
     let Some(blocks) = v
         .get("message")
@@ -260,7 +278,7 @@ fn assistant_awaits_user(v: &serde_json::Value) -> bool {
         b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
             && b.get("name")
                 .and_then(|n| n.as_str())
-                .is_some_and(|name| BLOCKING_TOOLS.contains(&name))
+                .is_some_and(|name| super::BLOCKING_TOOLS.contains(&name))
     })
 }
 
@@ -366,6 +384,39 @@ mod tests {
         assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
 
         std::fs::write(&path, format!("{ask}\n{answer}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The VS Code case: the extension labels tool-invoking records `end_turn`
+    /// (and splits a message into per-block records). We must read the `tool_use`
+    /// block and stay Busy/Waiting, not trust `end_turn` and flip to Idle. A
+    /// genuinely tool-less `end_turn` record is still Idle.
+    #[test]
+    fn tail_reads_end_turn_with_tool_use_by_block_not_stop_reason() {
+        let dir = std::env::temp_dir().join(format!("cd-jsonl-vscode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+
+        // end_turn stamped on a tool_use block → still Busy (work in progress).
+        let tool = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#;
+        std::fs::write(&path, format!("{tool}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+
+        // end_turn stamped on a blocking tool → Waiting.
+        let ask = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}"#;
+        std::fs::write(&path, format!("{ask}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Waiting));
+
+        // A tool-less end_turn record (pure text) is genuinely Idle.
+        let text = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#;
+        std::fs::write(&path, format!("{text}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Idle));
+
+        // A tool-less record mid-message (stop_reason tool_use) → Busy (more coming).
+        let midtext = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"let me check"}]}}"#;
+        std::fs::write(&path, format!("{midtext}\n")).unwrap();
         assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
 
         let _ = std::fs::remove_dir_all(&dir);

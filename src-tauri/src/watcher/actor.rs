@@ -23,6 +23,12 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 pub type WatcherTx = std::sync::mpsc::Sender<WatcherMsg>;
 
+/// For IDE-hosted (VS Code) sessions, how long a `Busy` hook stays authoritative
+/// over a conflicting transcript `Idle`. Hooks fire on every prompt / tool /
+/// turn-end, so a gap longer than this means the session has genuinely gone quiet
+/// (or hooks were lost) and the transcript is the better guess by then.
+const HOOK_STALE_MS: i64 = 90_000;
+
 /// Messages into the actor.
 pub enum WatcherMsg {
     /// One poll cycle's worth of sessions whose process is confirmed alive.
@@ -39,6 +45,10 @@ pub struct HookSignal {
     pub session_id: String,
     pub event: String,
     pub ts: i64,
+    /// For tool events (`PreToolUse`/`PostToolUse`), the `tool_name` from the
+    /// payload — lets `PreToolUse` tell a blocking tool (a question) from
+    /// ordinary work. `None` for non-tool events.
+    pub tool_name: Option<String>,
 }
 
 /// Canonical per-session state: the latest poll snapshot beside the latest hook
@@ -81,14 +91,18 @@ struct PendingHook {
 /// "awaiting your input" latch. Mutates `f.raw_activity` and `f.awaiting_input`.
 ///
 /// Why a latch instead of a pure map: a VS Code (`claude-vscode`) session writes
-/// no `status` and never fires Claude's `Notification` hook (verified from live
-/// hook history), so on its own it only ever reads Busy/Idle from transcript
-/// inference and never reaches `Waiting` — the state that raises the toast. But
-/// `Waiting` must be *transient* ("needs you now"), not a permanent label: a
-/// finished turn you've already seen, or one that was already done when the app
-/// started, should read `Idle`. So we synthesize `Waiting` only on the real
-/// Busy→Idle edge while the IDE window isn't foreground, and clear it once you
-/// look at that window (which also covers clicking the row to focus it).
+/// no `status`, and the extension owns its prompt UX so it suppresses Claude's
+/// `Notification` hook (verified from live hook history) — the signal that means
+/// "blocked on you, raise the toast." VS Code *does* fire the lifecycle/activity
+/// hooks (UserPromptSubmit/Pre+PostToolUse/Stop) so Busy/Idle is now push-driven,
+/// but with `Notification` missing a plain turn-end (`Stop`) is indistinguishable
+/// from "finished, awaiting you." So we synthesize that `Waiting`: it must be
+/// *transient* ("needs you now"), not a permanent label — a finished turn you've
+/// already seen, or one already done when the app started, should read `Idle`. We
+/// flag it only on the real Busy→Idle edge while the IDE window isn't foreground,
+/// and clear it once you look at that window (which also covers clicking the row
+/// to focus it). (An explicit question — AskUserQuestion/ExitPlanMode — is a
+/// *real* `Waiting` via the `PreToolUse` hook or inference, not this latch.)
 fn resolve_display(f: &mut Fused) -> Activity {
     let raw = fuse(f);
     let prev_raw = std::mem::replace(&mut f.raw_activity, raw.clone());
@@ -104,19 +118,31 @@ fn resolve_display(f: &mut Fused) -> Activity {
             .map(|w| crate::win::is_foreground(w.hwnd))
             .unwrap_or(false);
 
-    let (latch, display) =
-        update_latch(&prev_raw, &raw, ide_jsonl, foreground, f.awaiting_input);
+    // The latch may only arm on a *hook*-sourced Idle (the Stop hook): a
+    // transcript-inferred Idle is too noisy to trust as "the turn finished".
+    let idle_from_hook = matches!(f.hook_activity, Some(Activity::Idle));
+    let (latch, display) = update_latch(
+        &prev_raw,
+        &raw,
+        ide_jsonl,
+        foreground,
+        idle_from_hook,
+        f.awaiting_input,
+    );
     f.awaiting_input = latch;
     display
 }
 
 /// Pure latch transition — the testable core of `resolve_display`. Returns the
-/// new latch value and the activity to display.
+/// new latch value and the activity to display. `idle_from_hook` is true only
+/// when the current Idle came from the Stop hook; the latch arms on the Busy→Idle
+/// edge only then, since a transcript-inferred Idle can be a mid-turn pause.
 fn update_latch(
     prev_raw: &Activity,
     raw: &Activity,
     ide_jsonl: bool,
     foreground: bool,
+    idle_from_hook: bool,
     latch: bool,
 ) -> (bool, Activity) {
     if !ide_jsonl {
@@ -125,8 +151,9 @@ fn update_latch(
     let new_latch = if *raw == Activity::Busy {
         // Working (or you just responded) — nothing is pending.
         false
-    } else if *raw == Activity::Idle && *prev_raw == Activity::Busy {
-        // Turn just finished: flag for attention unless you're already looking.
+    } else if *raw == Activity::Idle && *prev_raw == Activity::Busy && idle_from_hook {
+        // Turn just finished *per the Stop hook* (the reliable turn-end signal):
+        // flag for attention unless you're already looking.
         !foreground
     } else if latch && foreground {
         // Still flagged, but you've now looked at the window — acknowledged.
@@ -142,22 +169,46 @@ fn update_latch(
     (new_latch, display)
 }
 
-/// Fuse a session's poll + hook state into one activity.
+/// Fuse a session's poll + hook state into one activity. IDE-hosted sessions
+/// (VS Code: a resolved window but no `status`) get the surgical anti-flap rule;
+/// CLI/Rider fuse purely by recency.
 fn fuse(f: &Fused) -> Activity {
-    fuse_activity(&f.poll_activity, f.poll_ts, f.hook_activity.as_ref(), f.hook_ts)
+    let ide_jsonl = f.snap.ide.is_some() && f.snap.status_raw.is_none();
+    fuse_activity(
+        &f.poll_activity,
+        f.poll_ts,
+        f.hook_activity.as_ref(),
+        f.hook_ts,
+        ide_jsonl,
+    )
 }
 
-/// The pure fusion rule. Freshest real signal wins; `Unknown` counts as "no
-/// opinion" and never beats a real state. A missing timestamp sorts oldest
-/// (ts=0). On an exact-ts tie the hook wins, since hooks are the primary
-/// channel. Kept scalar (no `Fused`/`SessionSnapshot`) so it is directly
-/// unit-testable.
+/// The fusion rule. Freshest real signal wins; `Unknown` counts as "no opinion"
+/// and never beats a real state. A missing timestamp sorts oldest (ts=0). On an
+/// exact-ts tie the hook wins, since hooks are the primary channel. The one
+/// exception is the `ide_jsonl` anti-flap guard below. Kept scalar (no
+/// `Fused`/`SessionSnapshot`) so it is directly unit-testable.
 fn fuse_activity(
     poll: &Activity,
     poll_ts: Option<i64>,
     hook: Option<&Activity>,
     hook_ts: Option<i64>,
+    ide_jsonl: bool,
 ) -> Activity {
+    // Surgical anti-flap rule for IDE-hosted (VS Code) sessions: a transcript
+    // `Idle` must never override a still-fresh `Busy` hook. The transcript tail is
+    // unreliable for "done" (VS Code splits a message into per-block records and
+    // labels tool calls `end_turn`) and its timestamp is the file mtime — always
+    // "now" — so plain recency would let that fake Idle beat the correct hook every
+    // cycle. Trust the hook only while it's fresh; once it's older than
+    // HOOK_STALE_MS the session has genuinely gone quiet and the transcript wins.
+    if ide_jsonl
+        && *poll == Activity::Idle
+        && hook == Some(&Activity::Busy)
+        && poll_ts.unwrap_or(0).saturating_sub(hook_ts.unwrap_or(0)) <= HOOK_STALE_MS
+    {
+        return Activity::Busy;
+    }
     let candidates = [
         (poll.clone(), poll_ts.unwrap_or(0), false),
         (
@@ -316,8 +367,9 @@ fn apply_hook<R: Runtime>(
         return;
     }
 
-    // SessionStart asserts no activity (discovery only); Notification/Stop do.
-    let Some(activity) = Activity::from_hook(&sig.event) else {
+    // SessionStart asserts no activity (discovery only); the activity-bearing
+    // events (Notification/Stop/UserPromptSubmit/Pre+PostToolUse) map via from_hook.
+    let Some(activity) = Activity::from_hook(&sig.event, sig.tool_name.as_deref()) else {
         return;
     };
 
@@ -461,38 +513,42 @@ fn log_ended(f: &Fused, id: &str) {
 mod tests {
     use super::*;
 
+    // fuse_activity signature: (poll, poll_ts, hook, hook_ts, ide_jsonl).
     #[test]
     fn ide_session_gets_state_from_hook() {
         // The core case: IDE-hosted session never writes `status` (poll=Unknown),
         // so the hook is the only signal.
-        let got = fuse_activity(&Activity::Unknown, None, Some(&Activity::Waiting), Some(100));
+        let got = fuse_activity(&Activity::Unknown, None, Some(&Activity::Waiting), Some(100), true);
         assert_eq!(got, Activity::Waiting);
     }
 
     #[test]
     fn ide_session_without_hook_is_unknown() {
         // No poll status, no hook yet → honestly Unknown, never guessed.
-        let got = fuse_activity(&Activity::Unknown, None, None, None);
+        let got = fuse_activity(&Activity::Unknown, None, None, None, true);
         assert_eq!(got, Activity::Unknown);
     }
 
     #[test]
     fn fresher_poll_beats_older_hook() {
         // CLI session: poll status is newer than a stale hook → poll wins.
-        let got = fuse_activity(&Activity::Busy, Some(200), Some(&Activity::Waiting), Some(100));
+        let got =
+            fuse_activity(&Activity::Busy, Some(200), Some(&Activity::Waiting), Some(100), false);
         assert_eq!(got, Activity::Busy);
     }
 
     #[test]
     fn fresher_hook_beats_older_poll() {
-        let got = fuse_activity(&Activity::Idle, Some(100), Some(&Activity::Waiting), Some(200));
+        let got =
+            fuse_activity(&Activity::Idle, Some(100), Some(&Activity::Waiting), Some(200), false);
         assert_eq!(got, Activity::Waiting);
     }
 
     #[test]
     fn exact_tie_prefers_hook() {
         // Equal timestamps: the primary channel (hook) wins.
-        let got = fuse_activity(&Activity::Busy, Some(100), Some(&Activity::Idle), Some(100));
+        let got =
+            fuse_activity(&Activity::Busy, Some(100), Some(&Activity::Idle), Some(100), false);
         assert_eq!(got, Activity::Idle);
     }
 
@@ -500,69 +556,133 @@ mod tests {
     fn unknown_poll_never_beats_real_hook_even_if_newer() {
         // Unknown is "no opinion": a newer Unknown poll must not clobber a real
         // hook state.
-        let got = fuse_activity(&Activity::Unknown, Some(999), Some(&Activity::Waiting), Some(100));
+        let got =
+            fuse_activity(&Activity::Unknown, Some(999), Some(&Activity::Waiting), Some(100), false);
         assert_eq!(got, Activity::Waiting);
     }
 
     #[test]
     fn poll_only_when_no_hook() {
-        let got = fuse_activity(&Activity::Busy, Some(100), None, None);
+        let got = fuse_activity(&Activity::Busy, Some(100), None, None, false);
         assert_eq!(got, Activity::Busy);
     }
 
-    // The VS Code latch: `update_latch(prev_raw, raw, ide_jsonl, foreground, latch)`.
+    #[test]
+    fn ide_poll_idle_does_not_override_fresh_hook_busy() {
+        // THE anti-flap fix: VS Code transcript flips to a fake Idle (always-fresh
+        // mtime) mid-turn; a still-fresh Busy hook must win so we don't flap/notify.
+        let got =
+            fuse_activity(&Activity::Idle, Some(1000), Some(&Activity::Busy), Some(900), true);
+        assert_eq!(got, Activity::Busy);
+        // The same combination on a CLI session (ide_jsonl=false) is plain recency.
+        let cli =
+            fuse_activity(&Activity::Idle, Some(1000), Some(&Activity::Busy), Some(900), false);
+        assert_eq!(cli, Activity::Idle);
+    }
+
+    #[test]
+    fn ide_stale_hook_busy_yields_to_poll_idle() {
+        // Once the Busy hook is older than HOOK_STALE_MS the session is genuinely
+        // quiet, so a fresh transcript Idle takes over (no stuck-Busy).
+        let got = fuse_activity(
+            &Activity::Idle,
+            Some(900 + HOOK_STALE_MS + 1),
+            Some(&Activity::Busy),
+            Some(900),
+            true,
+        );
+        assert_eq!(got, Activity::Idle);
+    }
+
+    #[test]
+    fn ide_poll_waiting_still_surfaces_over_hook_busy() {
+        // The guard is Idle-only: a transcript Waiting (a pending question) must
+        // still surface over a Busy hook (feature: question → Waiting in VS Code).
+        let got =
+            fuse_activity(&Activity::Waiting, Some(1000), Some(&Activity::Busy), Some(900), true);
+        assert_eq!(got, Activity::Waiting);
+    }
+
+    // The VS Code latch: update_latch(prev_raw, raw, ide_jsonl, foreground,
+    // idle_from_hook, latch).
     #[test]
     fn latch_non_ide_sessions_display_raw_unchanged() {
         use Activity::*;
         // CLI/Rider/Desktop (ide_jsonl=false): never latched, raw passes through.
-        assert_eq!(update_latch(&Busy, &Idle, false, false, false), (false, Idle));
-        assert_eq!(update_latch(&Busy, &Idle, false, false, true), (false, Idle));
+        assert_eq!(update_latch(&Busy, &Idle, false, false, false, false), (false, Idle));
+        assert_eq!(update_latch(&Busy, &Idle, false, false, false, true), (false, Idle));
     }
 
     #[test]
     fn latch_arms_on_finish_edge_when_not_foreground() {
         use Activity::*;
-        // Busy→Idle while you're NOT looking → Waiting (and the toast edge).
-        assert_eq!(update_latch(&Busy, &Idle, true, false, false), (true, Waiting));
+        // Busy→Idle via the Stop hook while you're NOT looking → Waiting (toast edge).
+        assert_eq!(update_latch(&Busy, &Idle, true, false, true, false), (true, Waiting));
+    }
+
+    #[test]
+    fn latch_does_not_arm_on_transcript_idle() {
+        use Activity::*;
+        // THE false-notification fix: a Busy→Idle edge whose Idle is NOT from the
+        // Stop hook (idle_from_hook=false) must not arm — the transcript flips to a
+        // fake Idle mid-turn, which used to fire a spurious "ready" toast.
+        assert_eq!(update_latch(&Busy, &Idle, true, false, false, false), (false, Idle));
     }
 
     #[test]
     fn latch_stays_clear_on_finish_edge_when_foreground() {
         use Activity::*;
-        // Busy→Idle while you ARE looking → stays Idle, no flag, no toast.
-        assert_eq!(update_latch(&Busy, &Idle, true, true, false), (false, Idle));
+        // Busy→Idle (hook) while you ARE looking → stays Idle, no flag, no toast.
+        assert_eq!(update_latch(&Busy, &Idle, true, true, true, false), (false, Idle));
     }
 
     #[test]
     fn latch_not_armed_for_session_discovered_already_idle() {
         use Activity::*;
-        // The "old loaded session": no Busy→Idle edge (prev is Unknown) → Idle.
-        assert_eq!(update_latch(&Unknown, &Idle, true, false, false), (false, Idle));
+        // The "old loaded session": no Busy→Idle edge (prev is Unknown) → Idle,
+        // even if the idle is hook-sourced.
+        assert_eq!(update_latch(&Unknown, &Idle, true, false, true, false), (false, Idle));
     }
 
     #[test]
     fn latch_clears_when_you_look_at_the_window() {
         use Activity::*;
         // Latched Waiting, still idle, but now the IDE is foreground → acknowledged.
-        assert_eq!(update_latch(&Idle, &Idle, true, true, true), (false, Idle));
+        assert_eq!(update_latch(&Idle, &Idle, true, true, false, true), (false, Idle));
         // Until then it persists across idle cycles.
-        assert_eq!(update_latch(&Idle, &Idle, true, false, true), (true, Waiting));
+        assert_eq!(update_latch(&Idle, &Idle, true, false, false, true), (true, Waiting));
     }
 
     #[test]
     fn latch_clears_when_new_work_starts() {
         use Activity::*;
         // You responded (or Claude resumed) → Busy clears the latch.
-        assert_eq!(update_latch(&Idle, &Busy, true, false, true), (false, Busy));
+        assert_eq!(update_latch(&Idle, &Busy, true, false, false, true), (false, Busy));
     }
 
     #[test]
-    fn from_hook_maps_only_notification_and_stop() {
-        assert_eq!(Activity::from_hook("Notification"), Some(Activity::Waiting));
-        assert_eq!(Activity::from_hook("Stop"), Some(Activity::Idle));
+    fn from_hook_maps_lifecycle_and_activity_events() {
+        use Activity::*;
+        // Blocked-on-user and turn-end.
+        assert_eq!(Activity::from_hook("Notification", None), Some(Waiting));
+        assert_eq!(Activity::from_hook("Stop", None), Some(Idle));
+        // Turn in progress.
+        assert_eq!(Activity::from_hook("UserPromptSubmit", None), Some(Busy));
+        assert_eq!(Activity::from_hook("PostToolUse", Some("Bash")), Some(Busy));
+        // PreToolUse is tool-aware: a blocking tool is Waiting, others Busy.
+        assert_eq!(Activity::from_hook("PreToolUse", Some("Bash")), Some(Busy));
+        assert_eq!(
+            Activity::from_hook("PreToolUse", Some("AskUserQuestion")),
+            Some(Waiting)
+        );
+        assert_eq!(
+            Activity::from_hook("PreToolUse", Some("ExitPlanMode")),
+            Some(Waiting)
+        );
+        assert_eq!(Activity::from_hook("PreToolUse", None), Some(Busy));
         // Discovery-only / removal / unknown assert nothing.
-        assert_eq!(Activity::from_hook("SessionStart"), None);
-        assert_eq!(Activity::from_hook("SessionEnd"), None);
-        assert_eq!(Activity::from_hook("Whatever"), None);
+        assert_eq!(Activity::from_hook("SessionStart", None), None);
+        assert_eq!(Activity::from_hook("SessionEnd", None), None);
+        assert_eq!(Activity::from_hook("Whatever", None), None);
     }
 }

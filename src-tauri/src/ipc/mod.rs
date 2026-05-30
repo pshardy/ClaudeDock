@@ -107,10 +107,18 @@ pub(crate) fn process_event_line<R: Runtime>(
             // `status`) get real activity. Needs a session_id to join on; an
             // event without one can't be fused, only logged above.
             if let Some(session_id) = event.session_id.clone() {
+                // tool_name lives in the raw payload (PreToolUse/PostToolUse only);
+                // the actor uses it to tell a blocking question from ordinary work.
+                let tool_name = event
+                    .payload
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 let _ = hook_tx.send(WatcherMsg::Hook(HookSignal {
                     session_id,
                     event: event.event.clone(),
                     ts: event.ts,
+                    tool_name,
                 }));
             }
         }
