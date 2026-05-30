@@ -29,10 +29,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::Activity;
 
-/// How much of the transcript tail to read. One assistant turn (thinking + text
-/// + tool_use, plus the tool_result/user records around it) can be sizable, and
-/// we must reach back to the last *assistant* record, so keep this generous.
-const TAIL_BYTES: u64 = 128 * 1024;
+/// How much of the transcript tail to read. Must comfortably reach back past a
+/// post-`/compact` block (a `compact_boundary` plus the re-injected summary and
+/// attachment records — ~100 KB observed) to the boundary itself, so keep this
+/// generous. Reads are seek-based and mtime-cached, so a large window is cheap
+/// even on a multi-GB transcript.
+const TAIL_BYTES: u64 = 256 * 1024;
 
 /// Minimum gap between full project-dir scans for a session whose transcript the
 /// fast path can't find. The cheap fast-path guess still runs every cycle, so a
@@ -159,14 +161,20 @@ fn mtime_ms(path: &Path) -> Option<i64> {
 }
 
 /// Read the file tail and classify from the last *meaningful* record. We scan
-/// backwards past metadata records (last-prompt, ai-title, mode, ...) — which
-/// assert nothing — to the first `assistant` or `user` record:
-///   - `assistant` → classify by its `stop_reason` (tool_use=Busy, done=Idle).
-///   - `user`      → Busy. A trailing user record is the prompt you just
-///     submitted (or a tool_result Claude is about to act on); it lands *before*
-///     Claude writes its first assistant record, so keying on it makes "Working"
-///     appear within a poll cycle instead of lagging until the first token.
-/// Returns `None` (honestly Unknown — never a guess) if neither is in the tail.
+/// backwards past records that assert nothing (metadata: last-prompt, ai-title,
+/// mode, attachments, ...) and decide on the first one that does:
+///   - `assistant` → classify by its `stop_reason` (tool_use=Busy, done=Idle),
+///     unless a `user` record is newer (a freshly submitted prompt) → Busy.
+///   - `system`/`compact_boundary` reached before any `assistant` → Idle. After
+///     `/compact` the transcript ends with the boundary plus re-injected summary
+///     and `user` records; those are context, not a pending prompt, so the
+///     session is awaiting your input. (If Claude were already answering
+///     post-compact, its assistant record would be newer and returned first.)
+///   - `user` (with no assistant/boundary yet) → Busy: the prompt you just
+///     submitted lands before Claude's first assistant record, so keying on it
+///     makes "Working" appear within a poll cycle instead of lagging.
+/// Returns `None` (honestly Unknown — never a guess) if nothing decisive is in
+/// the tail.
 fn read_tail_activity(path: &Path) -> Option<Activity> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -185,6 +193,7 @@ fn read_tail_activity(path: &Path) -> Option<Activity> {
         lines.remove(0);
     }
 
+    let mut trailing_user = false;
     for line in lines.iter().rev() {
         let line = line.trim();
         if line.is_empty() {
@@ -197,18 +206,62 @@ fn read_tail_activity(path: &Path) -> Option<Activity> {
         };
         match v.get("type").and_then(|t| t.as_str()) {
             Some("assistant") => {
+                if trailing_user {
+                    return Some(Activity::Busy);
+                }
                 let stop_reason = v
                     .get("message")
                     .and_then(|m| m.get("stop_reason"))
                     .and_then(|s| s.as_str());
+                // A pending tool call that blocks for you — a question
+                // (AskUserQuestion) or plan approval (ExitPlanMode) — means Claude
+                // is waiting on you, even though `stop_reason` is `tool_use`.
+                if stop_reason == Some("tool_use") && assistant_awaits_user(&v) {
+                    return Some(Activity::Waiting);
+                }
                 return Some(classify(stop_reason));
             }
-            Some("user") => return Some(Activity::Busy),
-            // Metadata / unrecognized record — keep scanning backwards.
+            Some("system")
+                if v.get("subtype").and_then(|s| s.as_str()) == Some("compact_boundary") =>
+            {
+                return Some(Activity::Idle);
+            }
+            Some("user") => trailing_user = true,
+            // Metadata / attachments / other system records — assert nothing.
             _ => continue,
         }
     }
-    None
+    // Only user record(s) and nothing else (a fresh session's first prompt).
+    if trailing_user {
+        Some(Activity::Busy)
+    } else {
+        None
+    }
+}
+
+/// Tool calls that always block waiting for the user, so a session sitting on
+/// one is `Waiting` (it should prompt you), not `Busy`. `AskUserQuestion` is a
+/// question with options; `ExitPlanMode` presents a plan for approval. Other
+/// tools (Bash, Edit, ...) run on their own, and a permission gate on them is not
+/// distinguishable from normal execution in the transcript, so they stay Busy.
+const BLOCKING_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
+
+/// True if the assistant record's content includes a `tool_use` for a tool that
+/// blocks for the user (see `BLOCKING_TOOLS`).
+fn assistant_awaits_user(v: &serde_json::Value) -> bool {
+    let Some(blocks) = v
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+    else {
+        return false;
+    };
+    blocks.iter().any(|b| {
+        b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+            && b.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|name| BLOCKING_TOOLS.contains(&name))
+    })
 }
 
 /// Map an assistant record's `stop_reason` to an activity.
@@ -288,6 +341,61 @@ mod tests {
         // Previous turn finished, then the user submitted a new prompt.
         writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[]}}}}"#).unwrap();
         writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text"}}]}}}}"#).unwrap();
+        f.flush().unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pending question (AskUserQuestion) or plan approval reads as Waiting so
+    /// it prompts you, even though stop_reason is `tool_use`. A normal tool stays
+    /// Busy, and an answered question (trailing tool_result) resumes to Busy.
+    #[test]
+    fn tail_reads_pending_question_as_waiting() {
+        let dir = std::env::temp_dir().join(format!("cd-jsonl-q-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+
+        let ask = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}"#;
+        let bash = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#;
+        let answer = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}"#;
+
+        std::fs::write(&path, format!("{ask}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Waiting));
+
+        std::fs::write(&path, format!("{bash}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+
+        std::fs::write(&path, format!("{ask}\n{answer}\n")).unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After `/compact` the transcript ends with a `compact_boundary` followed by
+    /// re-injected summary + `user` + attachment records (no assistant). The
+    /// session is awaiting input — Idle — not Busy (the bug a trailing `user`
+    /// record would otherwise cause).
+    #[test]
+    fn tail_treats_post_compact_block_as_idle() {
+        let dir = std::env::temp_dir().join(format!("cd-jsonl-compact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let mut f = File::create(&path).unwrap();
+        // Pre-compact turn, the boundary, then the post-compact summary/noise.
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"tool_use","content":[]}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"system","subtype":"compact_boundary","compactMetadata":{{"trigger":"manual"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","isCompactSummary":true,"message":{{"role":"user","content":"summary"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text"}}]}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"attachment"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"queue-operation"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"file-history-snapshot"}}"#).unwrap();
+        f.flush().unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Idle));
+
+        // Once Claude starts answering post-compact, its assistant record is
+        // newest → Busy again.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"tool_use","content":[]}}}}"#).unwrap();
         f.flush().unwrap();
         assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
         let _ = std::fs::remove_dir_all(&dir);
