@@ -57,6 +57,16 @@ struct Fused {
     /// User mute flag (Phase 4). Like `ide`, this is actor-owned state stamped
     /// onto each refreshed snapshot so a poll cycle can't clobber it.
     muted: bool,
+    /// Last *raw* fused activity (Busy/Idle/Unknown, pre-latch). Kept so we can
+    /// detect the Busy→Idle "turn just finished" edge that arms the VS Code
+    /// "awaiting your input" latch below.
+    raw_activity: Activity,
+    /// The "awaiting your input" latch for IDE-hosted, status-less (VS Code)
+    /// sessions. Set when a turn finishes while you're not looking at the IDE
+    /// window; surfaces as `Waiting` (and fires the toast). Cleared when you
+    /// acknowledge — the IDE window becomes foreground (incl. clicking the row to
+    /// focus it) — or when new work starts. Always false for other session kinds.
+    awaiting_input: bool,
 }
 
 /// A hook that arrived before the poll loop discovered its session. Held until
@@ -65,6 +75,71 @@ struct Fused {
 struct PendingHook {
     activity: Activity,
     ts: i64,
+}
+
+/// Recompute a session's displayed activity, maintaining the VS Code
+/// "awaiting your input" latch. Mutates `f.raw_activity` and `f.awaiting_input`.
+///
+/// Why a latch instead of a pure map: a VS Code (`claude-vscode`) session writes
+/// no `status` and never fires Claude's `Notification` hook (verified from live
+/// hook history), so on its own it only ever reads Busy/Idle from transcript
+/// inference and never reaches `Waiting` — the state that raises the toast. But
+/// `Waiting` must be *transient* ("needs you now"), not a permanent label: a
+/// finished turn you've already seen, or one that was already done when the app
+/// started, should read `Idle`. So we synthesize `Waiting` only on the real
+/// Busy→Idle edge while the IDE window isn't foreground, and clear it once you
+/// look at that window (which also covers clicking the row to focus it).
+fn resolve_display(f: &mut Fused) -> Activity {
+    let raw = fuse(f);
+    let prev_raw = std::mem::replace(&mut f.raw_activity, raw.clone());
+
+    // Only IDE-hosted, status-less sessions (VS Code) use the latch. CLI/Rider
+    // (have `status` + a real Notification hook) and Desktop/SDK (no focusable
+    // window) display the raw activity unchanged.
+    let ide_jsonl = f.snap.ide.is_some() && f.snap.status_raw.is_none();
+    let foreground = ide_jsonl
+        && f.snap
+            .ide
+            .as_ref()
+            .map(|w| crate::win::is_foreground(w.hwnd))
+            .unwrap_or(false);
+
+    let (latch, display) =
+        update_latch(&prev_raw, &raw, ide_jsonl, foreground, f.awaiting_input);
+    f.awaiting_input = latch;
+    display
+}
+
+/// Pure latch transition — the testable core of `resolve_display`. Returns the
+/// new latch value and the activity to display.
+fn update_latch(
+    prev_raw: &Activity,
+    raw: &Activity,
+    ide_jsonl: bool,
+    foreground: bool,
+    latch: bool,
+) -> (bool, Activity) {
+    if !ide_jsonl {
+        return (false, raw.clone());
+    }
+    let new_latch = if *raw == Activity::Busy {
+        // Working (or you just responded) — nothing is pending.
+        false
+    } else if *raw == Activity::Idle && *prev_raw == Activity::Busy {
+        // Turn just finished: flag for attention unless you're already looking.
+        !foreground
+    } else if latch && foreground {
+        // Still flagged, but you've now looked at the window — acknowledged.
+        false
+    } else {
+        latch
+    };
+    let display = if new_latch {
+        Activity::Waiting
+    } else {
+        raw.clone()
+    };
+    (new_latch, display)
 }
 
 /// Fuse a session's poll + hook state into one activity.
@@ -153,7 +228,7 @@ fn apply_poll<R: Runtime>(
                 f.snap.muted = f.muted; // re-stamp the actor-owned mute flag
                 f.poll_activity = poll_activity;
                 f.poll_ts = poll_ts;
-                let after = fuse(f);
+                let after = resolve_display(f);
                 f.snap.activity = after.clone();
                 if before != after {
                     log_change(f, &before, &after, "poll");
@@ -173,6 +248,11 @@ fn apply_poll<R: Runtime>(
                     hook_ts: None,
                     ide: ide.clone(),
                     muted: false,
+                    // A session discovered already-finished must NOT flag Waiting
+                    // (the "old loaded session" case): starting from Unknown means
+                    // there's no Busy→Idle edge here, so the latch stays clear.
+                    raw_activity: Activity::Unknown,
+                    awaiting_input: false,
                 };
                 f.snap.ide = ide;
                 // Fold in a hook that beat us to discovery.
@@ -180,7 +260,7 @@ fn apply_poll<R: Runtime>(
                     f.hook_activity = Some(p.activity);
                     f.hook_ts = Some(p.ts);
                 }
-                f.snap.activity = fuse(&f);
+                f.snap.activity = resolve_display(&mut f);
                 log_started(&f);
                 log_resolve(&f);
                 // A session discovered already Waiting (an adopted pending hook)
@@ -223,7 +303,7 @@ fn apply_hook<R: Runtime>(
             let before = f.snap.activity.clone();
             f.hook_activity = None;
             f.hook_ts = None;
-            let after = fuse(f);
+            let after = resolve_display(f);
             f.snap.activity = after.clone();
             if before != after {
                 log_change(f, &before, &after, "hook");
@@ -247,7 +327,7 @@ fn apply_hook<R: Runtime>(
             let before = f.snap.activity.clone();
             f.hook_activity = Some(activity);
             f.hook_ts = Some(sig.ts);
-            let after = fuse(f);
+            let after = resolve_display(f);
             f.snap.activity = after.clone();
             if before != after {
                 log_change(f, &before, &after, "hook");
@@ -428,6 +508,52 @@ mod tests {
     fn poll_only_when_no_hook() {
         let got = fuse_activity(&Activity::Busy, Some(100), None, None);
         assert_eq!(got, Activity::Busy);
+    }
+
+    // The VS Code latch: `update_latch(prev_raw, raw, ide_jsonl, foreground, latch)`.
+    #[test]
+    fn latch_non_ide_sessions_display_raw_unchanged() {
+        use Activity::*;
+        // CLI/Rider/Desktop (ide_jsonl=false): never latched, raw passes through.
+        assert_eq!(update_latch(&Busy, &Idle, false, false, false), (false, Idle));
+        assert_eq!(update_latch(&Busy, &Idle, false, false, true), (false, Idle));
+    }
+
+    #[test]
+    fn latch_arms_on_finish_edge_when_not_foreground() {
+        use Activity::*;
+        // Busy→Idle while you're NOT looking → Waiting (and the toast edge).
+        assert_eq!(update_latch(&Busy, &Idle, true, false, false), (true, Waiting));
+    }
+
+    #[test]
+    fn latch_stays_clear_on_finish_edge_when_foreground() {
+        use Activity::*;
+        // Busy→Idle while you ARE looking → stays Idle, no flag, no toast.
+        assert_eq!(update_latch(&Busy, &Idle, true, true, false), (false, Idle));
+    }
+
+    #[test]
+    fn latch_not_armed_for_session_discovered_already_idle() {
+        use Activity::*;
+        // The "old loaded session": no Busy→Idle edge (prev is Unknown) → Idle.
+        assert_eq!(update_latch(&Unknown, &Idle, true, false, false), (false, Idle));
+    }
+
+    #[test]
+    fn latch_clears_when_you_look_at_the_window() {
+        use Activity::*;
+        // Latched Waiting, still idle, but now the IDE is foreground → acknowledged.
+        assert_eq!(update_latch(&Idle, &Idle, true, true, true), (false, Idle));
+        // Until then it persists across idle cycles.
+        assert_eq!(update_latch(&Idle, &Idle, true, false, true), (true, Waiting));
+    }
+
+    #[test]
+    fn latch_clears_when_new_work_starts() {
+        use Activity::*;
+        // You responded (or Claude resumed) → Busy clears the latch.
+        assert_eq!(update_latch(&Idle, &Busy, true, false, true), (false, Busy));
     }
 
     #[test]

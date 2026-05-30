@@ -1,0 +1,295 @@
+// Tertiary detection channel: infer Busy/Idle from a session's transcript JSONL.
+//
+// Why this exists: `entrypoint:"cli"` sessions write a `status` ("busy"/"idle")
+// field to sessions/*.json, and the poll layer reads it directly — that's the
+// signal Rider's integrated-terminal sessions ride on (Rider has no Claude
+// integration, so its sessions are plain CLI sessions). But `claude-vscode`
+// sessions (and Desktop/SDK) DON'T write `status`, so the poll layer can only
+// call them `Unknown`. Without this channel an IDE-hosted VS Code session is
+// stuck at `Unknown` until a hook happens to fire.
+//
+// This recovers the same busy/idle signal CLI sessions get for free, from a
+// different file: the session's transcript. The last *assistant* record's
+// `stop_reason` says whether Claude is mid-work (`tool_use` — including a
+// running subagent, which is a `Task` tool call) or done (`end_turn` /
+// `stop_sequence`). The derived activity is fed into the SAME fusion slot the
+// `status` field uses, so a VS Code session ends up behaving just like a
+// Rider/CLI session: pull-based Busy/Idle, with the Notification hook still
+// supplying `Waiting` when Claude blocks on the user.
+//
+// Cost control (the plan's "do NOT tail JSONL globally"): the watcher only
+// calls this for sessions that lack `status`, we read just the file tail, and
+// results are cached by mtime so an unchanged transcript costs a single stat.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use super::Activity;
+
+/// How much of the transcript tail to read. One assistant turn (thinking + text
+/// + tool_use, plus the tool_result/user records around it) can be sizable, and
+/// we must reach back to the last *assistant* record, so keep this generous.
+const TAIL_BYTES: u64 = 128 * 1024;
+
+/// Minimum gap between full project-dir scans for a session whose transcript the
+/// fast path can't find. The cheap fast-path guess still runs every cycle, so a
+/// transcript that appears at the expected path is still picked up within one
+/// poll; this only throttles the directory walk for sessions that never resolve
+/// (SDK sessions, or stale/duplicate session files with no transcript).
+const SCAN_RETRY: Duration = Duration::from_secs(30);
+
+/// Resolves + caches each session's transcript path and the last mtime we
+/// inferred from, so an unchanged transcript costs one `stat`. One instance per
+/// poll thread (single-threaded use — no locking needed).
+pub struct Inferencer {
+    projects_dir: PathBuf,
+    /// session_id -> resolved transcript path (stable for a session's life).
+    paths: HashMap<String, PathBuf>,
+    /// session_id -> (mtime_ms, activity) from the last read, to skip re-reads.
+    cache: HashMap<String, (i64, Activity)>,
+    /// session_id -> when we last ran the full project-dir scan for it, to
+    /// throttle re-scans of sessions the fast path can't resolve.
+    last_scan: HashMap<String, Instant>,
+}
+
+impl Inferencer {
+    pub fn new(projects_dir: PathBuf) -> Self {
+        Inferencer {
+            projects_dir,
+            paths: HashMap::new(),
+            cache: HashMap::new(),
+            last_scan: HashMap::new(),
+        }
+    }
+
+    /// Infer `(activity, mtime_ms)` for a session from its transcript, or `None`
+    /// if there's no transcript yet or no assistant record in the tail. `cwd`
+    /// seeds the fast-path directory guess; `session_id` is the file stem and the
+    /// unique key for the robust fallback scan. The returned `mtime_ms` is used as
+    /// the activity's timestamp so it fuses against hook timestamps correctly.
+    pub fn infer(&mut self, session_id: &str, cwd: &str) -> Option<(Activity, i64)> {
+        let path = self.resolve(session_id, cwd)?;
+        let mtime = mtime_ms(&path)?;
+        // Unchanged since we last looked → reuse the cached classification.
+        if let Some((cached_mtime, act)) = self.cache.get(session_id) {
+            if *cached_mtime == mtime {
+                return Some((act.clone(), mtime));
+            }
+        }
+        let activity = read_tail_activity(&path)?;
+        self.cache
+            .insert(session_id.to_string(), (mtime, activity.clone()));
+        Some((activity, mtime))
+    }
+
+    /// Drop cached state for sessions no longer present, so the maps don't grow
+    /// unbounded over a long-running app. Called by the poll loop each cycle with
+    /// the currently-alive session ids.
+    pub fn retain_alive(&mut self, alive: &std::collections::HashSet<String>) {
+        self.paths.retain(|id, _| alive.contains(id));
+        self.cache.retain(|id, _| alive.contains(id));
+        self.last_scan.retain(|id, _| alive.contains(id));
+    }
+
+    /// Resolve the transcript path, caching it. Fast path (every cycle): derive
+    /// the encoded project-dir name from `cwd` — one `is_file`. Fallback
+    /// (throttled): scan project dirs for `<session_id>.jsonl` (the UUID is
+    /// globally unique), which sidesteps any cwd-encoding or drive-letter-case
+    /// quirk but costs a directory walk, so we retry it at most every `SCAN_RETRY`.
+    fn resolve(&mut self, session_id: &str, cwd: &str) -> Option<PathBuf> {
+        if let Some(p) = self.paths.get(session_id) {
+            if p.is_file() {
+                return Some(p.clone());
+            }
+        }
+        let file = format!("{session_id}.jsonl");
+        let guess = self.projects_dir.join(encode_cwd(cwd)).join(&file);
+        if guess.is_file() {
+            self.paths.insert(session_id.to_string(), guess.clone());
+            return Some(guess);
+        }
+        // Fast path missed. Only walk the project dirs if we haven't recently.
+        let due = self
+            .last_scan
+            .get(session_id)
+            .map(|t| t.elapsed() >= SCAN_RETRY)
+            .unwrap_or(true);
+        if !due {
+            return None;
+        }
+        self.last_scan.insert(session_id.to_string(), Instant::now());
+        let found = scan_for_file(&self.projects_dir, &file);
+        if let Some(p) = &found {
+            self.paths.insert(session_id.to_string(), p.clone());
+        }
+        found
+    }
+}
+
+/// Claude's project-dir encoding: every non-alphanumeric character becomes `-`.
+/// Verified against live dirs: `d:\Dev\My Projects\WebApp` -> `d--Dev-My-Projects-WebApp`
+/// and `...\worktrees\feature-a-5.8\project` -> `...-worktrees-feature-a-5-8-project`
+/// (note `.` and spaces collapse to `-` too). Drive-letter case is preserved as
+/// it appears in `cwd`; the fallback scan covers the rare case mismatch.
+fn encode_cwd(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Find `<file>` directly inside any immediate subdirectory of `projects_dir`.
+fn scan_for_file(projects_dir: &Path, file: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(projects_dir).ok()?.flatten() {
+        let candidate = entry.path().join(file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// File modification time as epoch milliseconds (same unit as hook timestamps).
+fn mtime_ms(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(dur.as_millis() as i64)
+}
+
+/// Read the file tail and classify from the last *meaningful* record. We scan
+/// backwards past metadata records (last-prompt, ai-title, mode, ...) — which
+/// assert nothing — to the first `assistant` or `user` record:
+///   - `assistant` → classify by its `stop_reason` (tool_use=Busy, done=Idle).
+///   - `user`      → Busy. A trailing user record is the prompt you just
+///     submitted (or a tool_result Claude is about to act on); it lands *before*
+///     Claude writes its first assistant record, so keying on it makes "Working"
+///     appear within a poll cycle instead of lagging until the first token.
+/// Returns `None` (honestly Unknown — never a guess) if neither is in the tail.
+fn read_tail_activity(path: &Path) -> Option<Activity> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    // Read bytes (not read_to_string): a tail offset can split a multi-byte UTF-8
+    // char, which read_to_string rejects. from_utf8_lossy tolerates it, and the
+    // partial leading line is dropped below anyway.
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+
+    let mut lines: Vec<&str> = text.lines().collect();
+    // If we started mid-file the first line is a partial record — discard it.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+
+    for line in lines.iter().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            // Truncated final line (a record mid-append) or non-JSON — skip it.
+            Err(_) => continue,
+        };
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("assistant") => {
+                let stop_reason = v
+                    .get("message")
+                    .and_then(|m| m.get("stop_reason"))
+                    .and_then(|s| s.as_str());
+                return Some(classify(stop_reason));
+            }
+            Some("user") => return Some(Activity::Busy),
+            // Metadata / unrecognized record — keep scanning backwards.
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// Map an assistant record's `stop_reason` to an activity.
+fn classify(stop_reason: Option<&str>) -> Activity {
+    match stop_reason {
+        // Mid-work: calling a tool (covers a running subagent — a `Task` call).
+        Some("tool_use") => Activity::Busy,
+        // Turn finished — awaiting the user (Waiting, if applicable, comes from
+        // the Notification hook, which out-prioritizes this on equal timestamps).
+        Some("end_turn") | Some("stop_sequence") | Some("max_tokens") => Activity::Idle,
+        // Record present but no stop_reason yet → still streaming → working.
+        None => Activity::Busy,
+        // An unrecognized future reason — treat as in-progress rather than guess
+        // "done"; a stale Busy is corrected by the next record or a Stop hook.
+        Some(_) => Activity::Busy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn encode_cwd_matches_claude_layout() {
+        assert_eq!(encode_cwd(r"d:\Dev\My Projects\WebApp"), "d--Dev-My-Projects-WebApp");
+        assert_eq!(encode_cwd(r"D:\Dev\ClaudeDock"), "D--Dev-ClaudeDock");
+        assert_eq!(
+            encode_cwd(r"D:\Dev\SampleApp\worktrees\feature-a-5.8\project"),
+            "D--Dev-SampleApp-worktrees-feature-a-5-8-project"
+        );
+    }
+
+    #[test]
+    fn classify_stop_reasons() {
+        assert_eq!(classify(Some("tool_use")), Activity::Busy);
+        assert_eq!(classify(Some("end_turn")), Activity::Idle);
+        assert_eq!(classify(Some("stop_sequence")), Activity::Idle);
+        assert_eq!(classify(None), Activity::Busy);
+    }
+
+    /// The real-world shape: the tail ends in metadata + a user tool_result after
+    /// the last assistant record. We must skip those and read the assistant.
+    #[test]
+    fn tail_skips_metadata_and_reads_last_assistant() {
+        let dir = std::env::temp_dir().join(format!("cd-jsonl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let mut f = File::create(&path).unwrap();
+        // Last assistant says end_turn, then only metadata/user records follow.
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"tool_use","content":[]}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":[]}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[]}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"last-prompt"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"ai-title"}}"#).unwrap();
+        f.flush().unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Idle));
+
+        // Append a fresh tool_use turn → now Busy.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"tool_use","content":[]}}}}"#).unwrap();
+        f.flush().unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lag fix: a just-submitted prompt lands as a trailing `user` record
+    /// before Claude's first assistant record. We must read that as Busy so
+    /// "Working" shows up promptly, not only once Claude starts emitting tokens.
+    #[test]
+    fn tail_reads_trailing_user_record_as_busy() {
+        let dir = std::env::temp_dir().join(format!("cd-jsonl-user-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let mut f = File::create(&path).unwrap();
+        // Previous turn finished, then the user submitted a new prompt.
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[]}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text"}}]}}}}"#).unwrap();
+        f.flush().unwrap();
+        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

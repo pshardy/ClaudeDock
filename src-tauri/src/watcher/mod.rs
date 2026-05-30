@@ -7,6 +7,7 @@
 // named-pipe hook server in Phase 1b will introduce the async runtime.
 
 mod actor;
+mod jsonl_infer;
 pub mod pid_liveness;
 pub mod sessions_poll;
 
@@ -20,9 +21,9 @@ use tauri::{AppHandle, Manager, Runtime};
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
 /// Activity inferred from the session file's `status` field. `Unknown` is the
-/// honest answer for IDE-hosted sessions that don't write `status` — those will
-/// later fall back to JSONL inference; for now we surface them as Unknown
-/// rather than guessing.
+/// honest answer for IDE-hosted sessions that don't write `status`; the poll
+/// loop then falls back to transcript-JSONL inference (`jsonl_infer`) to recover
+/// Busy/Idle for them, and only sessions with no transcript signal stay Unknown.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Activity {
@@ -152,13 +153,17 @@ pub fn start<R: Runtime>(app: AppHandle<R>, registry: crate::state::SessionRegis
     // per-cycle work is trivial, so tokio buys nothing here.
     let poll_tx = tx.clone();
     std::thread::spawn(move || {
-        let sessions_dir = match app.path().home_dir() {
-            Ok(home) => home.join(".claude").join("sessions"),
+        let claude_dir = match app.path().home_dir() {
+            Ok(home) => home.join(".claude"),
             Err(e) => {
                 logging::log(&format!("FATAL: cannot resolve home dir: {e}"));
                 return;
             }
         };
+        let sessions_dir = claude_dir.join("sessions");
+        // Tertiary channel: recovers Busy/Idle for sessions that don't write
+        // `status` (VS Code / Desktop / SDK) by tailing their transcript.
+        let mut inferencer = jsonl_infer::Inferencer::new(claude_dir.join("projects"));
         logging::log(&format!("watching: {}", sessions_dir.display()));
 
         loop {
@@ -172,10 +177,29 @@ pub fn start<R: Runtime>(app: AppHandle<R>, registry: crate::state::SessionRegis
             // Keep only sessions whose process is actually alive.
             let mut alive: Vec<SessionSnapshot> = Vec::new();
             for record in records {
-                if pid_liveness::is_alive(record.pid) {
-                    alive.push(to_snapshot(record));
+                if !pid_liveness::is_alive(record.pid) {
+                    continue;
                 }
+                let mut snap = to_snapshot(record);
+                // No `status` in the file (IDE-hosted etc.) → try transcript
+                // inference. This rides the poll activity+timestamp slot, so the
+                // actor fuses it exactly like a CLI session's `status`.
+                if snap.status_raw.is_none() {
+                    if let Some((activity, ts)) =
+                        inferencer.infer(&snap.session_id, &snap.cwd)
+                    {
+                        snap.activity = activity;
+                        snap.updated_at = Some(ts);
+                    }
+                }
+                alive.push(snap);
             }
+
+            // Bound the inference caches to the live set so they don't grow
+            // across a long-running session.
+            let live_ids: std::collections::HashSet<String> =
+                alive.iter().map(|s| s.session_id.clone()).collect();
+            inferencer.retain_alive(&live_ids);
 
             if poll_tx.send(WatcherMsg::Poll(alive)).is_err() {
                 break; // actor gone → app shutting down
