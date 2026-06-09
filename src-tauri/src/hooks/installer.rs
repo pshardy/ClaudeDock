@@ -6,7 +6,7 @@
 // first mutation; write to settings.json.new + fsync + atomic rename so a crash
 // mid-write can't truncate the live file.
 
-use super::{command_for, HOOK_EVENTS, MARKER};
+use super::{command_for, statusline_command, HOOK_EVENTS, MARKER, STATUSLINE_EVENT};
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs;
@@ -18,6 +18,10 @@ pub struct InstallReport {
     pub added: Vec<String>,
     pub updated: Vec<String>,
     pub unchanged: Vec<String>,
+    /// settings.json already has a `statusLine` that isn't ours (the user's own
+    /// statusline tool). We never replace it — the usage display just won't get
+    /// data until the user points the statusline at our helper themselves.
+    pub statusline_foreign: bool,
     pub backed_up: bool,
 }
 
@@ -25,8 +29,8 @@ impl fmt::Display for InstallReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "added={:?} updated={:?} unchanged={:?} backup_written={}",
-            self.added, self.updated, self.unchanged, self.backed_up
+            "added={:?} updated={:?} unchanged={:?} statusline_foreign={} backup_written={}",
+            self.added, self.updated, self.unchanged, self.statusline_foreign, self.backed_up
         )
     }
 }
@@ -91,6 +95,34 @@ pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, Str
         }
     }
 
+    // The status line (the account-usage feed). Same idempotence rules as the
+    // hooks, but it's a single object at the settings root — and a *foreign*
+    // statusLine (the user's own tool) is reported and left strictly untouched.
+    let desired = statusline_command(helper);
+    let mut statusline_foreign = false;
+    match obj.get_mut("statusLine") {
+        None => {
+            obj.insert(
+                "statusLine".to_string(),
+                json!({ "type": "command", "command": desired }),
+            );
+            added.push(STATUSLINE_EVENT.to_string());
+        }
+        Some(v) => {
+            let current = v.get("command").and_then(|c| c.as_str()).unwrap_or_default();
+            if !current.contains(MARKER) {
+                statusline_foreign = true;
+            } else if current == desired {
+                unchanged.push(STATUSLINE_EVENT.to_string());
+            } else if let Some(o) = v.as_object_mut() {
+                // Ours, but the helper moved (e.g. dev → installed). Rewrite.
+                o.insert("type".to_string(), json!("command"));
+                o.insert("command".to_string(), json!(desired));
+                updated.push(STATUSLINE_EVENT.to_string());
+            }
+        }
+    }
+
     let changed = !added.is_empty() || !updated.is_empty();
     let backed_up = if changed {
         atomic_write(settings_path, &root)?
@@ -102,6 +134,7 @@ pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, Str
         added,
         updated,
         unchanged,
+        statusline_foreign,
         backed_up,
     })
 }
@@ -177,6 +210,9 @@ mod tests {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
+    /// Hooks + the statusLine entry: everything one install manages.
+    const ALL_ENTRIES: usize = HOOK_EVENTS.len() + 1;
+
     #[test]
     fn fresh_install_adds_all_hooks_and_verifies() {
         let dir = temp_dir("fresh");
@@ -184,17 +220,24 @@ mod tests {
         let h = helper(&dir);
 
         let report = install(&settings, &h).unwrap();
-        assert_eq!(report.added.len(), HOOK_EVENTS.len());
+        assert_eq!(report.added.len(), ALL_ENTRIES);
         assert!(report.updated.is_empty());
         assert!(report.unchanged.is_empty());
+        assert!(!report.statusline_foreign);
         assert!(!report.backed_up, "no prior file → no backup");
 
         let status = verifier::verify(&settings, &h).unwrap();
         assert!(status.all_good());
-        assert_eq!(status.present.len(), HOOK_EVENTS.len());
+        assert_eq!(status.present.len(), ALL_ENTRIES);
+        assert!(status.foreign.is_empty());
 
         let v = read_json(&settings);
         assert!(v["hooks"]["Notification"].is_array());
+        assert_eq!(v["statusLine"]["type"], "command");
+        assert!(v["statusLine"]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("\" Status"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -207,7 +250,7 @@ mod tests {
 
         install(&settings, &h).unwrap();
         let again = install(&settings, &h).unwrap();
-        assert_eq!(again.unchanged.len(), HOOK_EVENTS.len());
+        assert_eq!(again.unchanged.len(), ALL_ENTRIES);
         assert!(again.added.is_empty());
         assert!(again.updated.is_empty());
         assert!(!again.backed_up, "no change → no write → no backup");
@@ -224,13 +267,41 @@ mod tests {
 
         install(&settings, &h1).unwrap();
         let report = install(&settings, &h2).unwrap();
-        assert_eq!(report.updated.len(), HOOK_EVENTS.len());
+        assert_eq!(report.updated.len(), ALL_ENTRIES);
         assert!(report.added.is_empty());
         assert!(report.backed_up, "prior file existed → backup written");
         assert!(settings.with_file_name("settings.json.bak").exists());
 
         assert!(verifier::verify(&settings, &h2).unwrap().all_good());
-        assert_eq!(verifier::verify(&settings, &h1).unwrap().stale.len(), HOOK_EVENTS.len());
+        assert_eq!(verifier::verify(&settings, &h1).unwrap().stale.len(), ALL_ENTRIES);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_statusline_is_left_untouched_and_does_not_block() {
+        let dir = temp_dir("foreign_sl");
+        let settings = dir.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"statusLine":{"type":"command","command":"my-fancy-statusline.exe"}}"#,
+        )
+        .unwrap();
+
+        let report = install(&settings, &helper(&dir)).unwrap();
+        assert!(report.statusline_foreign);
+        assert_eq!(report.added.len(), HOOK_EVENTS.len(), "hooks only");
+
+        let v = read_json(&settings);
+        assert_eq!(
+            v["statusLine"]["command"], "my-fancy-statusline.exe",
+            "the user's statusline must survive verbatim"
+        );
+
+        // Verify: foreign, not missing — all_good so we never nag about it.
+        let status = verifier::verify(&settings, &helper(&dir)).unwrap();
+        assert!(status.all_good());
+        assert_eq!(status.foreign, vec!["statusLine".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

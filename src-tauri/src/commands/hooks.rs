@@ -11,7 +11,7 @@
 // `crate::hooks`; these are thin wrappers that also own the consent marker, which
 // lives in app data dir (Phase 5 will fold it into tauri-plugin-store).
 
-use crate::hooks::{self, installer, verifier, HOOK_EVENTS};
+use crate::hooks::{self, installer, verifier, HOOK_EVENTS, STATUSLINE_EVENT};
 use crate::logging;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -62,7 +62,7 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
 
     let helper_present = helper.exists();
     let settings_path = settings.display().to_string();
-    let entries: Vec<HookEntry> = HOOK_EVENTS
+    let mut entries: Vec<HookEntry> = HOOK_EVENTS
         .iter()
         .map(|event| HookEntry {
             event: (*event).to_string(),
@@ -70,7 +70,23 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
         })
         .collect();
 
-    let (status, detail) = match verifier::verify(&settings, &helper) {
+    let verify_result = verifier::verify(&settings, &helper);
+
+    // Show the statusLine entry (the usage display's data feed) unless another
+    // tool owns that slot — install would skip it then, so the dialog must not
+    // present it as something we'd write.
+    let statusline_foreign = verify_result
+        .as_ref()
+        .map(|st| st.foreign.iter().any(|f| f == STATUSLINE_EVENT))
+        .unwrap_or(false);
+    if !statusline_foreign {
+        entries.push(HookEntry {
+            event: STATUSLINE_EVENT.to_string(),
+            command: hooks::statusline_command(&helper),
+        });
+    }
+
+    let (status, detail) = match verify_result {
         Ok(st) if st.all_good() => ("ok", st.summary()),
         Ok(st) => {
             if skip_marker(&app).map(|p| p.exists()).unwrap_or(false) {
@@ -115,10 +131,19 @@ pub fn install_hooks(app: AppHandle) -> Result<String, String> {
             if let Some(marker) = skip_marker(&app) {
                 let _ = std::fs::remove_file(marker);
             }
-            Ok(format!(
-                "Installed {} Claude hooks. New sessions will report their state.",
-                HOOK_EVENTS.len()
-            ))
+            Ok(if report.statusline_foreign {
+                format!(
+                    "Installed {} Claude hooks. Your existing status line was left \
+                     untouched (it feeds the usage display, which will stay empty).",
+                    HOOK_EVENTS.len()
+                )
+            } else {
+                format!(
+                    "Installed {} Claude hooks + the usage status line. New sessions \
+                     will report their state and plan usage.",
+                    HOOK_EVENTS.len()
+                )
+            })
         }
         Err(e) => {
             logging::log(&format!(

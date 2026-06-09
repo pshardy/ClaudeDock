@@ -42,6 +42,18 @@ pub const HELPER_EXE: &str = "claude-dock-hook.exe";
 /// Substring identifying a hook command as ours (for idempotent install/verify).
 pub const MARKER: &str = "claude-dock-hook";
 
+/// Pseudo-event name for the settings.json `statusLine` entry in reports and the
+/// consent UI. Not a hook: it's a single root-level object, but it's installed,
+/// verified, and consented through the same machinery. The status line is how
+/// the account-usage display gets its data — Claude Code pipes the statusline
+/// JSON (which carries the official rate-limit percentages) to our helper.
+pub const STATUSLINE_EVENT: &str = "statusLine";
+
+/// The status-line command: the same helper in `Status` mode.
+pub fn statusline_command(helper: &Path) -> String {
+    command_for("Status", helper)
+}
+
 /// `~/.claude/settings.json`.
 pub fn settings_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     app.path()

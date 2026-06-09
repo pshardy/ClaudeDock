@@ -10,6 +10,7 @@
 pub mod dev;
 pub mod focus_window;
 pub mod get_sessions;
+pub mod get_usage;
 pub mod hooks;
 pub mod set_muted;
 pub mod set_pin_mode;

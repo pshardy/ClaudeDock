@@ -3,18 +3,23 @@
 // whether the hooks are present and still point at the current exe (they go
 // stale if the app is moved/reinstalled to a new path).
 
-use super::{command_for, HOOK_EVENTS, MARKER};
+use super::{command_for, statusline_command, HOOK_EVENTS, MARKER, STATUSLINE_EVENT};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
 pub struct HookStatus {
-    /// Events whose hook is present AND points at the current helper path.
+    /// Entries (hook events + "statusLine") present AND pointing at the current
+    /// helper path.
     pub present: Vec<String>,
-    /// Events whose hook is present but points at a different path (drifted).
+    /// Entries present but pointing at a different path (drifted).
     pub stale: Vec<String>,
-    /// Events with no hook of ours.
+    /// Entries with nothing of ours installed.
     pub missing: Vec<String>,
+    /// Entries occupied by another tool (today only "statusLine" can be). We
+    /// respect those: not ours to fix, so they don't count against `all_good`
+    /// and must never trigger the consent prompt.
+    pub foreign: Vec<String>,
 }
 
 impl HookStatus {
@@ -23,12 +28,23 @@ impl HookStatus {
     }
 
     pub fn summary(&self) -> String {
-        if self.present.len() == HOOK_EVENTS.len() && self.all_good() {
-            format!("all {} hooks installed and current", HOOK_EVENTS.len())
+        if self.all_good() {
+            if self.foreign.is_empty() {
+                format!(
+                    "all {} hooks + status line installed and current",
+                    HOOK_EVENTS.len()
+                )
+            } else {
+                format!(
+                    "all {} hooks current; {:?} owned by another tool (left untouched)",
+                    HOOK_EVENTS.len(),
+                    self.foreign
+                )
+            }
         } else {
             format!(
-                "present={:?} stale={:?} missing={:?} (use the tray's \"Install / update Claude hooks\")",
-                self.present, self.stale, self.missing
+                "present={:?} stale={:?} missing={:?} foreign={:?} (use the tray's \"Install / update Claude hooks\")",
+                self.present, self.stale, self.missing, self.foreign
             )
         }
     }
@@ -53,6 +69,7 @@ pub fn verify(settings_path: &Path, helper: &Path) -> Result<HookStatus, String>
     let mut present = Vec::new();
     let mut stale = Vec::new();
     let mut missing = Vec::new();
+    let mut foreign = Vec::new();
 
     for event in HOOK_EVENTS {
         let desired = command_for(event, helper);
@@ -82,9 +99,22 @@ pub fn verify(settings_path: &Path, helper: &Path) -> Result<HookStatus, String>
         }
     }
 
+    // The statusLine entry (the account-usage feed) — a root-level object, with
+    // one extra state the hooks can't have: occupied by another tool.
+    let desired = statusline_command(helper);
+    match root.get("statusLine") {
+        None => missing.push(STATUSLINE_EVENT.to_string()),
+        Some(v) => match v.get("command").and_then(|c| c.as_str()) {
+            Some(cmd) if cmd == desired => present.push(STATUSLINE_EVENT.to_string()),
+            Some(cmd) if cmd.contains(MARKER) => stale.push(STATUSLINE_EVENT.to_string()),
+            _ => foreign.push(STATUSLINE_EVENT.to_string()),
+        },
+    }
+
     Ok(HookStatus {
         present,
         stale,
         missing,
+        foreign,
     })
 }

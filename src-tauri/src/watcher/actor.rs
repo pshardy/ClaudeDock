@@ -14,9 +14,9 @@
 // race, and a hook can flip state immediately instead of waiting for the next
 // 2.5s poll (the push-latency the Phase 1 gate is about).
 
-use super::{short_cwd, Activity, SessionSnapshot};
+use super::{short_cwd, Activity, RateWindow, SessionSnapshot, UsageState};
 use crate::logging;
-use crate::state::SessionRegistry;
+use crate::state::{SessionRegistry, UsageRegistry};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use tauri::{AppHandle, Emitter, Runtime};
@@ -38,6 +38,9 @@ pub enum WatcherMsg {
     /// User toggled notification muting for a session (Phase 4). Routed through
     /// the actor so it stays the single writer of the session map.
     SetMuted { session_id: String, muted: bool },
+    /// An account-usage report parsed from a status-line (`Status`) event.
+    /// Account-global, not per-session — the actor keeps one, newest wins.
+    Usage(UsageState),
 }
 
 /// A hook event reduced to the fields the actor fuses on.
@@ -235,10 +238,21 @@ fn fuse_activity(
     best.map(|(a, _, _)| a).unwrap_or(Activity::Unknown)
 }
 
+/// Even with unchanged readings, re-emit usage at this cadence (while reports
+/// flow) so the panel's "as of" timestamp stays honest without per-tick emits.
+const USAGE_HEARTBEAT_MS: i64 = 60_000;
+
 /// Run the actor loop. Returns only when every sender has dropped (app shutdown).
-pub fn run<R: Runtime>(app: AppHandle<R>, rx: Receiver<WatcherMsg>, registry: SessionRegistry) {
+pub fn run<R: Runtime>(
+    app: AppHandle<R>,
+    rx: Receiver<WatcherMsg>,
+    registry: SessionRegistry,
+    usage_registry: UsageRegistry,
+) {
     let mut sessions: HashMap<String, Fused> = HashMap::new();
     let mut pending: HashMap<String, PendingHook> = HashMap::new();
+    let mut usage: Option<UsageState> = None;
+    let mut usage_emitted_ts: i64 = 0;
 
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -249,9 +263,47 @@ pub fn run<R: Runtime>(app: AppHandle<R>, rx: Receiver<WatcherMsg>, registry: Se
             WatcherMsg::SetMuted { session_id, muted } => {
                 apply_set_muted(&app, &mut sessions, session_id, muted, &registry)
             }
+            WatcherMsg::Usage(new) => {
+                apply_usage(&app, &mut usage, &mut usage_emitted_ts, new, &usage_registry)
+            }
         }
     }
     logging::log("watcher actor stopped (all producers dropped)");
+}
+
+/// Fold in one usage report. The registry mirror always gets the newest report
+/// (so `get_usage` seeds with a fresh timestamp), but the frontend event only
+/// fires when the readings changed — or on the heartbeat, so a long busy stretch
+/// with static percentages still refreshes the panel's staleness clock.
+fn apply_usage<R: Runtime>(
+    app: &AppHandle<R>,
+    last: &mut Option<UsageState>,
+    emitted_ts: &mut i64,
+    new: UsageState,
+    registry: &UsageRegistry,
+) {
+    let changed = last.as_ref().is_none_or(|old| !old.same_readings(&new));
+    *registry.lock().unwrap_or_else(|p| p.into_inner()) = Some(new.clone());
+    if changed {
+        logging::log(&format!(
+            "USAGE   5h={} wk={} (session={})",
+            fmt_window(&new.five_hour),
+            fmt_window(&new.seven_day),
+            new.session_id.as_deref().unwrap_or("?"),
+        ));
+    }
+    if changed || new.ts.saturating_sub(*emitted_ts) >= USAGE_HEARTBEAT_MS {
+        let _ = app.emit("usage-update", &new);
+        *emitted_ts = new.ts;
+    }
+    *last = Some(new);
+}
+
+fn fmt_window(w: &Option<RateWindow>) -> String {
+    match w {
+        Some(w) => format!("{:.1}%", w.used_percentage),
+        None => "-".into(),
+    }
 }
 
 /// Apply one poll cycle. Poll is the membership authority: any session not in
@@ -658,6 +710,40 @@ mod tests {
         use Activity::*;
         // You responded (or Claude resumed) → Busy clears the latch.
         assert_eq!(update_latch(&Idle, &Busy, true, false, false, true), (false, Busy));
+    }
+
+    // The usage emit gate: `UsageState::same_readings` ignores the timestamp.
+    fn usage(five: Option<(f64, Option<i64>)>, week: Option<(f64, Option<i64>)>, ts: i64) -> UsageState {
+        let win = |w: Option<(f64, Option<i64>)>| {
+            w.map(|(used_percentage, resets_at)| RateWindow {
+                used_percentage,
+                resets_at,
+            })
+        };
+        UsageState {
+            five_hour: win(five),
+            seven_day: win(week),
+            ts,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn usage_same_readings_ignores_timestamp_and_reporter() {
+        let a = usage(Some((23.5, Some(100))), Some((41.2, Some(200))), 1_000);
+        let b = usage(Some((23.5, Some(100))), Some((41.2, Some(200))), 99_000);
+        assert!(a.same_readings(&b));
+    }
+
+    #[test]
+    fn usage_readings_differ_on_percentage_reset_or_window_presence() {
+        let base = usage(Some((23.5, Some(100))), Some((41.2, Some(200))), 0);
+        // Percentage moved.
+        assert!(!base.same_readings(&usage(Some((24.0, Some(100))), Some((41.2, Some(200))), 0)));
+        // Window rolled over (same %, new reset instant).
+        assert!(!base.same_readings(&usage(Some((23.5, Some(999))), Some((41.2, Some(200))), 0)));
+        // A window appeared/disappeared.
+        assert!(!base.same_readings(&usage(Some((23.5, Some(100))), None, 0)));
     }
 
     #[test]

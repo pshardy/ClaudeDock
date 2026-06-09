@@ -30,17 +30,24 @@ export function ConsentDialog({
 }) {
   const [showJson, setShowJson] = useState(false);
 
-  // The hooks block we'd merge into settings.json, for display only. The real
-  // install is idempotent and preserves every other key — this is just the
-  // shape of what gets added.
+  // What we'd merge into settings.json, for display only. The real install is
+  // idempotent and preserves every other key — this is just the shape of what
+  // gets added. "statusLine" is not a hook (it's a root-level entry feeding the
+  // usage display), so it renders as its own key; the backend omits it entirely
+  // when another tool already owns the status line.
+  const hookEntries = consent.entries.filter((e) => e.event !== "statusLine");
+  const statusLine = consent.entries.find((e) => e.event === "statusLine");
   const json = JSON.stringify(
     {
       hooks: Object.fromEntries(
-        consent.entries.map((e) => [
+        hookEntries.map((e) => [
           e.event,
           [{ hooks: [{ type: "command", command: e.command }] }],
         ]),
       ),
+      ...(statusLine
+        ? { statusLine: { type: "command", command: statusLine.command } }
+        : {}),
     },
     null,
     2,
@@ -57,10 +64,11 @@ export function ConsentDialog({
         </div>
 
         <p className="text-xs leading-relaxed text-muted-foreground">
-          To know the moment a Claude session needs you, ClaudeDock adds four hooks
-          to your Claude settings. They run a small bundled helper that reports
-          session events locally — no network, no AI calls. Remove them any time by
-          editing <code className={code}>settings.json</code>.
+          To know the moment a Claude session needs you — and how much of your plan
+          it&rsquo;s using — ClaudeDock adds hooks and a status line entry to your
+          Claude settings. They run a small bundled helper that reports session
+          events and plan usage locally — no network, no AI calls. Remove them any
+          time by editing <code className={code}>settings.json</code>.
         </p>
 
         {!consent.helper_present && (

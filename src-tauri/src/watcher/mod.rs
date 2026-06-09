@@ -104,6 +104,40 @@ pub struct SessionSnapshot {
     pub muted: bool,
 }
 
+/// One subscription rate-limit window, as Claude Code's status line reports it
+/// (`rate_limits.five_hour` / `rate_limits.seven_day` on the statusline stdin).
+/// `used_percentage` is server-computed against the plan's (opaque) limit units —
+/// the same numbers `/usage` shows, not a local token estimate.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RateWindow {
+    /// 0–100.
+    pub used_percentage: f64,
+    /// Unix epoch *seconds* when this window resets, when reported.
+    pub resets_at: Option<i64>,
+}
+
+/// Account-level plan usage, last reported by any session's status line. Unlike
+/// `SessionSnapshot` this is global (the subscription quota is shared across
+/// sessions), so the actor keeps exactly one — newest report wins.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UsageState {
+    pub five_hour: Option<RateWindow>,
+    pub seven_day: Option<RateWindow>,
+    /// Producer wall-clock of the report, epoch ms (the envelope `ts`).
+    pub ts: i64,
+    /// Session that reported it. Diagnostic only — the values are account-wide.
+    pub session_id: Option<String>,
+}
+
+impl UsageState {
+    /// True when the quota readings (not the timestamp) match. The actor's emit
+    /// gate: status ticks arrive every assistant message but the percentages
+    /// move slowly, so unchanged readings shouldn't wake the frontend.
+    pub fn same_readings(&self, other: &UsageState) -> bool {
+        self.five_hour == other.five_hour && self.seven_day == other.seven_day
+    }
+}
+
 fn host_from_entrypoint(entrypoint: &Option<String>) -> String {
     match entrypoint.as_deref() {
         Some("claude-vscode") => "VS Code".to_string(),
@@ -156,17 +190,21 @@ pub(crate) fn short_cwd(cwd: &str) -> String {
 
 /// Start the watcher. Spawns the actor (canonical-map owner) and the poll thread
 /// that feeds it, and returns a sender the hook IPC layer uses to push events
-/// into the same actor. The `registry` is the shared read-only mirror the actor
-/// refreshes on each emit, for commands to resolve sessions from. Returns
+/// into the same actor. The registries are the shared read-only mirrors the
+/// actor refreshes on each emit, for commands to resolve state from. Returns
 /// immediately.
-pub fn start<R: Runtime>(app: AppHandle<R>, registry: crate::state::SessionRegistry) -> WatcherTx {
+pub fn start<R: Runtime>(
+    app: AppHandle<R>,
+    registry: crate::state::SessionRegistry,
+    usage_registry: crate::state::UsageRegistry,
+) -> WatcherTx {
     let (tx, rx) = std::sync::mpsc::channel::<WatcherMsg>();
 
     // Actor: the single owner of the canonical session map. All transition
     // logging + frontend emits happen here, fed by both producers below.
     {
         let app = app.clone();
-        std::thread::spawn(move || actor::run(app, rx, registry));
+        std::thread::spawn(move || actor::run(app, rx, registry, usage_registry));
     }
 
     // Poll thread: scan + liveness every cycle, then hand the alive set to the

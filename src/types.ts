@@ -36,6 +36,25 @@ export interface ConsentState {
   detail: string;
 }
 
+/** One subscription rate-limit window — the official `/usage` numbers, relayed
+ *  by the status line. Mirrors `watcher::RateWindow`. */
+export interface RateWindow {
+  /** 0–100, server-computed against the plan's limit. */
+  used_percentage: number;
+  /** Unix epoch SECONDS when this window resets, or null if unreported. */
+  resets_at: number | null;
+}
+
+/** Account-level plan usage, last reported by any session's status line.
+ *  Mirrors `watcher::UsageState` (the `usage-update` event / `get_usage`). */
+export interface UsageState {
+  five_hour: RateWindow | null;
+  seven_day: RateWindow | null;
+  /** When this was reported, epoch ms. Old ⇒ no session has been active. */
+  ts: number;
+  session_id: string | null;
+}
+
 /** One running Claude Code session, as the watcher actor sees it. */
 export interface Session {
   pid: number;

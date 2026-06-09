@@ -16,6 +16,36 @@ export function shortPath(path: string): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
+/** "Wed 1:00 AM" — weekday + clock time of a reset instant (epoch SECONDS, as
+ *  the backend relays it). Always both parts: a bare time can't say which day,
+ *  and a bare weekday collides with itself when a weekly reset sits ~7 days out
+ *  (next Wednesday reads as today). The companion `countdown` disambiguates the
+ *  remaining 7-day wraparound. */
+export function resetDayTime(resetsAtSecs: number): string {
+  const d = new Date(resetsAtSecs * 1000);
+  const day = d.toLocaleDateString(undefined, { weekday: "short" });
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return `${day} ${time}`;
+}
+
+/** Time remaining until an epoch-ms instant. Under a day it's "3h 05m" —
+ *  minutes always two digits (and a 0h hour kept), so stacked rows align
+ *  digit-for-digit under tabular-nums ("3h 5m" over "8h 14m" shoved the units
+ *  out of register). At a day or more, "6d 22h" (zero hours dropped: "6d"),
+ *  where minute precision would be noise. `null` once the instant has passed —
+ *  the caller decides how to say "now". Floors each unit, like `relativeTime`. */
+export function countdown(toMs: number, now: number): string | null {
+  const mins = Math.floor((toMs - now) / 60_000);
+  if (mins <= 0) return null;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    return `${hours}h ${String(mins % 60).padStart(2, "0")}m`;
+  }
+  const days = Math.floor(hours / 24);
+  const h = hours % 24;
+  return h ? `${days}d ${h}h` : `${days}d`;
+}
+
 /** Compact relative time from an epoch-ms instant to `now` ("3s", "5m", "2h").
  *  Floors each unit so a label never advances before the unit has fully elapsed
  *  (e.g. 59m30s reads "59m ago", not "1h ago"). */

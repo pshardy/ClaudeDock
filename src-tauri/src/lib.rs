@@ -131,6 +131,7 @@ pub fn run() {
             commands::dev::dev_heartbeat,
             commands::focus_window::focus_window,
             commands::get_sessions::get_sessions,
+            commands::get_usage::get_usage,
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
@@ -171,13 +172,16 @@ pub fn run() {
                 }
             }
 
-            // Shared read-only mirror of the canonical session list. The actor
-            // refreshes it on every emit; commands resolve sessions from it.
+            // Shared read-only mirrors of the canonical state: the session list
+            // and the latest account-usage report. The actor refreshes both on
+            // emit; commands (`get_sessions`/`get_usage`/`focus_window`) read them.
             let registry = state::new_registry();
             app.manage(registry.clone());
+            let usage_registry = state::new_usage_registry();
+            app.manage(usage_registry.clone());
             // The watcher returns the sender the hook layer pushes events into,
             // so both feed one actor that fuses poll + hook state per session.
-            let watcher_tx = watcher::start(app.handle().clone(), registry);
+            let watcher_tx = watcher::start(app.handle().clone(), registry, usage_registry);
             // The mute command (Phase 4) also reaches the actor through this
             // sender, so expose a clone as managed state for it to resolve.
             app.manage(watcher_tx.clone());

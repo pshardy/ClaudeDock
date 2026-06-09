@@ -13,6 +13,14 @@
 //   2. fallback:  append the line to ~/.claude/claude-dock-events.jsonl, which
 //                 the tray replays on its next startup.
 //
+// The same exe also serves as the Claude Code *status line* command
+// (`claude-dock-hook.exe Status`): Claude pipes the statusline JSON — which
+// carries the official subscription rate-limit percentages — and displays
+// whatever we print. Status reports take a different delivery path (see
+// `deliver_status`): pipe when the tray is up, a one-line overwrite snapshot
+// for startup seeding, and never the replay log (a quota reading is current
+// state, not a lifecycle event worth replaying).
+//
 // Hooks block Claude Code, so this must be fast and must never hang: every
 // failure path falls through to the file, and we exit 0 regardless so a hiccup
 // here never disrupts the user's session.
@@ -65,6 +73,15 @@ fn main() {
     });
 
     let line = envelope.to_string();
+    if event == "Status" {
+        deliver_status(&line, &payload);
+        // Whatever we print is the status line Claude Code displays.
+        let text = format_status_line(&payload);
+        if !text.is_empty() {
+            println!("{text}");
+        }
+        return;
+    }
     deliver(&line);
 }
 
@@ -75,6 +92,29 @@ fn main() {
 /// abandoned worker is reaped by process exit before its write can complete, so
 /// the same event is not delivered twice.
 fn deliver(line: &str) {
+    if !try_pipe_bounded(line) {
+        let _ = append_to_fallback(line);
+    }
+}
+
+/// Deliver one Status (account usage) report. Same bounded pipe attempt, but the
+/// fallback is different: instead of appending to the replay log — hundreds of
+/// near-identical quota ticks per day would bloat it for zero replay value — we
+/// overwrite a one-line snapshot the tray reads once at startup. Written even
+/// when the pipe succeeded, so the snapshot is always the newest report a
+/// restarted tray can seed from. Skipped entirely when the payload carries no
+/// `rate_limits` (API-key sessions): nothing useful to snapshot.
+fn deliver_status(line: &str, payload: &serde_json::Value) {
+    let _ = try_pipe_bounded(line);
+    if payload.get("rate_limits").is_some() {
+        let _ = write_usage_snapshot(line);
+    }
+}
+
+/// Attempt the pipe write on a detached worker, bounded to 1.5s. True iff the
+/// write completed in time. On timeout the abandoned worker is reaped by process
+/// exit before its write can complete, so an event is never delivered twice.
+fn try_pipe_bounded(line: &str) -> bool {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -83,13 +123,7 @@ fn deliver(line: &str) {
     let _worker = std::thread::spawn(move || {
         let _ = tx.send(write_to_pipe(&payload));
     });
-
-    match rx.recv_timeout(Duration::from_millis(1500)) {
-        Ok(Ok(())) => {} // delivered over the pipe
-        _ => {
-            let _ = append_to_fallback(line);
-        }
-    }
+    matches!(rx.recv_timeout(Duration::from_millis(1500)), Ok(Ok(())))
 }
 
 /// Connect to the tray's named pipe as a client and write one line.
@@ -103,12 +137,7 @@ fn write_to_pipe(line: &str) -> std::io::Result<()> {
 
 /// Append the line to ~/.claude/claude-dock-events.jsonl (newline-terminated).
 fn append_to_fallback(line: &str) -> std::io::Result<()> {
-    let home = std::env::var("USERPROFILE").map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "USERPROFILE not set")
-    })?;
-    let path = std::path::Path::new(&home)
-        .join(".claude")
-        .join("claude-dock-events.jsonl");
+    let path = claude_dir()?.join("claude-dock-events.jsonl");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -118,4 +147,106 @@ fn append_to_fallback(line: &str) -> std::io::Result<()> {
         .open(path)?;
     file.write_all(line.as_bytes())?;
     file.write_all(b"\n")
+}
+
+/// Overwrite ~/.claude/claude-dock-usage.json with this report (one envelope
+/// line). Temp-then-rename so the tray can never read a torn line; the temp name
+/// is per-PID so two sessions reporting at once don't trample each other's
+/// in-flight write (last rename wins — both are valid reports).
+fn write_usage_snapshot(line: &str) -> std::io::Result<()> {
+    let dir = claude_dir()?;
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("claude-dock-usage.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, format!("{line}\n"))?;
+    std::fs::rename(&tmp, dir.join("claude-dock-usage.json"))
+}
+
+fn claude_dir() -> std::io::Result<std::path::PathBuf> {
+    let home = std::env::var("USERPROFILE").map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "USERPROFILE not set")
+    })?;
+    Ok(std::path::Path::new(&home).join(".claude"))
+}
+
+/// Render the status line Claude Code displays: model, context %, and the
+/// subscription 5-hour / weekly usage — whichever of those the payload carries
+/// (rate limits only exist for subscription auth, and only after the first API
+/// response). Empty string when nothing is available (shows no status line).
+fn format_status_line(payload: &serde_json::Value) -> String {
+    const DIM: &str = "\x1b[2m";
+    const RESET: &str = "\x1b[0m";
+
+    let pct_at = |ptr: &str| payload.pointer(ptr).and_then(|v| v.as_f64());
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(model) = payload
+        .pointer("/model/display_name")
+        .and_then(|v| v.as_str())
+    {
+        parts.push(model.to_string());
+    }
+    if let Some(pct) = pct_at("/context_window/used_percentage") {
+        parts.push(format!("{DIM}ctx{RESET} {}", colored_pct(pct)));
+    }
+    if let Some(pct) = pct_at("/rate_limits/five_hour/used_percentage") {
+        parts.push(format!("{DIM}5h{RESET} {}", colored_pct(pct)));
+    }
+    if let Some(pct) = pct_at("/rate_limits/seven_day/used_percentage") {
+        parts.push(format!("{DIM}wk{RESET} {}", colored_pct(pct)));
+    }
+    parts.join(&format!(" {DIM}·{RESET} "))
+}
+
+/// "62%", plain below 70, yellow from 70, red from 90 — quiet until it matters.
+fn colored_pct(pct: f64) -> String {
+    let body = format!("{}%", pct.round() as i64);
+    if pct >= 90.0 {
+        format!("\x1b[31m{body}\x1b[0m")
+    } else if pct >= 70.0 {
+        format!("\x1b[33m{body}\x1b[0m")
+    } else {
+        body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_line_renders_all_available_segments() {
+        let line = format_status_line(&serde_json::json!({
+            "model": { "display_name": "Fable 5" },
+            "context_window": { "used_percentage": 12.4 },
+            "rate_limits": {
+                "five_hour": { "used_percentage": 62.0, "resets_at": 1 },
+                "seven_day": { "used_percentage": 23.5, "resets_at": 2 }
+            }
+        }));
+        for needle in ["Fable 5", "ctx", "12%", "5h", "62%", "wk", "24%"] {
+            assert!(line.contains(needle), "missing {needle:?} in {line:?}");
+        }
+    }
+
+    #[test]
+    fn status_line_omits_missing_segments() {
+        // API-key session: no rate_limits → just model + context.
+        let line = format_status_line(&serde_json::json!({
+            "model": { "display_name": "Fable 5" },
+            "context_window": { "used_percentage": 3 }
+        }));
+        assert!(line.contains("Fable 5"));
+        assert!(line.contains("ctx"));
+        assert!(!line.contains("5h"));
+        assert!(!line.contains("wk"));
+        // Nothing at all → empty (Claude Code shows no status line).
+        assert_eq!(format_status_line(&serde_json::Value::Null), "");
+    }
+
+    #[test]
+    fn pct_coloring_starts_at_the_attention_thresholds() {
+        assert!(!colored_pct(69.9).contains('\x1b'), "calm below 70");
+        assert!(colored_pct(70.0).contains("\x1b[33m"), "yellow from 70");
+        assert!(colored_pct(90.0).contains("\x1b[31m"), "red from 90");
+    }
 }

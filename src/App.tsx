@@ -17,8 +17,10 @@ import { Check, Pin, PinOff } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { SessionList } from "@/components/SessionList";
 import { ConsentDialog } from "@/components/ConsentDialog";
+import { UsageStrip } from "@/components/UsageStrip";
 import { useSessions } from "@/store/sessions";
-import type { ConsentState, Session } from "@/types";
+import { useUsage } from "@/store/usage";
+import type { ConsentState, Session, UsageState } from "@/types";
 
 // Pin behavior. "always" floats above every window; "smart" floats but yields
 // below whichever window you're actively using; "off" is a normal window. The
@@ -50,6 +52,8 @@ function App() {
   const focusError = useSessions((s) => s.focusError);
   const setFocusError = useSessions((s) => s.setFocusError);
 
+  const setUsage = useUsage((s) => s.setUsage);
+
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
@@ -73,6 +77,21 @@ function App() {
       void pending.then((unlisten) => unlisten());
     };
   }, [setSessions]);
+
+  useEffect(() => {
+    // Account-usage stream (the 5h/weekly plan windows). Same pattern as the
+    // session list: subscribe first, then seed from the registry so the strip
+    // isn't blank until the next report; skip the seed if a live event won.
+    const pending = listen<UsageState>("usage-update", (e) => {
+      setUsage(e.payload);
+    });
+    void invoke<UsageState | null>("get_usage").then((u) => {
+      if (u && useUsage.getState().usage == null) setUsage(u);
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [setUsage]);
 
   useEffect(() => {
     // First-run hook consent. Only "needs_consent" prompts; "ok"/"skipped"/
@@ -231,6 +250,8 @@ function App() {
           </button>
         </div>
       </header>
+
+      <UsageStrip />
 
       <SessionList />
 
