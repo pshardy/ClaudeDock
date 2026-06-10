@@ -32,6 +32,9 @@ tauri-plugin-window-state = "2"
 tauri-plugin-autostart = "2"
 # Embedded terminals: folder picker for "new terminal here" + quit confirm.
 tauri-plugin-dialog = "2"
+# Embedded terminals: clipboard read/write for the viewport's copy/paste keys
+# (WebView2's navigator.clipboard read is unreliable; this is the robust route).
+tauri-plugin-clipboard-manager = "2"
 # Embedded terminals: ConPTY pseudo-terminals for dock-managed shells. The shell
 # child's PID is also the key that associates a Claude session to its terminal.
 portable-pty = "0.9"

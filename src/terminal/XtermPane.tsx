@@ -8,15 +8,22 @@
 // refocus; hidden panes keep their buffer/screen state so switching is instant.
 //
 // Keys: xterm forwards everything Claude Code needs (it's the same emulator VS
-// Code's terminal uses). We add the one mapping stock terminals lack out of the
-// box — Shift+Enter → ESC CR (insert newline instead of submitting), the same
-// binding Claude Code's /terminal-setup installs elsewhere.
+// Code's terminal uses). On top we add the conveniences stock xterm lacks:
+//   - Shift+Enter → a raw LF (the byte Ctrl+J sends); Claude Code maps LF to
+//     newline and CR (Enter) to submit, so we send LF — not via term.paste,
+//     which rewrites \n to \r and would submit;
+//   - Ctrl+V / Ctrl+Shift+V / Shift+Insert → paste, via term.paste so bracketed
+//     paste wraps multi-line text as ONE editable prompt (without it Claude Code
+//     submits each pasted line and Up/Down fall back to history-cycling);
+//   - Ctrl+C copies a selection and only interrupts when nothing is selected,
+//     Ctrl+Shift+C always copies, right-click copies-or-pastes.
 //
 // Resize: fit on show + ResizeObserver while visible, debounced — ConPTY
 // repaints the whole screen on every resize, so we batch the storm.
 
 import { useEffect, useRef } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
@@ -55,6 +62,26 @@ const THEME = {
 };
 
 const RESIZE_DEBOUNCE_MS = 50;
+
+/** Paste clipboard text through xterm so bracketed-paste mode (which Claude Code
+ *  enables) wraps it — a multi-line paste arrives as one editable prompt rather
+ *  than being submitted line-by-line. */
+function pasteFromClipboard(term: Terminal) {
+  void readText()
+    .then((text) => {
+      if (text) term.paste(text);
+    })
+    .catch(() => {});
+}
+
+/** Copy the current selection to the clipboard; returns whether there was a
+ *  selection to copy. */
+function copySelection(term: Terminal): boolean {
+  const sel = term.getSelection();
+  if (!sel) return false;
+  void writeText(sel).catch(() => {});
+  return true;
+}
 
 interface Handles {
   term: Terminal;
@@ -100,18 +127,68 @@ export function XtermPane({
       }
 
       term.attachCustomKeyEventHandler((e) => {
-        if (
-          e.type === "keydown" &&
-          e.key === "Enter" &&
-          e.shiftKey &&
-          !e.ctrlKey &&
-          !e.altKey
-        ) {
-          void invoke("term_write", { id: info.id, data: "\x1b\r" });
+        if (e.type !== "keydown") return true;
+        const k = e.key.toLowerCase();
+
+        // For a chord we service ourselves: stop xterm AND preventDefault, so
+        // the hidden textarea doesn't also act on the key. Returning false alone
+        // skips xterm's handler but leaves the browser default — e.g. Shift+Enter
+        // would still insert a newline in the textarea that xterm forwards as a
+        // stray CR, submitting the line. preventDefault kills that second event.
+        const handled = () => {
+          e.preventDefault();
           return false;
+        };
+
+        // Paste — Ctrl+V / Ctrl+Shift+V / Shift+Insert.
+        if (
+          (e.ctrlKey && !e.altKey && k === "v") ||
+          (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Insert")
+        ) {
+          pasteFromClipboard(term);
+          return handled();
         }
+
+        // Copy — Ctrl+Shift+C always; plain Ctrl+C only when text is selected,
+        // else it must pass through as the interrupt Claude Code/shells expect.
+        if (e.ctrlKey && !e.altKey && k === "c") {
+          if (e.shiftKey) {
+            copySelection(term);
+            return handled();
+          }
+          if (term.hasSelection()) {
+            copySelection(term);
+            term.clearSelection();
+            return handled();
+          }
+          return true; // no selection → ^C interrupt
+        }
+
+        // Shift+Enter → a raw LF (0x0A) — the exact byte Ctrl+J sends. Claude
+        // Code maps LF to "insert newline" and CR (what Enter sends) to submit,
+        // so we write LF straight to the PTY. NOT via term.paste, which rewrites
+        // \n to \r and would therefore submit.
+        if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey) {
+          void invoke("term_write", { id: info.id, data: "\n" });
+          return handled();
+        }
+
         return true;
       });
+
+      // Right-click: copy a selection if there is one, otherwise paste — the
+      // Windows Terminal convention, and the only mouse-driven copy path since
+      // xterm doesn't copy-on-select.
+      host.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        if (term.hasSelection()) {
+          copySelection(term);
+          term.clearSelection();
+        } else {
+          pasteFromClipboard(term);
+        }
+      });
+
       term.onData((data) => {
         void invoke("term_write", { id: info.id, data }).catch(() => {});
       });

@@ -133,6 +133,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         // Folder picker for "new terminal here" (and the quit-guard confirm).
         .plugin(tauri_plugin_dialog::init())
+        // Copy/paste for the embedded terminal viewport (Ctrl+V, Ctrl+C-on-
+        // selection, right-click). Read needs the plugin — WebView2 denies
+        // navigator.clipboard.readText() without a prompt.
+        .plugin(tauri_plugin_clipboard_manager::init())
         // Phase 5: remember the panel's position + size across launches (not its
         // visibility — the tray controls that). Restores onto the hidden window
         // at startup; it appears at the saved spot when first shown.
