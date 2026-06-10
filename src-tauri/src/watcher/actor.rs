@@ -369,10 +369,77 @@ pub fn run<R: Runtime>(
     logging::log("watcher actor stopped (all producers dropped)");
 }
 
-/// Fold in one usage report. The registry mirror always gets the newest report
-/// (so `get_usage` seeds with a fresh timestamp), but the frontend event only
-/// fires when the readings changed — or on the heartbeat, so a long busy stretch
-/// with static percentages still refreshes the panel's staleness clock.
+/// Reconcile one rate-limit window across reports. The account quota only
+/// accrues within a window — it falls solely at the `resets_at` boundary — yet a
+/// status line carries whatever figure that session had cached, which can lag.
+/// So a long-idle session finishing pushes a *lower, older* number that arrives
+/// *after* a fresher, higher one and, taken at face value, drags the panel down.
+/// Keying off the reset boundary tells a genuine rollover (accept the drop) from
+/// a stale cache (reject it).
+///
+/// Returns the window to keep and whether `new` supplied it — the latter feeds
+/// the staleness clock, so a rejected stale report can't pose as a fresh reading.
+fn merge_window(old: Option<&RateWindow>, new: Option<&RateWindow>) -> (Option<RateWindow>, bool) {
+    match (old, new) {
+        (None, None) => (None, false),
+        (None, Some(n)) => (Some(n.clone()), true),
+        // A report silent on this window says nothing new about it.
+        (Some(o), None) => (Some(o.clone()), false),
+        (Some(o), Some(n)) => {
+            let accept = match (o.resets_at, n.resets_at) {
+                // Window rolled over (boundary moved forward): trust the reset,
+                // even though the percentage falls.
+                (Some(a), Some(b)) if b > a => true,
+                // A reset boundary earlier than the one we hold is a report from
+                // before a rollover we've already recorded — drop it.
+                (Some(a), Some(b)) if b < a => false,
+                // Same window, or reset time unknown: usage is monotonic, so only
+                // a non-decreasing reading is real; a lower one is a stale cache.
+                _ => n.used_percentage >= o.used_percentage,
+            };
+            if accept {
+                (Some(n.clone()), true)
+            } else {
+                (Some(o.clone()), false)
+            }
+        }
+    }
+}
+
+/// Pure core of `apply_usage`: fold `new` onto `prev`, keeping the higher reading
+/// in each window and holding the prior "as of" when `new` adds nothing fresh.
+fn reconcile_usage(prev: Option<&UsageState>, new: &UsageState) -> UsageState {
+    let (five_hour, fresh_five) =
+        merge_window(prev.and_then(|u| u.five_hour.as_ref()), new.five_hour.as_ref());
+    let (seven_day, fresh_seven) =
+        merge_window(prev.and_then(|u| u.seven_day.as_ref()), new.seven_day.as_ref());
+    // A report counts as "adopted" when it contributed a reading to either
+    // window (or is the first one). Only then do the timestamp and reporting
+    // session advance; a wholly-stale report leaves them where they were so the
+    // strip dims rather than claiming the held number is current.
+    let adopted = fresh_five || fresh_seven || prev.is_none();
+    UsageState {
+        five_hour,
+        seven_day,
+        ts: if adopted {
+            prev.map_or(new.ts, |p| new.ts.max(p.ts))
+        } else {
+            prev.map_or(new.ts, |p| p.ts)
+        },
+        session_id: if adopted {
+            new.session_id.clone()
+        } else {
+            prev.and_then(|p| p.session_id.clone())
+        },
+    }
+}
+
+/// Fold in one usage report. Rather than overwrite (freshest *arrival* isn't the
+/// freshest *reading* — see `merge_window`), reconcile against the last value.
+/// The registry mirror gets the reconciled value (so `get_usage` seeds with the
+/// trusted number, not a stale-low one); the frontend event fires when the
+/// readings changed — or on the heartbeat, so a long busy stretch with static
+/// percentages still refreshes the panel's staleness clock.
 fn apply_usage<R: Runtime>(
     app: &AppHandle<R>,
     last: &mut Option<UsageState>,
@@ -380,21 +447,22 @@ fn apply_usage<R: Runtime>(
     new: UsageState,
     registry: &UsageRegistry,
 ) {
-    let changed = last.as_ref().is_none_or(|old| !old.same_readings(&new));
-    *registry.lock().unwrap_or_else(|p| p.into_inner()) = Some(new.clone());
+    let merged = reconcile_usage(last.as_ref(), &new);
+    let changed = last.as_ref().is_none_or(|old| !old.same_readings(&merged));
+    *registry.lock().unwrap_or_else(|p| p.into_inner()) = Some(merged.clone());
     if changed {
         logging::log(&format!(
             "USAGE   5h={} wk={} (session={})",
-            fmt_window(&new.five_hour),
-            fmt_window(&new.seven_day),
-            new.session_id.as_deref().unwrap_or("?"),
+            fmt_window(&merged.five_hour),
+            fmt_window(&merged.seven_day),
+            merged.session_id.as_deref().unwrap_or("?"),
         ));
     }
-    if changed || new.ts.saturating_sub(*emitted_ts) >= USAGE_HEARTBEAT_MS {
-        let _ = app.emit("usage-update", &new);
-        *emitted_ts = new.ts;
+    if changed || merged.ts.saturating_sub(*emitted_ts) >= USAGE_HEARTBEAT_MS {
+        let _ = app.emit("usage-update", &merged);
+        *emitted_ts = merged.ts;
     }
-    *last = Some(new);
+    *last = Some(merged);
 }
 
 fn fmt_window(w: &Option<RateWindow>) -> String {
@@ -1041,6 +1109,59 @@ mod tests {
         assert!(!base.same_readings(&usage(Some((23.5, Some(999))), Some((41.2, Some(200))), 0)));
         // A window appeared/disappeared.
         assert!(!base.same_readings(&usage(Some((23.5, Some(100))), None, 0)));
+    }
+
+    #[test]
+    fn reconcile_rejects_a_stale_low_report_within_the_same_window() {
+        // The bug this fixes: a long-running session finishes and reports the
+        // figure it cached earlier (50%) *after* a fresher session reported 60%
+        // for the same window (same reset instant). The held value must not drop.
+        let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
+        let stale = usage(Some((50.0, Some(100))), Some((30.0, Some(200))), 5_000);
+        let out = reconcile_usage(Some(&held), &stale);
+        assert_eq!(out.five_hour.unwrap().used_percentage, 60.0);
+        assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
+        // Nothing fresh adopted → the "as of" clock holds, so the strip can dim.
+        assert_eq!(out.ts, 1_000);
+    }
+
+    #[test]
+    fn reconcile_accepts_a_higher_reading_and_advances_the_clock() {
+        let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
+        let higher = usage(Some((63.0, Some(100))), Some((40.0, Some(200))), 5_000);
+        let out = reconcile_usage(Some(&held), &higher);
+        assert_eq!(out.five_hour.unwrap().used_percentage, 63.0);
+        assert_eq!(out.ts, 5_000, "a real update advances the staleness clock");
+    }
+
+    #[test]
+    fn reconcile_accepts_the_drop_when_the_window_rolls_over() {
+        // New reset instant (200 > 100) ⇒ the window reset; the low number is real.
+        let held = usage(Some((95.0, Some(100))), None, 1_000);
+        let rolled = usage(Some((2.0, Some(200))), None, 5_000);
+        let out = reconcile_usage(Some(&held), &rolled);
+        let w = out.five_hour.unwrap();
+        assert_eq!(w.used_percentage, 2.0);
+        assert_eq!(w.resets_at, Some(200));
+        assert_eq!(out.ts, 5_000);
+    }
+
+    #[test]
+    fn reconcile_keeps_a_window_a_report_is_silent_on() {
+        // A report carrying only the 5h window must not wipe the weekly one.
+        let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
+        let partial = usage(Some((61.0, Some(100))), None, 5_000);
+        let out = reconcile_usage(Some(&held), &partial);
+        assert_eq!(out.five_hour.unwrap().used_percentage, 61.0);
+        assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
+    }
+
+    #[test]
+    fn reconcile_takes_the_first_report_wholesale() {
+        let first = usage(Some((12.0, Some(100))), Some((8.0, Some(200))), 5_000);
+        let out = reconcile_usage(None, &first);
+        assert_eq!(out.five_hour.unwrap().used_percentage, 12.0);
+        assert_eq!(out.ts, 5_000);
     }
 
     #[test]
