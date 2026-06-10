@@ -5,7 +5,7 @@
 
 use crate::term::{ShellPids, TermInfo, TermManager, TerminalsPayload};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 /// Spawn a new dock terminal in `cwd`. `run_claude` (default true) types
 /// `claude` into the fresh shell — the user's launch, not an app AI call.
@@ -80,4 +80,66 @@ pub fn term_rename(
 #[tauri::command]
 pub fn term_list(mgr: State<'_, TermManager>) -> TerminalsPayload {
     mgr.payload()
+}
+
+/// Where the drag badge parks while idle: far off-screen (the classic spot
+/// Windows itself uses for minimized windows). Moving it there instead of
+/// hiding it avoids show()-activation stealing focus mid-drag.
+pub const BADGE_PARK: i32 = -32000;
+
+/// Offset of the badge from the cursor hotspot, physical px — beside the
+/// pointer like a native drag image, never under it.
+const BADGE_OFFSET: i32 = 14;
+
+/// The drag-from-[+] gesture: the frontend calls this the moment the press
+/// turns into a drag; we block (on a worker thread) until the mouse button is
+/// released, resolve the folder under the cursor — an Explorer window, a
+/// folder icon, or the desktop — and open a Claude terminal there. Releasing
+/// over one of our own windows cancels silently. The click-through badge
+/// window rides the cursor for the duration as the drag's visual.
+#[tauri::command]
+pub async fn term_drag_create(
+    app: AppHandle,
+    mgr: State<'_, TermManager>,
+    pids: State<'_, ShellPids>,
+) -> Result<(), String> {
+    // Our own top-level windows, so a release there reads as "never mind".
+    #[cfg(windows)]
+    let excluded: Vec<isize> = ["main", "terminal"]
+        .iter()
+        .filter_map(|label| app.get_webview_window(label))
+        .filter_map(|w| w.hwnd().ok().map(|h| h.0 as isize))
+        .collect();
+    #[cfg(not(windows))]
+    let excluded: Vec<isize> = Vec::new();
+
+    let badge = app.get_webview_window("dragbadge");
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let result = crate::win::wait_for_drop_folder(&excluded, |x, y| {
+            if let Some(b) = &badge {
+                let _ = b.set_position(tauri::PhysicalPosition::new(
+                    x + BADGE_OFFSET,
+                    y + BADGE_OFFSET,
+                ));
+            }
+        });
+        if let Some(b) = &badge {
+            let _ = b.set_position(tauri::PhysicalPosition::new(BADGE_PARK, BADGE_PARK));
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("Drag tracking failed: {e}"))?;
+
+    match outcome {
+        crate::win::DropResult::Folder(path) => {
+            crate::logging::log(&format!("TERM drag-create -> {path}"));
+            mgr.create(&app, pids.inner(), &path, true).map(|_| ())
+        }
+        crate::win::DropResult::OurWindow => Ok(()),
+        crate::win::DropResult::NotAFolder => Err(
+            "Release over a folder — an Explorer window, a folder icon, or the desktop."
+                .to_string(),
+        ),
+    }
 }

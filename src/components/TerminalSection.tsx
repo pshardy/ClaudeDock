@@ -3,17 +3,21 @@
 // billing). The header is always visible so the [+] affordance exists before
 // the first terminal does; rows appear under it as terminals are created.
 //
-// Two ways in, both spawning a terminal that auto-runs `claude` (the locked
+// Three ways in, all spawning a terminal that auto-runs `claude` (the locked
 // default — the dock types the command into the user's own shell; ClaudeDock
 // itself makes no AI calls):
-//   - [+] opens a native folder picker;
+//   - clicking [+] opens a native folder picker;
+//   - press-and-DRAG from [+], releasing over a folder in Explorer (an open
+//     window, a folder icon, or the desktop) — the backend waits for the
+//     release and resolves what's under the cursor (a real OLE drag can't
+//     work: Windows never tells a drag source which folder took the drop);
 //   - dragging a folder from Explorer anywhere onto the panel (the section
 //     highlights while a drag hovers; a dropped *file* opens at its parent —
 //     the backend resolves that). First dropped path wins; a multi-select drop
 //     deliberately doesn't mass-spawn terminals.
 // Errors surface through the same transient banner slot focus errors use.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -31,10 +35,19 @@ function surfaceError(err: unknown) {
     );
 }
 
+/** How far (px, Manhattan) the pointer must travel with the button held before
+ *  a press on [+] becomes a drag-out instead of a click. */
+const DRAG_THRESHOLD = 8;
+
 export function TerminalSection() {
   const terminals = useTerminals((s) => s.terminals);
   const selected = useTerminals((s) => s.selected);
   const [dragOver, setDragOver] = useState(false);
+  // Drag-out state: where the press started, whether it became a drag (which
+  // suppresses the synthesized click), and the header hint while one runs.
+  const pressRef = useRef<{ x: number; y: number } | null>(null);
+  const draggedRef = useRef(false);
+  const [dragOut, setDragOut] = useState(false);
 
   const createInFolder = async () => {
     const dir = await open({
@@ -47,6 +60,49 @@ export function TerminalSection() {
     } catch (err: unknown) {
       surfaceError(err);
     }
+  };
+
+  const onPlusPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    pressRef.current = { x: e.screenX, y: e.screenY };
+    draggedRef.current = false;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const onPlusPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const press = pressRef.current;
+    if (!press || draggedRef.current) return;
+    if (
+      Math.abs(e.screenX - press.x) + Math.abs(e.screenY - press.y) >=
+      DRAG_THRESHOLD
+    ) {
+      // It's a drag: hand off to the backend, which waits for the release and
+      // resolves the folder under the cursor. The promise settles on release.
+      draggedRef.current = true;
+      setDragOut(true);
+      void invoke("term_drag_create")
+        .catch(surfaceError)
+        .finally(() => setDragOut(false));
+    }
+  };
+
+  const onPlusPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    pressRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // capture may already be gone; nothing to release
+    }
+  };
+
+  const onPlusClick = () => {
+    // The browser synthesizes a click after pointerup; a completed drag must
+    // not ALSO open the picker. Keyboard activation still lands here.
+    if (draggedRef.current) {
+      draggedRef.current = false;
+      return;
+    }
+    void createInFolder();
   };
 
   useEffect(() => {
@@ -80,17 +136,22 @@ export function TerminalSection() {
         <span
           className={cn(
             "text-xs font-medium",
-            dragOver ? "text-foreground" : "text-muted-foreground",
+            dragOver || dragOut ? "text-foreground" : "text-muted-foreground",
           )}
         >
           {dragOver
             ? "Drop folder → new Claude terminal"
-            : `Terminals${terminals.length > 0 ? ` (${terminals.length})` : ""}`}
+            : dragOut
+              ? "Release over a folder in Explorer…"
+              : `Terminals${terminals.length > 0 ? ` (${terminals.length})` : ""}`}
         </span>
         <button
           type="button"
-          onClick={() => void createInFolder()}
-          title="New Claude terminal in a folder…"
+          onClick={onPlusClick}
+          onPointerDown={onPlusPointerDown}
+          onPointerMove={onPlusPointerMove}
+          onPointerUp={onPlusPointerUp}
+          title="New Claude terminal — click to pick a folder, or drag onto a folder in Explorer"
           aria-label="New terminal"
           className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >

@@ -24,6 +24,7 @@ export default defineConfig(async () => ({
       input: {
         index: fileURLToPath(new URL("./index.html", import.meta.url)),
         terminal: fileURLToPath(new URL("./terminal.html", import.meta.url)),
+        badge: fileURLToPath(new URL("./badge.html", import.meta.url)),
       },
     },
   },

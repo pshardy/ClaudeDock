@@ -37,6 +37,23 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "resizable": true
+      },
+      {
+        "label": "dragbadge",
+        "title": "",
+        "url": "badge.html",
+        "width": 28,
+        "height": 28,
+        "x": -32000,
+        "y": -32000,
+        "visible": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "focus": false
       }
     ],
     "security": {

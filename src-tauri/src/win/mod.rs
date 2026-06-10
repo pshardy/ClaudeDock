@@ -27,6 +27,28 @@ mod hwnd_resolver;
 pub mod monitor;
 #[cfg(windows)]
 mod process_tree;
+// Drag-from-[+]: resolve the Explorer folder under the cursor at release.
+#[cfg(windows)]
+mod shell_drop;
+
+#[cfg(windows)]
+pub use shell_drop::{wait_for_drop_folder, DropResult};
+
+/// Off-Windows stand-ins so the command compiles everywhere.
+#[cfg(not(windows))]
+pub enum DropResult {
+    Folder(String),
+    OurWindow,
+    NotAFolder,
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_drop_folder(
+    _excluded_roots: &[isize],
+    _on_tick: impl FnMut(i32, i32),
+) -> DropResult {
+    DropResult::NotAFolder
+}
 // Smart-pin z-order watcher. `pub` so the `set_pin_mode` command and startup wiring
 // in lib.rs can reach it. Windows-only (no-op elsewhere; the command guards it).
 #[cfg(windows)]

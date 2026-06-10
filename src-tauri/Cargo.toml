@@ -65,5 +65,14 @@ windows = { version = "0.61", features = [
     # monitor geometry to tell maximized from full-screen windows.
     "Win32_UI_Accessibility",
     "Win32_Graphics_Gdi",
+    # Drag-from-[+] terminal creation (win::shell_drop): resolve the Explorer
+    # folder under the cursor at release. COM/Variant for IShellWindows,
+    # Shell_Common for ITEMIDLIST, Ole for IOleWindow, KeyboardAndMouse for
+    # the button-release wait.
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 

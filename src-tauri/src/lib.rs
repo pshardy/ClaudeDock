@@ -139,6 +139,10 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(PANEL_STATE_FLAGS)
+                // The drag badge is parked off-screen by design; persisting or
+                // restoring its position would either save the parking spot or
+                // drag it back on-screen at launch.
+                .with_denylist(&["dragbadge"])
                 .build(),
         )
         // Phase 5: launch-on-login support. Off by default; toggled from the
@@ -157,6 +161,7 @@ pub fn run() {
             commands::set_muted::set_session_muted,
             commands::set_pin_mode::set_pin_mode,
             commands::term::term_create,
+            commands::term::term_drag_create,
             commands::term::term_close,
             commands::term::term_write,
             commands::term::term_resize,
@@ -206,6 +211,18 @@ pub fn run() {
                     Ok(h) => win::topmost::init_viewport(h.0 as isize),
                     Err(e) => logging::log(&format!("pin: could not resolve viewport HWND: {e}")),
                 }
+            }
+            // The drag badge must be transparent to hit-testing: WindowFromPoint
+            // at drag-release has to see the Explorer window underneath it, and
+            // a click-through window can never steal focus mid-drag. It starts
+            // parked off-screen per its config; re-park defensively in case the
+            // OS clamped the creation position.
+            if let Some(badge) = app.get_webview_window("dragbadge") {
+                let _ = badge.set_ignore_cursor_events(true);
+                let _ = badge.set_position(tauri::PhysicalPosition::new(
+                    commands::term::BADGE_PARK,
+                    commands::term::BADGE_PARK,
+                ));
             }
 
             // Embedded terminals: the PTY manager and the shell-pid map the

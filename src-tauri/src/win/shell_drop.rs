@@ -1,0 +1,202 @@
+// Resolve "the folder the user dropped on" for the panel's drag-from-[+]
+// gesture.
+//
+// Why not real OLE drag-and-drop: Windows never tells a drag *source* which
+// folder received the drop — Explorer only reports the effect (copy/move), so
+// a genuine drag could put a file somewhere but couldn't tell us where. This
+// is instead a pseudo-drag: the frontend detects the press-and-move, this
+// module blocks until the mouse button is released, then works out what sits
+// under the cursor:
+//   1. An open Explorer window → its current folder, via the shell's
+//      IShellWindows registry (match the top-level HWND, then
+//      IShellBrowser → IShellView → IFolderView → IPersistFolder2 → PIDL).
+//   2. The desktop (Progman/WorkerW) → the Desktop known folder.
+//   3. Either way, if the cursor is over a folder *item* (a list-view icon in
+//      the window or on the desktop), refine to that subfolder via a UI
+//      Automation hit-test — names of folder items are their directory names,
+//      so base\name existing as a directory confirms the refinement.
+// Virtual locations (This PC, Control Panel) have no filesystem path and
+// resolve to NotAFolder.
+
+use std::path::Path;
+use std::time::Duration;
+
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, UIA_ListItemControlTypeId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows,
+    SHGetKnownFolderPath, SHGetPathFromIDListW, ShellWindows, KNOWN_FOLDER_FLAG,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetClassNameW, GetCursorPos, WindowFromPoint, GA_ROOT,
+};
+
+use crate::logging;
+
+/// `SID_STopLevelBrowser` — the service id that yields an Explorer window's
+/// IShellBrowser. Defined here because the windows crate doesn't export it.
+const SID_S_TOP_LEVEL_BROWSER: windows::core::GUID =
+    windows::core::GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00AA004AE837);
+
+/// Outcome of a drag-release, for the command to map to create / ignore / error.
+pub enum DropResult {
+    /// Released over a real directory — open the terminal here.
+    Folder(String),
+    /// Released over one of our own windows — a cancelled gesture, not an error.
+    OurWindow,
+    /// Released somewhere that names no directory (another app, a virtual
+    /// shell location, the taskbar…).
+    NotAFolder,
+}
+
+/// Block until the left mouse button is released, then resolve the folder
+/// under the cursor. `excluded_roots` are our own top-level HWNDs (releasing
+/// there means "never mind"). `on_tick` fires with the cursor position every
+/// poll step — the caller floats the drag badge there. Call from a worker
+/// thread — this sleeps.
+pub fn wait_for_drop_folder(
+    excluded_roots: &[isize],
+    mut on_tick: impl FnMut(i32, i32),
+) -> DropResult {
+    unsafe {
+        // The shell registry and UIA both want an apartment; S_FALSE (already
+        // initialized) still requires the balancing CoUninitialize below.
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let mut pt = POINT::default();
+        while (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 {
+            if GetCursorPos(&mut pt).is_ok() {
+                on_tick(pt.x, pt.y);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let result = if GetCursorPos(&mut pt).is_ok() {
+            folder_at_point(pt, excluded_roots)
+        } else {
+            DropResult::NotAFolder
+        };
+
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn folder_at_point(pt: POINT, excluded_roots: &[isize]) -> DropResult {
+    let hwnd = WindowFromPoint(pt);
+    if hwnd.0.is_null() {
+        return DropResult::NotAFolder;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    if excluded_roots.contains(&(root.0 as isize)) {
+        return DropResult::OurWindow;
+    }
+
+    let class = class_name(root);
+    let base = if class == "Progman" || class == "WorkerW" {
+        desktop_path()
+    } else {
+        explorer_window_folder(root)
+    };
+    let Some(base) = base else {
+        return DropResult::NotAFolder;
+    };
+
+    // Over a folder icon? Then the drop means *that* folder, not the window's.
+    if let Some(item) = item_name_under_cursor(pt) {
+        let candidate = Path::new(&base).join(&item);
+        if candidate.is_dir() {
+            return DropResult::Folder(candidate.to_string_lossy().into_owned());
+        }
+    }
+    DropResult::Folder(base)
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+unsafe fn desktop_path() -> Option<String> {
+    let pw = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None).ok()?;
+    let s = pw.to_string().ok();
+    CoTaskMemFree(Some(pw.as_ptr() as *const core::ffi::c_void));
+    s
+}
+
+/// The current folder of the Explorer window whose top-level HWND is `root`.
+unsafe fn explorer_window_folder(root: HWND) -> Option<String> {
+    let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+    let count = windows.Count().ok()?;
+    for i in 0..count {
+        let Ok(disp): Result<IDispatch, _> = windows.Item(&VARIANT::from(i)) else {
+            continue; // windows can vanish mid-enumeration
+        };
+        let Ok(sp) = disp.cast::<IServiceProvider>() else {
+            continue;
+        };
+        let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_S_TOP_LEVEL_BROWSER) else {
+            continue;
+        };
+        let Ok(hwnd) = browser.GetWindow() else {
+            continue;
+        };
+        if GetAncestor(hwnd, GA_ROOT).0 != root.0 {
+            continue;
+        }
+        // This is the window under the cursor; its active view names the folder.
+        let path = (|| {
+            let view = browser.QueryActiveShellView().ok()?;
+            let folder_view = view.cast::<IFolderView>().ok()?;
+            let pf2 = folder_view.GetFolder::<IPersistFolder2>().ok()?;
+            let pidl = pf2.GetCurFolder().ok()?;
+            if pidl.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 260];
+            let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+            CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+            if !ok {
+                return None; // virtual folder (This PC, …) — no filesystem path
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        })();
+        if path.is_none() {
+            logging::log("TERM drag: explorer window matched but names no filesystem folder");
+        }
+        return path; // matched the window — no point scanning further
+    }
+    None
+}
+
+/// Name of the shell item (list-view icon) under the cursor, if any — a UIA
+/// hit-test, walking up a few hops because the point often lands on a label
+/// or image child rather than the ListItem element itself.
+unsafe fn item_name_under_cursor(pt: POINT) -> Option<String> {
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+    let mut elem = uia.ElementFromPoint(pt).ok()?;
+    let walker = uia.ControlViewWalker().ok()?;
+    for _ in 0..4 {
+        if elem.CurrentControlType().ok()? == UIA_ListItemControlTypeId {
+            let name = elem.CurrentName().ok()?.to_string();
+            return if name.is_empty() { None } else { Some(name) };
+        }
+        elem = walker.GetParentElement(&elem).ok()?;
+    }
+    None
+}
