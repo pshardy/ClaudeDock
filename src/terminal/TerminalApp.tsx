@@ -1,0 +1,149 @@
+// The terminal viewport: one slim header + one xterm pane per dock terminal,
+// only the selected pane visible. Panes stay mounted across switches so
+// scrollback and screen state survive; switching is a display flip + refit.
+//
+// Selection lives in Rust (TermManager) and arrives via the same
+// `terminals-update` stream the panel consumes — this window never owns state,
+// it renders it. The ✕ here is "hide" (term_select null), not close: shells
+// keep running; closing happens on the panel rows.
+//
+// WebView2 ships browser accelerators (Ctrl+F find bar, Ctrl+R/F5 reload,
+// Ctrl+P print…) that would shadow Claude Code's own keys. A capture-phase
+// keydown handler preventDefault()s them WITHOUT stopping propagation, so
+// xterm still sees the key and forwards the real escape sequence to the PTY.
+// The zoom chords are the exception: Ctrl+= / Ctrl+- / Ctrl+0 (and Ctrl+wheel)
+// are swallowed entirely and repurposed as terminal font-size zoom — browser
+// page zoom would blur the canvas renderer, while a font-size change reflows
+// the PTY properly. The size is shared by all panes and persisted.
+
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { XtermPane } from "./XtermPane";
+import { useTerminals } from "@/store/terminals";
+import { shortPath } from "@/lib/format";
+import type { TerminalsPayload } from "@/types";
+
+const FONT_KEY = "claudedock.term.fontsize";
+const FONT_DEFAULT = 14;
+const FONT_MIN = 9;
+const FONT_MAX = 28;
+
+function readFontSize(): number {
+  const v = Number(localStorage.getItem(FONT_KEY));
+  return Number.isFinite(v) && v >= FONT_MIN && v <= FONT_MAX ? v : FONT_DEFAULT;
+}
+
+/** Browser shortcuts WebView2 would act on before the terminal can. Kept as
+ *  one predicate so a newly discovered accelerator has exactly one home. */
+function isBrowserAccelerator(e: KeyboardEvent): boolean {
+  if (e.key === "F5" || e.key === "F3" || e.key === "F7") return true; // reload / find-next / caret browsing
+  if (e.ctrlKey && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (["r", "f", "p", "j", "g", "u"].includes(k)) return true; // reload, find, print, downloads, find-again, view-source
+  }
+  if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return true; // history nav
+  return false;
+}
+
+export default function TerminalApp() {
+  const terminals = useTerminals((s) => s.terminals);
+  const selected = useTerminals((s) => s.selected);
+  const setPayload = useTerminals((s) => s.setPayload);
+  const [fontSize, setFontSize] = useState<number>(readFontSize);
+
+  useEffect(() => {
+    // Subscribe first, then seed — same ordering discipline as the panel.
+    const pending = listen<TerminalsPayload>("terminals-update", (e) => {
+      setPayload(e.payload);
+    });
+    void invoke<TerminalsPayload>("term_list").then((p) => {
+      if (!useTerminals.getState().ready) setPayload(p);
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [setPayload]);
+
+  useEffect(() => {
+    localStorage.setItem(FONT_KEY, String(fontSize));
+  }, [fontSize]);
+
+  useEffect(() => {
+    const zoom = (delta: number) => {
+      setFontSize((s) =>
+        delta === 0 ? FONT_DEFAULT : Math.min(FONT_MAX, Math.max(FONT_MIN, s + delta)),
+      );
+    };
+    // Capture phase: beat WebView2 to the key. Zoom chords are consumed here
+    // (preventDefault + stopPropagation — the PTY must not see them); the rest
+    // get preventDefault only, so xterm still receives and forwards them
+    // (Claude Code uses Ctrl+R itself).
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.altKey && ["+", "-", "=", "0"].includes(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+        zoom(e.key === "0" ? 0 : e.key === "-" ? -1 : 1);
+        return;
+      }
+      if (isBrowserAccelerator(e)) e.preventDefault();
+    };
+    // Ctrl+wheel would otherwise browser-zoom the page (blurry canvas).
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      zoom(e.deltaY < 0 ? 1 : -1);
+    };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("wheel", onWheel, true);
+    };
+  }, []);
+
+  const current = terminals.find((t) => t.id === selected) ?? null;
+
+  const hide = () => {
+    void invoke("term_select", { id: null }).catch(() => {});
+  };
+
+  return (
+    <main className="flex h-screen w-screen flex-col bg-background text-foreground">
+      <header
+        data-tauri-drag-region
+        className="flex select-none items-center justify-between border-b border-border px-3 py-1.5"
+      >
+        <div data-tauri-drag-region className="flex min-w-0 items-baseline gap-2">
+          <h1 className="truncate text-sm font-semibold tracking-tight">
+            {current?.title ?? "Terminal"}
+          </h1>
+          {current && (
+            <span className="min-w-0 truncate text-xs text-muted-foreground">
+              {shortPath(current.cwd)}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={hide}
+          title="Hide (the terminal keeps running — reopen it from the dock)"
+          aria-label="Hide terminal window"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        >
+          ✕
+        </button>
+      </header>
+      <div className="flex min-h-0 flex-1 flex-col">
+        {terminals.map((t) => (
+          <XtermPane
+            key={t.id}
+            term={t}
+            selected={t.id === selected}
+            fontSize={fontSize}
+          />
+        ))}
+      </div>
+    </main>
+  );
+}

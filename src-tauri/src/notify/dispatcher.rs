@@ -1,7 +1,9 @@
 // Decide whether a "waiting" transition should raise a native toast, and raise
-// it. Three suppression gates, all logged:
+// it. Four suppression gates, all logged:
 //   0. muted      — the user muted notifications for this session.
-//   1. foreground — the hosting IDE window is already the active window.
+//   1. foreground — the hosting IDE window is already the active window, or
+//                   (dock-hosted) its terminal is selected in the foregrounded
+//                   viewport. Either way the user is already looking at it.
 //   2. debounce   — we already fired for this session within DEBOUNCE.
 
 use crate::logging;
@@ -10,7 +12,7 @@ use crate::win;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 /// Don't re-toast the same session more often than this.
 const DEBOUNCE: Duration = Duration::from_secs(5);
@@ -39,6 +41,19 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
                 ide.host
             ));
             return;
+        }
+    }
+
+    // Gate 1b: dock-hosted and its terminal is on screen in the foregrounded
+    // viewport → the user is watching it happen; no toast.
+    if let Some(tid) = &snap.dock_terminal_id {
+        if let Some(mgr) = app.try_state::<crate::term::TermManager>() {
+            if mgr.is_attended(app, tid) {
+                logging::log(&format!(
+                    "SUPPRESS notify session={sid} reason=terminal-foreground ({tid})"
+                ));
+                return;
+            }
         }
     }
 

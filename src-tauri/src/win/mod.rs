@@ -21,6 +21,10 @@ mod focus;
 mod foreground;
 #[cfg(windows)]
 mod hwnd_resolver;
+// Work-area lookup for the terminal-viewport placement. `pub` so the term
+// module can position the viewport beside the panel.
+#[cfg(windows)]
+pub mod monitor;
 #[cfg(windows)]
 mod process_tree;
 // Smart-pin z-order watcher. `pub` so the `set_pin_mode` command and startup wiring
@@ -38,6 +42,8 @@ pub enum FocusOutcome {
     NoWindow,
     /// The handle no longer refers to a live window.
     Gone,
+    /// The session's dock terminal has been closed — nothing left to show.
+    TerminalGone,
     /// The handle was recycled to a different process — refused on purpose.
     Recycled,
     /// Refused because the IDE is elevated and we are not (UIPI). Relaunching
@@ -57,6 +63,7 @@ impl FocusOutcome {
             FocusOutcome::Ok => "ok",
             FocusOutcome::NoWindow => "no-window",
             FocusOutcome::Gone => "stale (window gone)",
+            FocusOutcome::TerminalGone => "stale (dock terminal closed)",
             FocusOutcome::Recycled => "pid mismatch (handle recycled)",
             FocusOutcome::DeniedElevated => "denied (IDE elevated, tray not)",
             FocusOutcome::Denied => "denied (foreground lock)",
@@ -121,5 +128,24 @@ pub fn resolve_ide_window(session_pid: u32, cwd: &str) -> Option<IdeWindow> {
 
 #[cfg(not(windows))]
 pub fn resolve_ide_window(_session_pid: u32, _cwd: &str) -> Option<IdeWindow> {
+    None
+}
+
+/// First PID in `session_pid`'s parent chain (self included) that appears in
+/// `candidates`, or `None`. The dock-terminal association walk: candidates are
+/// the dock's live shell PIDs. Always `None` off-Windows.
+#[cfg(windows)]
+pub fn find_ancestor_in(
+    session_pid: u32,
+    candidates: &std::collections::HashSet<u32>,
+) -> Option<u32> {
+    process_tree::find_ancestor_in(session_pid, candidates)
+}
+
+#[cfg(not(windows))]
+pub fn find_ancestor_in(
+    _session_pid: u32,
+    _candidates: &std::collections::HashSet<u32>,
+) -> Option<u32> {
     None
 }

@@ -30,6 +30,11 @@ tauri-plugin-notification = "2"
 # opt-in launch-on-login toggle. Both are driven from Rust (no JS surface).
 tauri-plugin-window-state = "2"
 tauri-plugin-autostart = "2"
+# Embedded terminals: folder picker for "new terminal here" + quit confirm.
+tauri-plugin-dialog = "2"
+# Embedded terminals: ConPTY pseudo-terminals for dock-managed shells. The shell
+# child's PID is also the key that associates a Claude session to its terminal.
+portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"

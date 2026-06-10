@@ -16,6 +16,18 @@ export default defineConfig(async () => ({
     },
   },
 
+  // Two webviews, two entry pages: the tray panel (index.html) and the embedded
+  // terminal viewport (terminal.html). The dev server serves both from the same
+  // port; the production build emits both into dist/.
+  build: {
+    rollupOptions: {
+      input: {
+        index: fileURLToPath(new URL("./index.html", import.meta.url)),
+        terminal: fileURLToPath(new URL("./terminal.html", import.meta.url)),
+      },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

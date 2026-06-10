@@ -97,6 +97,11 @@ pub struct SessionSnapshot {
     /// discovery and cached. `None` for CLI/Desktop/SDK sessions or when no
     /// window could be resolved.
     pub ide: Option<crate::win::IdeWindow>,
+    /// The dock-managed embedded terminal hosting this session, when its parent
+    /// chain reaches one of our shell PIDs. Resolved once at discovery (before
+    /// — and instead of — the IDE walk) and cached; such sessions display host
+    /// "Dock" and focus by showing the terminal viewport, not a Win32 window.
+    pub dock_terminal_id: Option<String>,
     /// User muted notifications for this session (Phase 4). Actor-owned: the poll
     /// layer always emits `false` and the actor re-stamps the real value onto each
     /// refreshed snapshot, exactly like the cached `ide` window above. In-memory
@@ -195,6 +200,7 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         // Resolved by the actor at discovery (needs the PID + Win32); the poll
         // layer only knows the session file.
         ide: None,
+        dock_terminal_id: None,
         // Everything below is actor-owned (hook/status-fed); the poll layer
         // never sets it and the actor re-stamps the real values across refreshes.
         muted: false,
@@ -224,6 +230,44 @@ pub(crate) fn summarize(text: &str, max_chars: usize) -> Option<String> {
     Some(out)
 }
 
+/// Collapse poll records that share a session id down to the freshest one,
+/// returning the survivors plus the set of duplicated ids (for change-gated
+/// logging).
+///
+/// Why duplicates exist: session files are per-PROCESS (named by pid), but a
+/// conversation resumed in a second process (`/resume`, `claude --resume`)
+/// keeps its session id — so while the first process still runs, two live
+/// files claim one id. Verified live 2026-06-10: the actor's by-id map then
+/// got rewritten twice per cycle by records with different states, flapping
+/// Waiting↔Idle every 2.5s and re-toasting "done" every debounce window. One
+/// record per id — the most recently active process — keeps the entry stable.
+fn dedupe_by_session(
+    records: Vec<SessionSnapshot>,
+) -> (Vec<SessionSnapshot>, std::collections::HashSet<String>) {
+    // Freshness: latest state change wins; started_at then pid break ties
+    // deterministically so the winner can't alternate between equal records.
+    fn freshness(s: &SessionSnapshot) -> (i64, i64, u32) {
+        (s.updated_at.unwrap_or(0), s.started_at.unwrap_or(0), s.pid)
+    }
+
+    let mut best: std::collections::HashMap<String, SessionSnapshot> = std::collections::HashMap::new();
+    let mut dupes = std::collections::HashSet::new();
+    for snap in records {
+        match best.get(&snap.session_id) {
+            Some(cur) => {
+                dupes.insert(snap.session_id.clone());
+                if freshness(&snap) > freshness(cur) {
+                    best.insert(snap.session_id.clone(), snap);
+                }
+            }
+            None => {
+                best.insert(snap.session_id.clone(), snap);
+            }
+        }
+    }
+    (best.into_values().collect(), dupes)
+}
+
 /// Last two path segments of a cwd, for compact logs (`worktrees/project`).
 pub(crate) fn short_cwd(cwd: &str) -> String {
     let normalized = cwd.replace('\\', "/");
@@ -247,14 +291,16 @@ pub fn start<R: Runtime>(
     app: AppHandle<R>,
     registry: crate::state::SessionRegistry,
     usage_registry: crate::state::UsageRegistry,
+    shell_pids: crate::term::ShellPids,
 ) -> WatcherTx {
     let (tx, rx) = std::sync::mpsc::channel::<WatcherMsg>();
 
     // Actor: the single owner of the canonical session map. All transition
     // logging + frontend emits happen here, fed by both producers below.
+    // `shell_pids` is the dock-terminal association surface, read at discovery.
     {
         let app = app.clone();
-        std::thread::spawn(move || actor::run(app, rx, registry, usage_registry));
+        std::thread::spawn(move || actor::run(app, rx, registry, usage_registry, shell_pids));
     }
 
     // Poll thread: scan + liveness every cycle, then hand the alive set to the
@@ -273,6 +319,8 @@ pub fn start<R: Runtime>(
         // Tertiary channel: recovers Busy/Idle for sessions that don't write
         // `status` (VS Code / Desktop / SDK) by tailing their transcript.
         let mut inferencer = jsonl_infer::Inferencer::new(claude_dir.join("projects"));
+        // Duplicate-id sets from the previous cycle, to log only on change.
+        let mut last_dupes: std::collections::HashSet<String> = std::collections::HashSet::new();
         logging::log(&format!("watching: {}", sessions_dir.display()));
 
         loop {
@@ -310,6 +358,21 @@ pub fn start<R: Runtime>(
                 alive.iter().map(|s| s.session_id.clone()).collect();
             inferencer.retain_alive(&live_ids);
 
+            // Collapse duplicate session ids to one record (see dedupe_by_session
+            // for why duplicates exist at all). Log only when the duplicate set
+            // changes — this holds for many cycles and must not spam every 2.5s.
+            let (alive, dupes) = dedupe_by_session(alive);
+            if dupes != last_dupes {
+                if !dupes.is_empty() {
+                    logging::log(&format!(
+                        "(session id(s) claimed by multiple live processes; showing \
+                         the freshest of each: {})",
+                        dupes.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                last_dupes = dupes;
+            }
+
             if poll_tx.send(WatcherMsg::Poll(alive)).is_err() {
                 break; // actor gone → app shutting down
             }
@@ -322,7 +385,7 @@ pub fn start<R: Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::summarize;
+    use super::{dedupe_by_session, summarize, Activity, SessionSnapshot};
 
     #[test]
     fn summarize_takes_first_nonempty_line_and_caps_length() {
@@ -333,5 +396,69 @@ mod tests {
         assert_eq!(summarize("abcd", 4).as_deref(), Some("abcd"));
         // Whitespace-only input carries no preview.
         assert_eq!(summarize("   \n\t\n", 160), None);
+    }
+
+    fn snap(session_id: &str, pid: u32, updated_at: Option<i64>) -> SessionSnapshot {
+        SessionSnapshot {
+            pid,
+            session_id: session_id.into(),
+            cwd: "C:\\x".into(),
+            host: "CLI".into(),
+            name: None,
+            activity: Activity::Idle,
+            status_raw: None,
+            updated_at,
+            version: None,
+            kind: None,
+            started_at: None,
+            ide: None,
+            dock_terminal_id: None,
+            muted: false,
+            current_task: None,
+            waiting_message: None,
+            last_reply: None,
+            activity_since: None,
+            model: None,
+            context_pct: None,
+            status_ts: None,
+            agents: 0,
+            ended_at: None,
+            end_reason: None,
+        }
+    }
+
+    #[test]
+    fn dedupe_keeps_the_freshest_record_per_session_id() {
+        // The live failure mode: a conversation resumed in a second process —
+        // two files, one id, the resumed (fresher) process must win.
+        let (out, dupes) = dedupe_by_session(vec![
+            snap("s1", 74512, Some(100)),
+            snap("s1", 84504, Some(200)),
+            snap("s2", 111, Some(50)),
+        ]);
+        assert_eq!(out.len(), 2);
+        let s1 = out.iter().find(|s| s.session_id == "s1").unwrap();
+        assert_eq!(s1.pid, 84504, "fresher updated_at must win");
+        assert_eq!(dupes.len(), 1);
+        assert!(dupes.contains("s1"));
+    }
+
+    #[test]
+    fn dedupe_is_order_independent_and_tie_breaks_deterministically() {
+        // Same updated_at: the higher pid wins regardless of arrival order, so
+        // the winner can't alternate between cycles (that alternation was the
+        // toast-spam bug).
+        let (a, _) = dedupe_by_session(vec![snap("s", 1, Some(100)), snap("s", 2, Some(100))]);
+        let (b, _) = dedupe_by_session(vec![snap("s", 2, Some(100)), snap("s", 1, Some(100))]);
+        assert_eq!(a[0].pid, 2);
+        assert_eq!(b[0].pid, 2);
+    }
+
+    #[test]
+    fn dedupe_passes_unique_records_through_untouched() {
+        let (out, dupes) =
+            dedupe_by_session(vec![snap("a", 1, None), snap("b", 2, Some(5))]);
+        assert_eq!(out.len(), 2);
+        assert!(dupes.is_empty());
     }
 }

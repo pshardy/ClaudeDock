@@ -1,0 +1,187 @@
+// One xterm.js instance bound to one dock terminal's PTY.
+//
+// Lifecycle: the pane mounts for every terminal but initializes xterm lazily on
+// FIRST selection — xterm can't measure a display:none host, and until someone
+// looks at the terminal the backend ring buffer is the only consumer the output
+// needs. First selection: open + fit + attach (the ring backlog arrives as the
+// channel's first message, then live bytes). Later selections just refit and
+// refocus; hidden panes keep their buffer/screen state so switching is instant.
+//
+// Keys: xterm forwards everything Claude Code needs (it's the same emulator VS
+// Code's terminal uses). We add the one mapping stock terminals lack out of the
+// box — Shift+Enter → ESC CR (insert newline instead of submitting), the same
+// binding Claude Code's /terminal-setup installs elsewhere.
+//
+// Resize: fit on show + ResizeObserver while visible, debounced — ConPTY
+// repaints the whole screen on every resize, so we batch the storm.
+
+import { useEffect, useRef } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
+import type { TermInfo } from "@/types";
+
+/** Cascadia Mono ships with Windows 11 and covers the braille spinner glyphs
+ *  Claude Code animates with; Consolas is the everywhere-fallback. */
+const FONT_STACK = '"Cascadia Mono", Consolas, monospace';
+
+/** Campbell — Windows Terminal's default scheme, i.e. what a "typical
+ *  PowerShell console" looks like. Chosen deliberately over the app's UI
+ *  palette: the app foreground (#fafafa) read glaringly bright for walls of
+ *  terminal text, and xterm's built-in ANSI colors are neon next to these.
+ *  Background is Campbell's #0C0C0C, visually identical to the app's #0a0a0a. */
+const THEME = {
+  background: "#0C0C0C",
+  foreground: "#CCCCCC",
+  cursor: "#CCCCCC",
+  selectionBackground: "#404040",
+  black: "#0C0C0C",
+  red: "#C50F1F",
+  green: "#13A10E",
+  yellow: "#C19C00",
+  blue: "#0037DA",
+  magenta: "#881798",
+  cyan: "#3A96DD",
+  white: "#CCCCCC",
+  brightBlack: "#767676",
+  brightRed: "#E74856",
+  brightGreen: "#16C60C",
+  brightYellow: "#F9F1A5",
+  brightBlue: "#3B78FF",
+  brightMagenta: "#B4009E",
+  brightCyan: "#61D6D6",
+  brightWhite: "#F2F2F2",
+};
+
+const RESIZE_DEBOUNCE_MS = 50;
+
+interface Handles {
+  term: Terminal;
+  fit: FitAddon;
+}
+
+export function XtermPane({
+  term: info,
+  selected,
+  fontSize,
+}: {
+  term: TermInfo;
+  selected: boolean;
+  /** Shared, user-zoomable size (Ctrl+=/−/0 in TerminalApp); changing it
+   *  reflows the PTY via the same fit→resize path a window resize takes. */
+  fontSize: number;
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const handlesRef = useRef<Handles | null>(null);
+  const debounceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!selected) return;
+    const host = hostRef.current;
+    if (!host) return;
+
+    if (!handlesRef.current) {
+      // First time this terminal is shown: build the emulator and wire the PTY.
+      const term = new Terminal({
+        fontFamily: FONT_STACK,
+        fontSize,
+        scrollback: 5000,
+        theme: THEME,
+      });
+      const fit = new FitAddon();
+      term.loadAddon(fit);
+      term.open(host);
+      try {
+        term.loadAddon(new WebglAddon());
+      } catch {
+        // WebGL unavailable (driver/context limits) — the default canvas
+        // renderer is correct, just slower.
+      }
+
+      term.attachCustomKeyEventHandler((e) => {
+        if (
+          e.type === "keydown" &&
+          e.key === "Enter" &&
+          e.shiftKey &&
+          !e.ctrlKey &&
+          !e.altKey
+        ) {
+          void invoke("term_write", { id: info.id, data: "\x1b\r" });
+          return false;
+        }
+        return true;
+      });
+      term.onData((data) => {
+        void invoke("term_write", { id: info.id, data }).catch(() => {});
+      });
+
+      // Raw PTY bytes arrive as ArrayBuffers; the ring-buffer backlog is the
+      // first message, so a late first view (or a reload) redraws history.
+      const channel = new Channel<ArrayBuffer>();
+      channel.onmessage = (buf) => {
+        term.write(new Uint8Array(buf));
+      };
+      void invoke("term_attach", { id: info.id, channel }).catch(() => {});
+
+      handlesRef.current = { term, fit };
+    }
+
+    const handles = handlesRef.current;
+    // Zoom changes arrive as a prop; hidden panes pick the new size up on
+    // their next show (this effect only runs while selected).
+    if (handles.term.options.fontSize !== fontSize) {
+      handles.term.options.fontSize = fontSize;
+    }
+    const scheduleFit = () => {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = window.setTimeout(() => {
+        const h = handlesRef.current;
+        if (!h || !hostRef.current) return;
+        try {
+          h.fit.fit();
+        } catch {
+          return; // host momentarily unmeasurable (mid-hide); next show refits
+        }
+        void invoke("term_resize", {
+          id: info.id,
+          rows: h.term.rows,
+          cols: h.term.cols,
+        }).catch(() => {});
+      }, RESIZE_DEBOUNCE_MS);
+    };
+
+    // Fit once the flex layout has settled, then track window resizes.
+    const raf = requestAnimationFrame(scheduleFit);
+    const ro = new ResizeObserver(scheduleFit);
+    ro.observe(host);
+    handles.term.focus();
+
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+      window.clearTimeout(debounceRef.current);
+    };
+  }, [selected, info.id, fontSize]);
+
+  // Terminal removed from the list (closed): release the emulator.
+  useEffect(() => {
+    return () => {
+      handlesRef.current?.term.dispose();
+      handlesRef.current = null;
+    };
+  }, []);
+
+  return (
+    <div className={selected ? "relative min-h-0 flex-1 p-1.5" : "hidden"}>
+      <div ref={hostRef} className="h-full w-full" />
+      {!info.alive && (
+        <div className="absolute inset-x-0 bottom-0 border-t border-border bg-background/95 px-3 py-1.5 text-xs text-muted-foreground">
+          Process exited
+          {info.exit_code != null ? ` (code ${info.exit_code})` : ""} — scrollback
+          preserved; close the terminal from the dock to remove it.
+        </div>
+      )}
+    </div>
+  );
+}

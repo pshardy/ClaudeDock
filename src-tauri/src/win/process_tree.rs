@@ -91,6 +91,50 @@ pub fn find_ide_host(session_pid: u32) -> Option<(u32, String)> {
     Some((ide_pid, label.to_string()))
 }
 
+/// Walk from `session_pid` up the parent chain (self included) and return the
+/// first PID that is in `candidates`, or `None`. One Toolhelp snapshot, then a
+/// pure in-memory walk — used to match a Claude session to the dock-terminal
+/// shell that hosts it (the candidate set is the dock's live shell PIDs).
+/// `session_pid` itself counts: a process spawned directly as the PTY child has
+/// no shell hop above it.
+pub fn find_ancestor_in(
+    session_pid: u32,
+    candidates: &HashSet<u32>,
+) -> Option<u32> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let parents: HashMap<u32, u32> = snapshot()
+        .into_iter()
+        .map(|(pid, proc)| (pid, proc.parent))
+        .collect();
+    first_candidate_ancestor(&parents, session_pid, candidates)
+}
+
+/// Pure core of `find_ancestor_in`: follow `pid -> parent` links from `start`
+/// until a candidate (or the root / a cycle / a missing entry) is hit.
+fn first_candidate_ancestor(
+    parents: &HashMap<u32, u32>,
+    start: u32,
+    candidates: &HashSet<u32>,
+) -> Option<u32> {
+    let mut seen = HashSet::new();
+    let mut cur = start;
+    loop {
+        if !seen.insert(cur) {
+            return None; // cycle guard (PID reuse can fake one)
+        }
+        if candidates.contains(&cur) {
+            return Some(cur);
+        }
+        let parent = *parents.get(&cur)?;
+        if parent == 0 || parent == cur {
+            return None;
+        }
+        cur = parent;
+    }
+}
+
 /// Map an executable name to a friendly IDE host label, or `None` if it is not a
 /// recognized IDE. Case-insensitive; names are the Windows process exe names.
 fn ide_label(exe: &str) -> Option<&'static str> {
@@ -123,5 +167,47 @@ mod tests {
         assert_eq!(ide_label("explorer.exe"), None);
         assert_eq!(ide_label("claude.exe"), None);
         assert_eq!(ide_label("node.exe"), None);
+    }
+
+    // first_candidate_ancestor over a synthetic pid->parent map (same style as
+    // the hwnd_resolver's select_window tests). Chain: 100 -> 50 -> 10 -> 1(root).
+    fn parents() -> HashMap<u32, u32> {
+        HashMap::from([(100, 50), (50, 10), (10, 1), (1, 0)])
+    }
+
+    fn set(pids: &[u32]) -> HashSet<u32> {
+        pids.iter().copied().collect()
+    }
+
+    #[test]
+    fn finds_a_direct_parent_and_a_grandparent() {
+        assert_eq!(first_candidate_ancestor(&parents(), 100, &set(&[50])), Some(50));
+        assert_eq!(first_candidate_ancestor(&parents(), 100, &set(&[10])), Some(10));
+    }
+
+    #[test]
+    fn the_start_pid_itself_can_match() {
+        assert_eq!(first_candidate_ancestor(&parents(), 100, &set(&[100])), Some(100));
+    }
+
+    #[test]
+    fn nearest_candidate_wins_over_a_farther_one() {
+        assert_eq!(
+            first_candidate_ancestor(&parents(), 100, &set(&[50, 10])),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn no_match_walks_to_the_root_and_gives_up() {
+        assert_eq!(first_candidate_ancestor(&parents(), 100, &set(&[999])), None);
+        // Missing map entry mid-chain also gives up cleanly.
+        assert_eq!(first_candidate_ancestor(&parents(), 7777, &set(&[50])), None);
+    }
+
+    #[test]
+    fn a_parent_cycle_terminates() {
+        let cyclic = HashMap::from([(2, 3), (3, 2)]);
+        assert_eq!(first_candidate_ancestor(&cyclic, 2, &set(&[99])), None);
     }
 }

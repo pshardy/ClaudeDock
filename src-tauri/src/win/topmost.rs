@@ -37,6 +37,13 @@ use crate::logging;
 
 /// Raw handle of the dock window, stored once at startup. 0 = not yet known.
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Raw handle of the terminal-viewport window. The viewport shares the dock's
+/// pin mode and rides directly *below* it in the z-order chain (active window →
+/// dock → viewport → everything else), and focusing the viewport counts as
+/// "ours" so typing in an embedded terminal never makes the dock yield.
+static VIEWPORT_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Our view of the viewport's topmost flag (see `DOCK_TOPMOST`).
+static VIEWPORT_TOPMOST: AtomicBool = AtomicBool::new(true);
 /// Current pin mode, as a `PinMode` u8. Default `Always` matches the window's
 /// `alwaysOnTop: true` config until the frontend sends the persisted choice. Only
 /// `Smart` makes the foreground hook re-stack the dock; `Always`/`Off` set the
@@ -132,9 +139,16 @@ pub fn init(dock_hwnd: isize) {
     std::thread::spawn(|| unsafe { run_hook_thread() });
 }
 
-/// Set the pin mode. `Always`/`Off` set the topmost flag once; `Smart` evaluates
-/// the current foreground immediately (so the dock yields at once if another
-/// window is already active) and lets the hook take over from there.
+/// Register the terminal-viewport window so it shares the dock's pin behavior.
+/// Call once at startup, after `init`. Safe if never called (no viewport).
+pub fn init_viewport(viewport_hwnd: isize) {
+    VIEWPORT_HWND.store(viewport_hwnd, Ordering::SeqCst);
+}
+
+/// Set the pin mode (applies to the dock and, when registered, the viewport).
+/// `Always`/`Off` set the topmost flags once; `Smart` evaluates the current
+/// foreground immediately (so the windows yield at once if another window is
+/// already active) and lets the hook take over from there.
 pub fn set_mode(mode_str: &str) {
     let mode = PinMode::parse(mode_str);
     MODE.store(mode.as_u8(), Ordering::SeqCst);
@@ -142,8 +156,18 @@ pub fn set_mode(mode_str: &str) {
 
     let Some(dock) = dock_hwnd() else { return };
     match mode {
-        PinMode::Off => set_topmost(dock, false),
-        PinMode::Always => set_topmost(dock, true),
+        PinMode::Off => {
+            set_topmost(dock, &DOCK_TOPMOST, false);
+            if let Some(vp) = viewport_hwnd() {
+                set_topmost(vp, &VIEWPORT_TOPMOST, false);
+            }
+        }
+        PinMode::Always => {
+            set_topmost(dock, &DOCK_TOPMOST, true);
+            if let Some(vp) = viewport_hwnd() {
+                set_topmost(vp, &VIEWPORT_TOPMOST, true);
+            }
+        }
         PinMode::Smart => {
             LAST_STATE.store(-1, Ordering::SeqCst); // force a fresh log line
             let fg = unsafe { GetForegroundWindow() };
@@ -154,6 +178,13 @@ pub fn set_mode(mode_str: &str) {
 
 fn dock_hwnd() -> Option<HWND> {
     match DOCK_HWND.load(Ordering::SeqCst) {
+        0 => None,
+        v => Some(HWND(v as *mut core::ffi::c_void)),
+    }
+}
+
+fn viewport_hwnd() -> Option<HWND> {
+    match VIEWPORT_HWND.load(Ordering::SeqCst) {
         0 => None,
         v => Some(HWND(v as *mut core::ffi::c_void)),
     }
@@ -205,16 +236,31 @@ unsafe fn run_hook_thread() {
     let _ = UnhookWinEvent(hook);
 }
 
-/// Re-stack the dock relative to the foreground window `fg`.
+/// Re-stack our windows relative to the foreground window `fg`. The viewport
+/// counts as "ours": focusing it must not make the dock yield. When yielding,
+/// the chain is active window → dock → viewport, so both stay above everything
+/// except the app in use.
 fn apply(dock: HWND, fg: HWND) {
-    let state = if fg.0.is_null() || fg.0 == dock.0 {
+    let viewport = viewport_hwnd();
+    let ours = fg.0 == dock.0 || viewport.is_some_and(|vp| vp.0 == fg.0);
+    let state = if fg.0.is_null() || ours {
         Fg::DockOrNone
     } else {
         classify(fg)
     };
     match state {
-        Fg::DockOrNone => set_topmost(dock, true),
-        Fg::Normal | Fg::Maximized | Fg::Fullscreen => place_below(dock, fg),
+        Fg::DockOrNone => {
+            set_topmost(dock, &DOCK_TOPMOST, true);
+            if let Some(vp) = viewport {
+                set_topmost(vp, &VIEWPORT_TOPMOST, true);
+            }
+        }
+        Fg::Normal | Fg::Maximized | Fg::Fullscreen => {
+            place_below(dock, fg, &DOCK_TOPMOST);
+            if let Some(vp) = viewport {
+                place_below(vp, dock, &VIEWPORT_TOPMOST);
+            }
+        }
     }
     log_state_change(state);
 }
@@ -234,12 +280,13 @@ fn classify(fg: HWND) -> Fg {
     Fg::Normal
 }
 
-/// Raise the dock to topmost (`on`) or clear topmost (`!on`).
-fn set_topmost(dock: HWND, on: bool) {
+/// Raise a window to topmost (`on`) or clear topmost (`!on`). `topmost` is the
+/// per-window flag mirror (`DOCK_TOPMOST` / `VIEWPORT_TOPMOST`).
+fn set_topmost(hwnd: HWND, topmost: &AtomicBool, on: bool) {
     let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
     unsafe {
         let _ = SetWindowPos(
-            dock,
+            hwnd,
             Some(after),
             0,
             0,
@@ -248,20 +295,20 @@ fn set_topmost(dock: HWND, on: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
-    DOCK_TOPMOST.store(on, Ordering::SeqCst);
+    topmost.store(on, Ordering::SeqCst);
 }
 
-/// Place the dock directly below `fg` in the z-order (non-topmost). If the dock
-/// is currently topmost we clear that first; once it's already yielded, the
-/// common case is a single reposition with no flash.
-fn place_below(dock: HWND, fg: HWND) {
+/// Place `hwnd` directly below `after` in the z-order (non-topmost). If the
+/// window is currently topmost we clear that first; once it's already yielded,
+/// the common case is a single reposition with no flash.
+fn place_below(hwnd: HWND, after: HWND, topmost: &AtomicBool) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     unsafe {
-        if DOCK_TOPMOST.load(Ordering::SeqCst) {
-            let _ = SetWindowPos(dock, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            DOCK_TOPMOST.store(false, Ordering::SeqCst);
+        if topmost.load(Ordering::SeqCst) {
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            topmost.store(false, Ordering::SeqCst);
         }
-        let _ = SetWindowPos(dock, Some(fg), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags);
     }
 }
 

@@ -17,10 +17,12 @@ import { Check, Pin, PinOff } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { SessionList } from "@/components/SessionList";
 import { ConsentDialog } from "@/components/ConsentDialog";
+import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useSessions } from "@/store/sessions";
+import { useTerminals } from "@/store/terminals";
 import { useUsage } from "@/store/usage";
-import type { ConsentState, Session, UsageState } from "@/types";
+import type { ConsentState, Session, TerminalsPayload, UsageState } from "@/types";
 
 // Pin behavior. "always" floats above every window; "smart" floats but yields
 // below whichever window you're actively using; "off" is a normal window. The
@@ -62,6 +64,7 @@ function App() {
   const setFocusError = useSessions((s) => s.setFocusError);
 
   const setUsage = useUsage((s) => s.setUsage);
+  const setTerminals = useTerminals((s) => s.setPayload);
 
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -101,6 +104,20 @@ function App() {
       void pending.then((unlisten) => unlisten());
     };
   }, [setUsage]);
+
+  useEffect(() => {
+    // Dock-terminal stream (list + viewport selection). Same subscribe-then-
+    // seed ordering as the session list.
+    const pending = listen<TerminalsPayload>("terminals-update", (e) => {
+      setTerminals(e.payload);
+    });
+    void invoke<TerminalsPayload>("term_list").then((p) => {
+      if (!useTerminals.getState().ready) setTerminals(p);
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [setTerminals]);
 
   useEffect(() => {
     // First-run hook consent. Only "needs_consent" prompts; "ok"/"skipped"/
@@ -267,6 +284,8 @@ function App() {
       </header>
 
       <UsageStrip />
+
+      <TerminalSection />
 
       <SessionList />
 

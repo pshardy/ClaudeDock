@@ -21,7 +21,14 @@
 // open) but lose the mute menu.
 
 import { invoke } from "@tauri-apps/api/core";
-import { AppWindow, BellOff, Code, ExternalLink, Terminal } from "lucide-react";
+import {
+  AppWindow,
+  BellOff,
+  Code,
+  ExternalLink,
+  SquareTerminal,
+  Terminal,
+} from "lucide-react";
 import { ContextMenu } from "radix-ui";
 import type { ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
@@ -35,8 +42,10 @@ import type { Session } from "@/types";
 const STATUS_STALE_MS = 15 * 60 * 1000;
 
 // Hosts come from `host_from_entrypoint` in Rust: "VS Code", "CLI", "Desktop",
-// "SDK", or a verbatim unknown entrypoint (e.g. a future "claude-rider").
+// "SDK", a verbatim unknown entrypoint (e.g. a future "claude-rider") — or
+// "Dock" when the actor tags a session as living in one of our own terminals.
 function hostIcon(host: string): ComponentType<{ className?: string }> {
+  if (host === "Dock") return SquareTerminal;
   if (host === "CLI") return Terminal;
   if (host === "Desktop") return AppWindow;
   return Code; // VS Code, JetBrains IDEs, SDK, and unknown hosts
@@ -51,7 +60,9 @@ function ctxColor(pct: number): string | null {
 
 export function SessionRow({ session, now }: { session: Session; now: number }) {
   const ended = session.ended_at != null;
-  const focusable = session.ide != null;
+  // Dock-hosted sessions are "focusable" too — the backend routes the same
+  // focus_window command to showing their terminal in the viewport.
+  const focusable = session.ide != null || session.dock_terminal_id != null;
   const Icon = hostIcon(session.host);
   const stamp = session.updated_at ?? session.started_at ?? null;
 
@@ -99,17 +110,22 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     ended
       ? `Ended${session.end_reason ? ` (${session.end_reason})` : ""} ${relativeTime(session.ended_at ?? now, now)}`
       : null,
-    focusable ? `Click to focus ${session.ide!.title}` : null,
+    session.ide
+      ? `Click to focus ${session.ide.title}`
+      : session.dock_terminal_id
+        ? "Click to show its dock terminal"
+        : null,
   ]
     .filter(Boolean)
     .join("\n");
 
   const focus = () => {
-    if (!session.ide) return;
-    // The backend resolves the live window from session_id (and verifies the
-    // handle still belongs to the IDE process), so we send only the id. On
-    // failure (e.g. an elevated IDE we can't foreground) it returns a
-    // user-facing message we surface as a transient banner.
+    if (!focusable) return;
+    // The backend resolves the live host from session_id — an IDE window (with
+    // handle-identity checks) or a dock terminal (shown in the viewport) — so
+    // we send only the id. On failure (e.g. an elevated IDE we can't
+    // foreground, or a closed terminal) it returns a user-facing message we
+    // surface as a transient banner.
     const { setFocusError } = useSessions.getState();
     void invoke("focus_window", { sessionId: session.session_id })
       .then(() => setFocusError(null))

@@ -55,6 +55,28 @@ export interface UsageState {
   session_id: string | null;
 }
 
+/** One dock-managed embedded terminal. Mirrors `term::TermInfo` (rides the
+ *  `terminals-update` event / `term_list` command). */
+export interface TermInfo {
+  id: string;
+  /** Normalized working directory the shell started in. */
+  cwd: string;
+  /** Display name; defaults to the cwd's folder name. */
+  title: string;
+  shell_pid: number;
+  created_at: number;
+  /** False once the shell exited — scrollback stays viewable until closed. */
+  alive: boolean;
+  exit_code: number | null;
+}
+
+/** Whole-state payload both webviews mirror. Mirrors `term::TerminalsPayload`. */
+export interface TerminalsPayload {
+  terminals: TermInfo[];
+  /** The terminal shown in the viewport window, or null when it's hidden. */
+  selected: string | null;
+}
+
 /** One running Claude Code session, as the watcher actor sees it. */
 export interface Session {
   pid: number;
@@ -70,6 +92,9 @@ export interface Session {
   kind: string | null;
   started_at: number | null;
   ide: IdeWindow | null;
+  /** Dock-managed terminal hosting this session (host shows "Dock"); clicking
+   *  the row shows that terminal in the viewport instead of a Win32 focus. */
+  dock_terminal_id: string | null;
   /** User muted notifications for this session (right-click → Mute). In-memory
    *  on the backend; resets when the session ends or the app restarts. */
   muted: boolean;

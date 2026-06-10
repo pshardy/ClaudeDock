@@ -1,0 +1,157 @@
+// One dock-terminal row in the panel's Terminals section. Click shows that
+// terminal in the viewport window beside the dock (clicking the selected row
+// again hides the viewport); the hover ✕ closes the terminal outright — which
+// kills whatever runs inside, so the tooltip says so. Dead shells stay listed
+// ("exited") so their last output remains viewable until explicitly closed.
+//
+// When a Claude session runs inside (the watcher joins it via
+// `dock_terminal_id`), the row carries that session's live status dot — the
+// same colors as the session rows — so the terminal list alone answers "which
+// of my quick sessions needs me".
+
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { SquareTerminal, X } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { shortPath } from "@/lib/format";
+import { useSessions } from "@/store/sessions";
+import type { Activity, TermInfo } from "@/types";
+
+/** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
+const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
+  waiting: { dot: "bg-amber-400", pulse: true, label: "waiting for you" },
+  busy: { dot: "bg-emerald-400", pulse: true, label: "working" },
+  idle: { dot: "bg-slate-400", pulse: false, label: "idle" },
+  unknown: { dot: "bg-slate-600", pulse: false, label: "state unknown" },
+};
+
+export function TerminalRow({ term, selected }: { term: TermInfo; selected: boolean }) {
+  // The live Claude session running inside this terminal, if any (ended ones
+  // drop their dot — the shell may outlive the session).
+  const activity = useSessions(
+    (s) =>
+      s.sessions.find(
+        (x) => x.dock_terminal_id === term.id && x.ended_at == null,
+      )?.activity ?? null,
+  );
+  // Double-click the title to rename; Enter/blur commits, Escape cancels.
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  const toggle = () => {
+    if (editing) return; // a rename in progress shouldn't flip the viewport
+    // Selecting an already-selected row hides the viewport — same affordance
+    // as its own ✕, reachable without leaving the panel.
+    void invoke("term_select", { id: selected ? null : term.id }).catch(
+      (err: unknown) => {
+        useSessions
+          .getState()
+          .setFocusError(typeof err === "string" ? err : "Couldn't show that terminal.");
+      },
+    );
+  };
+
+  const commitRename = () => {
+    setEditing(false);
+    const title = draft.trim();
+    if (title && title !== term.title) {
+      void invoke("term_rename", { id: term.id, title }).catch(() => {});
+    }
+  };
+
+  const close = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    void invoke("term_close", { id: term.id }).catch(() => {});
+  };
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={toggle}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggle();
+        }
+      }}
+      title={`${term.cwd}\n${selected ? "Click to hide the terminal window" : "Click to show this terminal"}`}
+      className={cn(
+        "group flex cursor-pointer items-center gap-2 rounded-md border border-border/60 px-2.5 py-1.5 transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        selected && "border-border bg-accent",
+        !term.alive && "opacity-60",
+      )}
+    >
+      <SquareTerminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+      <div className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
+        {editing ? (
+          <input
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              e.stopPropagation(); // keep Space/Enter from toggling the row
+              if (e.key === "Enter") commitRename();
+              if (e.key === "Escape") setEditing(false);
+            }}
+            aria-label="Terminal name"
+            className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
+          />
+        ) : (
+          <span
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setDraft(term.title);
+              setEditing(true);
+            }}
+            title={`${term.title} — double-click to rename`}
+            className="truncate text-xs font-medium text-foreground"
+          >
+            {term.title}
+          </span>
+        )}
+        <span className="min-w-0 truncate text-xs text-muted-foreground">
+          {shortPath(term.cwd)}
+        </span>
+      </div>
+      {!term.alive && (
+        <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
+          exited{term.exit_code != null && term.exit_code !== 0 ? ` (${term.exit_code})` : ""}
+        </span>
+      )}
+      {activity && (
+        <span
+          title={`Claude session ${DOT[activity].label}`}
+          className="relative flex h-2 w-2 shrink-0"
+        >
+          {DOT[activity].pulse && (
+            <span
+              className={cn(
+                "absolute inline-flex h-full w-full animate-ping rounded-full opacity-75",
+                DOT[activity].dot,
+              )}
+            />
+          )}
+          <span
+            className={cn("relative inline-flex h-2 w-2 rounded-full", DOT[activity].dot)}
+          />
+        </span>
+      )}
+      <button
+        type="button"
+        onClick={close}
+        title={
+          term.alive
+            ? "Close terminal (ends anything running in it)"
+            : "Remove from the list"
+        }
+        aria-label="Close terminal"
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+      >
+        <X className="h-3 w-3" />
+      </button>
+    </div>
+  );
+}

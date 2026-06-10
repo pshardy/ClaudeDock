@@ -1,0 +1,759 @@
+// Embedded terminals: ConPTY shells owned by ClaudeDock, rendered by xterm.js
+// in the "terminal" viewport window, managed from the panel's Terminals list.
+//
+// Why this exists: standalone terminal windows can't be focused reliably
+// (Windows Terminal adopts ConPTY shells with no PID linkage to its frame), and
+// quick Claude sessions shouldn't require an IDE. A dock-owned shell solves
+// both — focus is just showing our own window, and the spawned `claude` is a
+// plain CLI session the watcher detects through its best channels (the session
+// file's `status` plus hooks). ClaudeDock itself makes no AI calls here: it
+// types `claude\r` into the user's own shell on an explicit user action.
+//
+// Shape: `TermManager` (managed state) owns every live PTY. Per terminal:
+//   - a reader thread pumps PTY output into a bounded replay ring and, when the
+//     viewport has attached a Channel, streams the same bytes to xterm.js;
+//   - a waiter thread blocks on the shell child's exit for instant, poll-free
+//     death detection (the scrollback stays visible; the row reads "exited").
+// `ShellPids` is a tiny shared pid→terminal-id map (same pattern as
+// `state::SessionRegistry`): the watcher reads it at session discovery to tag
+// sessions running inside dock terminals, without ever touching the manager's
+// lock. PIDs leave the map the moment the shell is reaped, so a recycled PID
+// can never mis-associate.
+//
+// Lock discipline: PTY spawn/teardown happen OUTSIDE the `TermState` lock;
+// `TermIo` (ring + channel) and `ShellPids` are leaf locks. Replay-then-live
+// ordering on attach is guaranteed by doing both under the `TermIo` lock the
+// reader also takes.
+//
+// One event, whole payload: every mutation emits `terminals-update` with the
+// full list + current selection (mirroring the `sessions-update` philosophy);
+// `term_list` seeds the same shape. Selection lives here in Rust so it
+// survives webview reloads.
+
+pub mod placement;
+
+use crate::logging;
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+/// Visual gutter between the panel and the viewport, physical px.
+const GAP: i32 = 8;
+/// Replay ring capacity per terminal — enough to redraw a reloaded viewport's
+/// scrollback without holding unbounded history in Rust.
+const RING_CAP: usize = 256 * 1024;
+/// How far into the ring to look for a `\n` after an overflow trim, so replay
+/// rarely starts mid-line / mid-escape-sequence.
+const TRIM_SCAN: usize = 4 * 1024;
+
+/// pid → terminal id for every *live* dock shell. Written by this module
+/// (insert on create, remove on exit/close), read by the watcher at session
+/// discovery. Kept separate from `TermManager` so the actor never contends
+/// with PTY work.
+pub type ShellPids = Arc<Mutex<HashMap<u32, String>>>;
+
+pub fn new_shell_pids() -> ShellPids {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// The dock terminal hosting `session_pid`, if any: walk the session's parent
+/// chain for one of our live shell PIDs. Called by the watcher actor once per
+/// session at discovery — the chain is stable for the session's lifetime, and
+/// the shell registers here milliseconds after spawn, seconds before the
+/// session file can exist, so discovery never races the registration.
+pub fn find_dock_terminal(session_pid: u32, pids: &ShellPids) -> Option<String> {
+    let map = pids.lock().unwrap_or_else(|p| p.into_inner());
+    if map.is_empty() {
+        return None;
+    }
+    let candidates: std::collections::HashSet<u32> = map.keys().copied().collect();
+    let hit = crate::win::find_ancestor_in(session_pid, &candidates)?;
+    map.get(&hit).cloned()
+}
+
+/// One terminal as the frontend sees it (rides `terminals-update` / `term_list`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TermInfo {
+    pub id: String,
+    /// Normalized (backslash) working directory the shell started in.
+    pub cwd: String,
+    /// Display name; defaults to the cwd's folder name, renameable.
+    pub title: String,
+    pub shell_pid: u32,
+    pub created_at: i64,
+    /// False once the shell process has exited (scrollback stays viewable).
+    pub alive: bool,
+    pub exit_code: Option<u32>,
+}
+
+/// The whole-state payload both webviews mirror.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TerminalsPayload {
+    pub terminals: Vec<TermInfo>,
+    pub selected: Option<String>,
+}
+
+/// Bounded byte ring holding the most recent PTY output for attach-time replay
+/// (viewport reloads, HMR, late first selection).
+struct RingBuf {
+    buf: VecDeque<u8>,
+}
+
+impl RingBuf {
+    fn new() -> Self {
+        RingBuf { buf: VecDeque::new() }
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        if chunk.len() >= RING_CAP {
+            self.buf.clear();
+            self.buf.extend(&chunk[chunk.len() - RING_CAP..]);
+            self.trim_to_line();
+            return;
+        }
+        self.buf.extend(chunk);
+        if self.buf.len() > RING_CAP {
+            let excess = self.buf.len() - RING_CAP;
+            self.buf.drain(..excess);
+            self.trim_to_line();
+        }
+    }
+
+    /// Drop the (now partial) first line so a replay starts at a line boundary.
+    /// Bounded scan: if no newline appears within `TRIM_SCAN`, keep as-is — a
+    /// mid-sequence start is self-correcting once the app redraws.
+    fn trim_to_line(&mut self) {
+        if let Some(pos) = self.buf.iter().take(TRIM_SCAN).position(|&b| b == b'\n') {
+            self.buf.drain(..=pos);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.buf.iter().copied().collect()
+    }
+}
+
+/// Reader-thread ↔ attach shared state. Lock order: leaf (never taken while
+/// holding `TermState`... except via the `io.clone()` handle *after* releasing).
+struct TermIo {
+    ring: RingBuf,
+    /// Live output channel into the viewport webview, if attached. Nulled on
+    /// the first failed send (webview reloaded) — replay restores on re-attach.
+    channel: Option<Channel<InvokeResponseBody>>,
+}
+
+struct Term {
+    info: TermInfo,
+    master: Box<dyn MasterPty + Send>,
+    /// The PTY's single input handle (`take_writer` is once-only). Dropped
+    /// FIRST at close so ConPTY can flush and tear down.
+    writer: Box<dyn Write + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    io: Arc<Mutex<TermIo>>,
+}
+
+struct TermState {
+    terms: HashMap<String, Term>,
+    selected: Option<String>,
+}
+
+pub struct TermManager(Mutex<TermState>);
+
+impl TermManager {
+    pub fn new() -> Self {
+        TermManager(Mutex::new(TermState { terms: HashMap::new(), selected: None }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TermState> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Spawn a shell in `cwd` (optionally auto-running `claude`) and register
+    /// it. The PTY spawn happens before any lock is taken.
+    pub fn create<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        pids: &ShellPids,
+        cwd: &str,
+        run_claude: bool,
+    ) -> Result<TermInfo, String> {
+        let cwd = normalize_cwd(cwd)?;
+        let shell = detect_shell();
+
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| format!("Couldn't open a pseudo-terminal: {e}"))?;
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.cwd(&cwd);
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("Couldn't start {shell}: {e}"))?;
+        // Drop the slave NOW: a lingering slave handle keeps the ConPTY pipe
+        // writable and the reader would never see EOF after the shell exits.
+        drop(pair.slave);
+
+        let shell_pid = child
+            .process_id()
+            .ok_or_else(|| "Shell started but reported no PID.".to_string())?;
+        let killer = child.clone_killer();
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("Couldn't read from the terminal: {e}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("Couldn't write to the terminal: {e}"))?;
+        if run_claude {
+            // The console input buffer holds the line until the shell reads it,
+            // so writing immediately after spawn is race-free.
+            let _ = writer.write_all(b"claude\r");
+            let _ = writer.flush();
+        }
+
+        let ts = chrono::Utc::now().timestamp_millis();
+        let id = next_id(ts);
+        let mut info = TermInfo {
+            id: id.clone(),
+            cwd: cwd.clone(),
+            title: default_title(&cwd),
+            shell_pid,
+            created_at: ts,
+            alive: true,
+            exit_code: None,
+        };
+        let io = Arc::new(Mutex::new(TermIo { ring: RingBuf::new(), channel: None }));
+
+        {
+            let io = io.clone();
+            let id = id.clone();
+            std::thread::spawn(move || reader_loop(reader, io, id));
+        }
+        {
+            // The waiter owns the child and blocks on wait() — instant, poll-free
+            // exit detection. Kill requests go through the cloned killer instead.
+            let app = app.clone();
+            let pids = pids.clone();
+            let id = id.clone();
+            std::thread::spawn(move || {
+                let code = child.wait().map(|s| s.exit_code()).unwrap_or(0);
+                on_child_exit(&app, &pids, &id, shell_pid, code);
+            });
+        }
+
+        {
+            let mut st = self.lock();
+            // Same-folder terminals (the common quick-session pattern) get a
+            // " (2)" suffix so the list stays tellable apart.
+            let existing: Vec<String> = st.terms.values().map(|t| t.info.title.clone()).collect();
+            info.title = dedup_title(&existing, &info.title);
+            st.terms.insert(
+                id.clone(),
+                Term { info: info.clone(), master: pair.master, writer, killer, io },
+            );
+        }
+        pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
+
+        logging::log(&format!(
+            "TERM create id={id} shell={shell} pid={shell_pid} claude={run_claude} cwd={cwd}"
+        ));
+        // A fresh terminal is what the user wants to look at: select it, which
+        // shows + focuses the viewport beside the panel (and emits the update
+        // for both webviews — no separate emit needed). Can't fail right after
+        // the insert above, but a failure would only mean "created, not shown".
+        let _ = self.select(app, Some(id));
+        Ok(info)
+    }
+
+    /// Tear a terminal down: ConPTY closes (which terminates attached console
+    /// clients, a running `claude` included) and the entry disappears.
+    pub fn close<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        pids: &ShellPids,
+        id: &str,
+    ) -> Result<(), String> {
+        let (term, was_selected) = {
+            let mut st = self.lock();
+            let term = st
+                .terms
+                .remove(id)
+                .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            let was_selected = st.selected.as_deref() == Some(id);
+            if was_selected {
+                st.selected = None;
+            }
+            (term, was_selected)
+        };
+        pids.lock().unwrap_or_else(|p| p.into_inner()).remove(&term.info.shell_pid);
+
+        // Teardown order matters: writer first (lets ConPTY flush), then the
+        // master (closes the pseudoconsole → reader EOFs → console clients are
+        // terminated), then a best-effort kill for stragglers.
+        let Term { writer, master, mut killer, .. } = term;
+        drop(writer);
+        drop(master);
+        let _ = killer.kill();
+
+        if was_selected {
+            if let Some(vp) = app.get_webview_window("terminal") {
+                let _ = vp.hide();
+            }
+        }
+        logging::log(&format!("TERM close id={id}"));
+        self.emit(app);
+        Ok(())
+    }
+
+    /// Keystrokes from xterm.js, verbatim. Never translate `\r` → `\r\n`:
+    /// ConPTY cooks input itself and a doubled newline double-executes.
+    pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
+        let mut st = self.lock();
+        let t = st
+            .terms
+            .get_mut(id)
+            .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+        t.writer
+            .write_all(data.as_bytes())
+            .and_then(|()| t.writer.flush())
+            .map_err(|e| format!("Terminal write failed: {e}"))
+    }
+
+    pub fn resize(&self, id: &str, rows: u16, cols: u16) -> Result<(), String> {
+        let st = self.lock();
+        let t = st
+            .terms
+            .get(id)
+            .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+        t.master
+            .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| format!("Terminal resize failed: {e}"))
+    }
+
+    /// Bind the viewport's output channel. Replay-then-live with no gap or
+    /// duplication: both happen under the `TermIo` lock the reader also takes.
+    pub fn attach(&self, id: &str, channel: Channel<InvokeResponseBody>) -> Result<(), String> {
+        let io = {
+            let st = self.lock();
+            st.terms
+                .get(id)
+                .ok_or_else(|| "That terminal is no longer open.".to_string())?
+                .io
+                .clone()
+        };
+        let mut g = io.lock().unwrap_or_else(|p| p.into_inner());
+        let snap = g.ring.snapshot();
+        if !snap.is_empty() {
+            let _ = channel.send(InvokeResponseBody::Raw(snap));
+        }
+        g.channel = Some(channel);
+        Ok(())
+    }
+
+    /// Select a terminal (show + position the viewport) or deselect (hide it).
+    pub fn select<R: Runtime>(&self, app: &AppHandle<R>, id: Option<String>) -> Result<(), String> {
+        match id {
+            Some(id) => {
+                {
+                    let mut st = self.lock();
+                    if !st.terms.contains_key(&id) {
+                        return Err("That terminal is no longer open.".to_string());
+                    }
+                    st.selected = Some(id);
+                }
+                // Panel first (it anchors placement and the toast-click path
+                // starts fully hidden), then the viewport beside it.
+                if let Some(panel) = app.get_webview_window("main") {
+                    if !panel.is_visible().unwrap_or(false) {
+                        let _ = panel.show();
+                    }
+                }
+                show_viewport(app, true);
+                self.emit(app);
+                Ok(())
+            }
+            None => {
+                self.lock().selected = None;
+                if let Some(vp) = app.get_webview_window("terminal") {
+                    let _ = vp.hide();
+                }
+                self.emit(app);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn rename<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        id: &str,
+        title: &str,
+    ) -> Result<(), String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("Name can't be empty.".to_string());
+        }
+        {
+            let mut st = self.lock();
+            let t = st
+                .terms
+                .get_mut(id)
+                .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            t.info.title = title.to_string();
+        }
+        self.emit(app);
+        Ok(())
+    }
+
+    pub fn payload(&self) -> TerminalsPayload {
+        let st = self.lock();
+        let mut terminals: Vec<TermInfo> = st.terms.values().map(|t| t.info.clone()).collect();
+        terminals.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        TerminalsPayload { terminals, selected: st.selected.clone() }
+    }
+
+    /// Shells still running — the quit guard's "you'd kill N terminals" count.
+    pub fn live_count(&self) -> usize {
+        self.lock().terms.values().filter(|t| t.info.alive).count()
+    }
+
+    /// True when the user is looking at `terminal_id` right now — it's the
+    /// selection AND the viewport is visible AND foreground. Toast suppression
+    /// for dock-hosted sessions hangs off this.
+    pub fn is_attended<R: Runtime>(&self, app: &AppHandle<R>, terminal_id: &str) -> bool {
+        let selected = self.lock().selected.clone();
+        let Some(vp) = app.get_webview_window("terminal") else {
+            return false;
+        };
+        let visible = vp.is_visible().unwrap_or(false);
+        #[cfg(windows)]
+        let foreground = vp
+            .hwnd()
+            .map(|h| crate::win::is_foreground(h.0 as isize))
+            .unwrap_or(false);
+        #[cfg(not(windows))]
+        let foreground = false;
+        attended(selected.as_deref(), terminal_id, visible, foreground)
+    }
+
+    /// The viewport rides with the panel: hiding the panel hides it (selection
+    /// retained), showing the panel restores it if something is selected.
+    pub fn sync_viewport_to_panel<R: Runtime>(&self, app: &AppHandle<R>, panel_visible: bool) {
+        if panel_visible {
+            if self.lock().selected.is_some() {
+                // No focus steal — the user's gesture targeted the panel.
+                show_viewport(app, false);
+            }
+        } else if let Some(vp) = app.get_webview_window("terminal") {
+            let _ = vp.hide();
+        }
+    }
+
+    fn emit<R: Runtime>(&self, app: &AppHandle<R>) {
+        let _ = app.emit("terminals-update", self.payload());
+    }
+}
+
+impl Default for TermManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pure core of `is_attended`, factored for tests.
+fn attended(selected: Option<&str>, tid: &str, visible: bool, foreground: bool) -> bool {
+    selected == Some(tid) && visible && foreground
+}
+
+/// Position the viewport beside the panel (recomputed every show — the panel
+/// may have moved monitors) and show it.
+fn show_viewport<R: Runtime>(app: &AppHandle<R>, focus: bool) {
+    let (Some(panel), Some(vp)) = (
+        app.get_webview_window("main"),
+        app.get_webview_window("terminal"),
+    ) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        let placed = (|| {
+            let pos = panel.outer_position().ok()?;
+            let size = panel.outer_size().ok()?;
+            let hwnd = panel.hwnd().ok()?.0 as isize;
+            let (wx, wy, ww, wh) = crate::win::monitor::work_area_of(hwnd)?;
+            // Keep the user's last viewport width (the window-state plugin
+            // persists it); only the position is always recomputed.
+            let desired_w = vp.outer_size().map(|s| s.width as i32).unwrap_or(720);
+            Some(placement::place_viewport(
+                placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 },
+                placement::Rect { x: wx, y: wy, w: ww, h: wh },
+                desired_w,
+                GAP,
+            ))
+        })();
+        if let Some(r) = placed {
+            let _ = vp.set_position(tauri::PhysicalPosition::new(r.x, r.y));
+            let _ = vp.set_size(tauri::PhysicalSize::new(r.w as u32, r.h as u32));
+        }
+    }
+    let _ = vp.show();
+    if focus {
+        let _ = vp.set_focus();
+    }
+}
+
+/// Pump PTY output into the ring + the attached channel until EOF. A failed
+/// channel send means the viewport webview went away (reload) — null it and
+/// let the next attach replay from the ring.
+fn reader_loop(mut reader: Box<dyn Read + Send>, io: Arc<Mutex<TermIo>>, id: String) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                let mut g = io.lock().unwrap_or_else(|p| p.into_inner());
+                g.ring.append(chunk);
+                if let Some(ch) = &g.channel {
+                    if ch.send(InvokeResponseBody::Raw(chunk.to_vec())).is_err() {
+                        g.channel = None;
+                    }
+                }
+            }
+        }
+    }
+    logging::log(&format!("TERM reader-eof id={id}"));
+}
+
+/// Waiter-thread callback: mark the terminal dead (keeping its scrollback) and
+/// release its PID so the watcher can never mis-associate a recycled one.
+fn on_child_exit<R: Runtime>(
+    app: &AppHandle<R>,
+    pids: &ShellPids,
+    id: &str,
+    shell_pid: u32,
+    exit_code: u32,
+) {
+    pids.lock().unwrap_or_else(|p| p.into_inner()).remove(&shell_pid);
+    // The manager may already have dropped the entry (explicit close) — then
+    // there's nothing to mark and nothing to emit.
+    let Some(mgr) = app.try_state::<TermManager>() else {
+        return;
+    };
+    let marked = {
+        let mut st = mgr.lock();
+        match st.terms.get_mut(id) {
+            Some(t) => {
+                t.info.alive = false;
+                t.info.exit_code = Some(exit_code);
+                true
+            }
+            None => false,
+        }
+    };
+    if marked {
+        logging::log(&format!("TERM exit id={id} code={exit_code}"));
+        mgr.emit(app);
+    }
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_id(ts: i64) -> String {
+    format!("t{ts}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// PowerShell 7 if it's on PATH, else Windows PowerShell — the shells this
+/// user's sessions already run under.
+fn detect_shell() -> String {
+    let path = std::env::var("PATH").unwrap_or_default();
+    if find_in_path(&path, "pwsh.exe").is_some() {
+        "pwsh.exe".to_string()
+    } else {
+        "powershell.exe".to_string()
+    }
+}
+
+fn find_in_path(path_var: &str, exe: &str) -> Option<PathBuf> {
+    path_var
+        .split(';')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| Path::new(p.trim()).join(exe))
+        .find(|c| c.is_file())
+}
+
+/// Normalize a folder path for ConPTY/CommandBuilder: backslashes, no trailing
+/// separator (drive roots like `C:\` keep theirs), and it must exist. A *file*
+/// path resolves to its parent folder — so dropping a file from Explorer opens
+/// a terminal beside it. No `canonicalize` — its `\\?\` prefix confuses shells.
+fn normalize_cwd(cwd: &str) -> Result<String, String> {
+    let mut s = cwd.trim().replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.is_empty() {
+        return Err("No folder given.".to_string());
+    }
+    if Path::new(&s).is_file() {
+        match Path::new(&s).parent() {
+            Some(parent) => s = parent.to_string_lossy().into_owned(),
+            None => return Err(format!("Not a folder: {s}")),
+        }
+    }
+    if !Path::new(&s).is_dir() {
+        return Err(format!("Not a folder: {s}"));
+    }
+    Ok(s)
+}
+
+/// Make `want` unique among `existing` titles by suffixing " (2)", " (3)", … —
+/// two same-folder terminals (the user's stated pattern) stay tellable apart.
+fn dedup_title(existing: &[String], want: &str) -> String {
+    if !existing.iter().any(|t| t == want) {
+        return want.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{want} ({n})");
+        if !existing.iter().any(|t| t == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// The cwd's folder name — the default terminal title.
+fn default_title(cwd: &str) -> String {
+    cwd.rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(cwd)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- RingBuf ------------------------------------------------------------
+
+    #[test]
+    fn ring_keeps_everything_under_cap() {
+        let mut r = RingBuf::new();
+        r.append(b"hello\nworld\n");
+        assert_eq!(r.snapshot(), b"hello\nworld\n");
+    }
+
+    #[test]
+    fn ring_overflow_trims_the_front_to_a_line_boundary() {
+        let mut r = RingBuf::new();
+        // After the overflow drain, line1's newline sits within TRIM_SCAN of
+        // the new front, so the rest of line1 is dropped too and the replay
+        // starts cleanly at line2.
+        let line1 = [b"a".repeat(2000), b"\n".to_vec()].concat();
+        let line2 = [b"b".repeat(RING_CAP - 1000), b"\n".to_vec()].concat();
+        r.append(&line1);
+        r.append(&line2);
+        let snap = r.snapshot();
+        assert!(snap.len() <= RING_CAP);
+        assert_eq!(snap.first(), Some(&b'b'), "must start at the line2 boundary");
+        assert!(snap.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn ring_giant_single_chunk_keeps_only_the_tail() {
+        let mut r = RingBuf::new();
+        let mut giant = b"x".repeat(RING_CAP * 2);
+        giant.extend_from_slice(b"\nfinal\n");
+        r.append(&giant);
+        let snap = r.snapshot();
+        assert!(snap.len() <= RING_CAP);
+        assert!(snap.ends_with(b"final\n"));
+    }
+
+    #[test]
+    fn ring_without_a_nearby_newline_keeps_the_mid_line_cut() {
+        // No newline within TRIM_SCAN: the trim gives up rather than scanning
+        // the whole ring (a mid-sequence start is self-correcting on redraw).
+        let mut r = RingBuf::new();
+        r.append(&b"y".repeat(RING_CAP + 100));
+        assert_eq!(r.snapshot().len(), RING_CAP);
+    }
+
+    // -- attended (toast-suppression core) -----------------------------------
+
+    #[test]
+    fn attended_requires_selection_visibility_and_foreground() {
+        assert!(attended(Some("t1"), "t1", true, true));
+        assert!(!attended(Some("t1"), "t1", true, false)); // viewport behind
+        assert!(!attended(Some("t1"), "t1", false, true)); // hidden
+        assert!(!attended(Some("t2"), "t1", true, true)); // other terminal shown
+        assert!(!attended(None, "t1", true, true)); // nothing selected
+    }
+
+    // -- path helpers ---------------------------------------------------------
+
+    #[test]
+    fn normalize_cwd_backslashes_and_strips_trailing_separators() {
+        let dir = std::env::temp_dir().join("claudedock-term-test-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fwd = dir.to_string_lossy().replace('\\', "/") + "//";
+        let got = normalize_cwd(&fwd).unwrap();
+        assert!(!got.contains('/'));
+        assert!(!got.ends_with('\\'));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn normalize_cwd_rejects_missing_and_empty_paths() {
+        assert!(normalize_cwd("").is_err());
+        assert!(normalize_cwd("Q:\\definitely\\not\\a\\real\\dir").is_err());
+    }
+
+    #[test]
+    fn normalize_cwd_resolves_a_dropped_file_to_its_folder() {
+        let dir = std::env::temp_dir().join("claudedock-term-test-filedrop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let got = normalize_cwd(&file.to_string_lossy()).unwrap();
+        assert_eq!(got, dir.to_string_lossy().replace('/', "\\"));
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn dedup_title_suffixes_only_on_collision() {
+        let none: Vec<String> = vec![];
+        assert_eq!(dedup_title(&none, "WebApp"), "WebApp");
+        let one = vec!["WebApp".to_string()];
+        assert_eq!(dedup_title(&one, "WebApp"), "WebApp (2)");
+        let two = vec!["WebApp".to_string(), "WebApp (2)".to_string()];
+        assert_eq!(dedup_title(&two, "WebApp"), "WebApp (3)");
+        assert_eq!(dedup_title(&two, "Other"), "Other");
+    }
+
+    #[test]
+    fn find_in_path_locates_an_exe_and_ignores_empty_entries() {
+        let dir = std::env::temp_dir().join("claudedock-term-test-path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fake-shell.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let path_var = format!(";;C:\\nope;{}", dir.display());
+        assert_eq!(find_in_path(&path_var, "fake-shell.exe"), Some(exe.clone()));
+        assert!(find_in_path(&path_var, "other.exe").is_none());
+        let _ = std::fs::remove_file(&exe);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn default_title_is_the_leaf_folder() {
+        assert_eq!(default_title("D:\\Dev\\ClaudeDock"), "ClaudeDock");
+        assert_eq!(default_title("C:\\"), "C:");
+    }
+}

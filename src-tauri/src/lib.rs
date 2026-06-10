@@ -10,6 +10,7 @@ mod ipc;
 mod logging;
 mod notify;
 mod state;
+mod term;
 mod tray;
 mod watcher;
 mod win;
@@ -20,6 +21,7 @@ use tauri::{
     AppHandle, Emitter, Manager, Runtime, WindowEvent,
 };
 use tauri_plugin_autostart::{ManagerExt, MacosLauncher};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// Geometry we persist for the panel. Not visibility — the tray owns show/hide.
@@ -45,16 +47,20 @@ fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
 }
 
 /// Show the panel if hidden, hide it if visible. Centralized so the tray
-/// left-click and the "Show / Hide" menu item share one behavior.
+/// left-click and the "Show / Hide" menu item share one behavior. The terminal
+/// viewport rides along: it hides with the panel and (if a terminal is
+/// selected) reappears with it.
 fn toggle_panel<R: Runtime>(app: &AppHandle<R>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     if window.is_visible().unwrap_or(false) {
         let _ = window.hide();
+        sync_viewport(app, false);
     } else {
         let _ = window.show();
         let _ = window.set_focus();
+        sync_viewport(app, true);
     }
 }
 
@@ -62,6 +68,16 @@ fn show_panel<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
+        sync_viewport(app, true);
+    }
+}
+
+/// Keep the terminal viewport's visibility in lockstep with the panel.
+/// `try_state` because panel toggles can race app setup (tray events are live
+/// before `manage` in pathological orderings) — then there's nothing to sync.
+fn sync_viewport<R: Runtime>(app: &AppHandle<R>, panel_visible: bool) {
+    if let Some(mgr) = app.try_state::<term::TermManager>() {
+        mgr.sync_viewport_to_panel(app, panel_visible);
     }
 }
 
@@ -86,7 +102,7 @@ fn handle_focus_request<R: Runtime>(app: &AppHandle<R>, session_id: String) {
     std::thread::spawn(move || {
         let registry = app.state::<state::SessionRegistry>();
         for _ in 0..25 {
-            match commands::focus_window::focus_session(&session_id, registry.inner()) {
+            match commands::focus_window::focus_session(&app, &session_id, registry.inner()) {
                 // Not resolved yet (likely a cold start) — wait for the watcher.
                 win::FocusOutcome::NoWindow => {
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -115,6 +131,8 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        // Folder picker for "new terminal here" (and the quit-guard confirm).
+        .plugin(tauri_plugin_dialog::init())
         // Phase 5: remember the panel's position + size across launches (not its
         // visibility — the tray controls that). Restores onto the hidden window
         // at startup; it appears at the saved spot when first shown.
@@ -137,7 +155,15 @@ pub fn run() {
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
             commands::set_muted::set_session_muted,
-            commands::set_pin_mode::set_pin_mode
+            commands::set_pin_mode::set_pin_mode,
+            commands::term::term_create,
+            commands::term::term_close,
+            commands::term::term_write,
+            commands::term::term_resize,
+            commands::term::term_attach,
+            commands::term::term_select,
+            commands::term::term_rename,
+            commands::term::term_list
         ])
         .setup(|app| {
             // Phase 1a detection layer: dual-sink logging + headless session watcher.
@@ -172,6 +198,21 @@ pub fn run() {
                     Err(e) => logging::log(&format!("pin: could not resolve dock HWND: {e}")),
                 }
             }
+            // The terminal viewport shares the dock's pin behavior (it stacks
+            // directly below the dock and never makes it yield).
+            #[cfg(windows)]
+            if let Some(vp) = app.get_webview_window("terminal") {
+                match vp.hwnd() {
+                    Ok(h) => win::topmost::init_viewport(h.0 as isize),
+                    Err(e) => logging::log(&format!("pin: could not resolve viewport HWND: {e}")),
+                }
+            }
+
+            // Embedded terminals: the PTY manager and the shell-pid map the
+            // watcher reads at session discovery to tag dock-hosted sessions.
+            let shell_pids = term::new_shell_pids();
+            app.manage(term::TermManager::new());
+            app.manage(shell_pids.clone());
 
             // Shared read-only mirrors of the canonical state: the session list
             // and the latest account-usage report. The actor refreshes both on
@@ -182,7 +223,8 @@ pub fn run() {
             app.manage(usage_registry.clone());
             // The watcher returns the sender the hook layer pushes events into,
             // so both feed one actor that fuses poll + hook state per session.
-            let watcher_tx = watcher::start(app.handle().clone(), registry, usage_registry);
+            let watcher_tx =
+                watcher::start(app.handle().clone(), registry, usage_registry, shell_pids);
             // The mute command (Phase 4) also reaches the actor through this
             // sender, so expose a clone as managed state for it to resolve.
             app.manage(watcher_tx.clone());
@@ -269,10 +311,40 @@ pub fn run() {
                     }
                     "autostart" => toggle_autostart(app, &autostart_cb),
                     "quit" => {
-                        // Persist geometry before tearing down (CloseRequested is
-                        // intercepted to hide, so this is the real save point).
-                        let _ = app.save_window_state(PANEL_STATE_FLAGS);
-                        app.exit(0);
+                        // Embedded shells are child processes: quitting kills
+                        // them and any Claude session inside. Confirm first
+                        // when any are alive (callback form — a blocking dialog
+                        // on the main thread would deadlock the event loop).
+                        let live = app
+                            .try_state::<term::TermManager>()
+                            .map(|m| m.live_count())
+                            .unwrap_or(0);
+                        if live > 0 {
+                            let app2 = app.clone();
+                            app.dialog()
+                                .message(format!(
+                                    "{live} dock terminal{} still running and will be \
+                                     closed.\nClaude sessions can be resumed later with \
+                                     `claude --resume`.",
+                                    if live == 1 { " is" } else { "s are" },
+                                ))
+                                .title("Quit ClaudeDock?")
+                                .buttons(MessageDialogButtons::OkCancelCustom(
+                                    "Quit".into(),
+                                    "Cancel".into(),
+                                ))
+                                .show(move |confirmed| {
+                                    if confirmed {
+                                        let _ = app2.save_window_state(PANEL_STATE_FLAGS);
+                                        app2.exit(0);
+                                    }
+                                });
+                        } else {
+                            // Persist geometry before tearing down (CloseRequested
+                            // is intercepted to hide, so this is the real save point).
+                            let _ = app.save_window_state(PANEL_STATE_FLAGS);
+                            app.exit(0);
+                        }
                     }
                     _ => {}
                 })
@@ -299,14 +371,28 @@ pub fn run() {
 
             Ok(())
         })
-        // Closing the panel hides it instead of quitting — ClaudeDock lives in the tray.
+        // Closing a window never quits — ClaudeDock lives in the tray.
         .on_window_event(|window, event| {
-            // Only the tray panel hides-instead-of-closes. Gating on the label
-            // keeps a future secondary window (Phase 3+) from being trapped open.
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    let _ = window.hide();
-                    api.prevent_close();
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                match window.label() {
+                    // The tray panel hides (the viewport rides along).
+                    "main" => {
+                        let _ = window.hide();
+                        sync_viewport(window.app_handle(), false);
+                        api.prevent_close();
+                    }
+                    // Alt+F4 on the viewport behaves like its hide control:
+                    // deselect (which hides it) and keep the shells running.
+                    "terminal" => {
+                        let app = window.app_handle();
+                        if let Some(mgr) = app.try_state::<term::TermManager>() {
+                            let _ = mgr.select(app, None);
+                        } else {
+                            let _ = window.hide();
+                        }
+                        api.prevent_close();
+                    }
+                    _ => {}
                 }
             }
         })

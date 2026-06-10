@@ -104,6 +104,10 @@ struct Fused {
     /// stable for a session's life, so we cache it here and stamp it onto each
     /// refreshed snapshot rather than re-walking every poll.
     ide: Option<crate::win::IdeWindow>,
+    /// Dock terminal hosting this session, resolved once at discovery (checked
+    /// before the IDE walk — a dock shell never has an IDE above it). Cached
+    /// and stamped like `ide`; also rewrites the displayed host to "Dock".
+    dock_terminal_id: Option<String>,
     /// User mute flag (Phase 4). Like `ide`, this is actor-owned state stamped
     /// onto each refreshed snapshot so a poll cycle can't clobber it.
     muted: bool,
@@ -142,6 +146,12 @@ impl Fused {
     /// `resolve_display`) or the tombstone fields (set at removal).
     fn stamp(&mut self) {
         self.snap.ide = self.ide.clone();
+        self.snap.dock_terminal_id = self.dock_terminal_id.clone();
+        // Dock-hosted sessions display as such; without this rewrite every poll
+        // refresh would reset the host back to the entrypoint's "CLI".
+        if self.dock_terminal_id.is_some() {
+            self.snap.host = "Dock".to_string();
+        }
         self.snap.muted = self.muted;
         self.snap.current_task = self.current_task.clone();
         self.snap.waiting_message = self.waiting_message.clone();
@@ -342,6 +352,7 @@ pub fn run<R: Runtime>(
     rx: Receiver<WatcherMsg>,
     registry: SessionRegistry,
     usage_registry: UsageRegistry,
+    shell_pids: crate::term::ShellPids,
 ) {
     let mut st = ActorState {
         sessions: HashMap::new(),
@@ -355,7 +366,9 @@ pub fn run<R: Runtime>(
 
     while let Ok(msg) = rx.recv() {
         match msg {
-            WatcherMsg::Poll(snapshots) => apply_poll(&app, &mut st, snapshots, &registry),
+            WatcherMsg::Poll(snapshots) => {
+                apply_poll(&app, &mut st, snapshots, &registry, &shell_pids)
+            }
             WatcherMsg::Hook(sig) => apply_hook(&app, &mut st, sig, &registry),
             WatcherMsg::SetMuted { session_id, muted } => {
                 apply_set_muted(&app, &mut st, session_id, muted, &registry)
@@ -479,6 +492,7 @@ fn apply_poll<R: Runtime>(
     st: &mut ActorState,
     snapshots: Vec<SessionSnapshot>,
     registry: &SessionRegistry,
+    shell_pids: &crate::term::ShellPids,
 ) {
     let now = now_ms();
     let mut seen: HashSet<String> = HashSet::new();
@@ -491,10 +505,27 @@ fn apply_poll<R: Runtime>(
 
         match st.sessions.get_mut(&id) {
             Some(f) => {
+                // A session id can change process hands: resuming a
+                // conversation in a new process keeps the id but moves the
+                // PID. The cached host resolution is per-PID, so re-resolve —
+                // this is how a conversation resumed *into* a dock terminal
+                // picks up its Dock tag (and drops a stale IDE window).
+                let pid_changed = f.snap.pid != snap.pid;
+                if pid_changed {
+                    f.dock_terminal_id = crate::term::find_dock_terminal(snap.pid, shell_pids);
+                    f.ide = if f.dock_terminal_id.is_some() {
+                        None
+                    } else {
+                        crate::win::resolve_ide_window(snap.pid, &snap.cwd)
+                    };
+                }
                 let before = f.snap.activity.clone();
                 f.snap = snap; // refresh all poll-derived fields
                 f.poll_activity = poll_activity;
                 f.poll_ts = poll_ts;
+                if pid_changed {
+                    log_resolve(f);
+                }
                 // Drop subagents that stopped reporting (tool hooks are chatty,
                 // so a quiet AGENT_STALE_MS means done or abandoned).
                 f.agents
@@ -513,10 +544,18 @@ fn apply_poll<R: Runtime>(
                 }
             }
             None => {
-                // Resolve the hosting IDE window once, here at discovery. Pass
-                // the cwd so IDEs that host multiple project windows in one
-                // process (Rider) resolve to *this* session's window.
-                let ide = crate::win::resolve_ide_window(snap.pid, &snap.cwd);
+                // Resolve the host once, here at discovery. Dock terminals are
+                // checked first (their shells never sit under an IDE, so the
+                // walks are mutually exclusive); otherwise resolve the hosting
+                // IDE window, passing the cwd so IDEs that host multiple
+                // project windows in one process (Rider) resolve to *this*
+                // session's window.
+                let dock_terminal_id = crate::term::find_dock_terminal(snap.pid, shell_pids);
+                let ide = if dock_terminal_id.is_some() {
+                    None
+                } else {
+                    crate::win::resolve_ide_window(snap.pid, &snap.cwd)
+                };
                 let mut f = Fused {
                     snap,
                     poll_activity,
@@ -524,6 +563,7 @@ fn apply_poll<R: Runtime>(
                     hook_activity: None,
                     hook_ts: None,
                     ide,
+                    dock_terminal_id,
                     muted: false,
                     // A session discovered already-finished must NOT flag Waiting
                     // (the "old loaded session" case): starting from Unknown means
@@ -904,6 +944,13 @@ fn log_change(f: &Fused, old: &Activity, new: &Activity, via: &str) {
 }
 
 fn log_resolve(f: &Fused) {
+    if let Some(tid) = &f.dock_terminal_id {
+        logging::log(&format!(
+            "RESOLVE session={} -> dock terminal {tid}",
+            f.snap.session_id,
+        ));
+        return;
+    }
     match &f.ide {
         Some(w) => logging::log(&format!(
             "RESOLVE session={} -> {} hwnd=0x{:X} ide_pid={} \"{}\"",
@@ -1206,6 +1253,7 @@ mod tests {
                 kind: None,
                 started_at: None,
                 ide: None,
+                dock_terminal_id: None,
                 muted: false,
                 current_task: None,
                 waiting_message: None,
@@ -1223,6 +1271,7 @@ mod tests {
             hook_activity: None,
             hook_ts: None,
             ide: None,
+            dock_terminal_id: None,
             muted: false,
             raw_activity: Activity::Unknown,
             awaiting_input: false,
@@ -1236,6 +1285,26 @@ mod tests {
             agents: HashMap::new(),
             end_reason: None,
         }
+    }
+
+    #[test]
+    fn stamp_mirrors_dock_terminal_and_rewrites_host() {
+        // A poll refresh replaces `snap` wholesale (host reverts to the
+        // entrypoint's "CLI"); stamp() must restore both the association and
+        // the displayed host.
+        let mut f = test_fused();
+        f.dock_terminal_id = Some("t1".into());
+        f.snap.host = "CLI".into();
+        f.stamp();
+        assert_eq!(f.snap.dock_terminal_id.as_deref(), Some("t1"));
+        assert_eq!(f.snap.host, "Dock");
+
+        // Without an association the host is left alone.
+        let mut g = test_fused();
+        g.snap.host = "CLI".into();
+        g.stamp();
+        assert_eq!(g.snap.dock_terminal_id, None);
+        assert_eq!(g.snap.host, "CLI");
     }
 
     #[test]
