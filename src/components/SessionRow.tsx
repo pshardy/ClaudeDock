@@ -1,8 +1,22 @@
 // One session row. IDE-hosted sessions (those with a resolved window) are
-// clickable and invoke the `focus_window` command with the HWND the backend
-// already handed us; CLI/Desktop/SDK sessions render the same but inert (no
-// window to focus). Relative time refreshes naturally — the list re-renders on
-// every backend emit (~2.5s), so `now` is recomputed by the parent each time.
+// clickable and invoke the `focus_window` command; CLI/Desktop/SDK sessions
+// render the same but inert (no window to focus). Relative times refresh
+// naturally — the list re-renders on every backend emit (~2.5s), so `now` is
+// recomputed by the parent each time.
+//
+// Beyond identity (title/path/host), a row answers three questions at a glance:
+//   - WHAT is it on? A one-line detail keyed to the state: the ask while
+//     waiting (the notification/question text), the submitted prompt while
+//     working, the last reply once finished. With several sessions in one
+//     folder this line is the only thing that tells them apart.
+//   - HOW LONG? "waiting 14m" / "working 8m" from the backend's transition
+//     stamp — the triage signal for which row to attend to first.
+//   - HOW FULL? The model + context fill from the session's status line
+//     ("Fable 5 · ctx 72%"), dimmed once the report is stale (it only ticks
+//     mid-turn). Amber/red thresholds mirror the usage strip.
+// "Recently ended" tombstones render dimmed with an "ended Xm ago" label in
+// place of the live badge; they stay clickable (the IDE window may still be
+// open) but lose the mute menu.
 
 import { invoke } from "@tauri-apps/api/core";
 import { AppWindow, BellOff, Code, ExternalLink, Terminal } from "lucide-react";
@@ -10,9 +24,13 @@ import { ContextMenu } from "radix-ui";
 import type { ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
-import { basename, relativeTime, shortPath } from "@/lib/format";
+import { basename, duration, relativeTime, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
 import type { Session } from "@/types";
+
+/** After this long without a status-line report, model/ctx read as stale and
+ *  dim — same window as the usage strip's. */
+const STATUS_STALE_MS = 15 * 60 * 1000;
 
 // Hosts come from `host_from_entrypoint` in Rust: "VS Code", "CLI", "Desktop",
 // "SDK", or a verbatim unknown entrypoint (e.g. a future "claude-rider").
@@ -22,11 +40,66 @@ function hostIcon(host: string): ComponentType<{ className?: string }> {
   return Code; // VS Code, JetBrains IDEs, SDK, and unknown hosts
 }
 
+/** Calm until it matters — mirrors the helper's status-line thresholds. */
+function ctxColor(pct: number): string | null {
+  if (pct >= 90) return "text-red-400";
+  if (pct >= 70) return "text-amber-300";
+  return null;
+}
+
 export function SessionRow({ session, now }: { session: Session; now: number }) {
+  const ended = session.ended_at != null;
   const focusable = session.ide != null;
   const Icon = hostIcon(session.host);
   const stamp = session.updated_at ?? session.started_at ?? null;
-  const title = session.ide ? `Focus ${session.ide.title}` : session.cwd;
+
+  // What the row says under the title, keyed to the state (see header comment).
+  const detail = ended
+    ? (session.last_reply ?? session.current_task)
+    : session.activity === "waiting"
+      ? (session.waiting_message ?? session.last_reply ?? session.current_task)
+      : session.activity === "busy"
+        ? session.current_task
+        : (session.last_reply ?? session.current_task);
+
+  // How long it's been in the state that matters; plain recency as fallback.
+  const timeLabel = ended
+    ? `ended ${relativeTime(session.ended_at ?? now, now)}`
+    : session.activity === "waiting" && session.activity_since != null
+      ? `waiting ${duration(session.activity_since, now)}`
+      : session.activity === "busy" && session.activity_since != null
+        ? `working ${duration(session.activity_since, now)}`
+        : stamp != null
+          ? relativeTime(stamp, now)
+          : null;
+
+  const ctx =
+    session.context_pct != null
+      ? Math.min(100, Math.max(0, Math.round(session.context_pct)))
+      : null;
+  const statusStale =
+    session.status_ts != null && now - session.status_ts > STATUS_STALE_MS;
+
+  const tooltip = [
+    session.cwd,
+    [
+      session.host,
+      session.model,
+      ctx != null ? `context ${ctx}% full` : null,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    detail,
+    session.agents > 0 && !ended
+      ? `${session.agents} subagent${session.agents === 1 ? "" : "s"} running`
+      : null,
+    ended
+      ? `Ended${session.end_reason ? ` (${session.end_reason})` : ""} ${relativeTime(session.ended_at ?? now, now)}`
+      : null,
+    focusable ? `Click to focus ${session.ide!.title}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
   const focus = () => {
     if (!session.ide) return;
@@ -52,66 +125,118 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     }).catch(() => {});
   };
 
+  const row = (
+    <div
+      role={focusable ? "button" : undefined}
+      tabIndex={focusable ? 0 : undefined}
+      onClick={focusable ? focus : undefined}
+      onKeyDown={
+        focusable
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                focus();
+              }
+            }
+          : undefined
+      }
+      title={tooltip}
+      className={cn(
+        "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
+        focusable
+          ? "cursor-pointer hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          : "cursor-default",
+        // Muted and ended rows read as dialed-down at a glance.
+        (session.muted || ended) && "opacity-60",
+      )}
+    >
+      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="truncate text-sm font-medium text-foreground">
+            {session.name?.trim() || basename(session.cwd)}
+          </span>
+          {focusable && (
+            <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+          )}
+        </div>
+        <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="truncate">{shortPath(session.cwd)}</span>
+          {/* The host icon already names the host; once the status line tells
+              us the model, that's the more useful token in this slot. */}
+          <span aria-hidden>·</span>
+          <span className="shrink-0">{session.model ?? session.host}</span>
+          {ctx != null && (
+            <>
+              <span aria-hidden>·</span>
+              <span
+                className={cn(
+                  "shrink-0 tabular-nums",
+                  ctxColor(ctx),
+                  statusStale && "opacity-60",
+                )}
+              >
+                ctx {ctx}%
+              </span>
+            </>
+          )}
+          {session.agents > 0 && !ended && (
+            <>
+              <span aria-hidden>·</span>
+              <span className="shrink-0 text-emerald-300">
+                {session.agents} agent{session.agents === 1 ? "" : "s"}
+              </span>
+            </>
+          )}
+          {timeLabel != null && (
+            <>
+              <span aria-hidden>·</span>
+              <span
+                className={cn(
+                  "shrink-0 tabular-nums",
+                  !ended && session.activity === "waiting" && "text-amber-300/90",
+                )}
+              >
+                {timeLabel}
+              </span>
+            </>
+          )}
+        </div>
+        {detail && (
+          <div
+            className={cn(
+              "mt-0.5 truncate text-xs",
+              !ended && session.activity === "waiting"
+                ? "text-amber-200/90"
+                : "text-muted-foreground",
+            )}
+          >
+            {detail}
+          </div>
+        )}
+      </div>
+      {session.muted && !ended && (
+        <span
+          title="Notifications muted — right-click to unmute"
+          className="shrink-0 text-muted-foreground"
+        >
+          <BellOff className="h-3.5 w-3.5" aria-label="Notifications muted" />
+        </span>
+      )}
+      {ended ? (
+        <span className="shrink-0 text-xs text-muted-foreground">ended</span>
+      ) : (
+        <StatusBadge activity={session.activity} />
+      )}
+    </div>
+  );
+
+  // Tombstones get no context menu (nothing left to mute).
+  if (ended) return row;
+
   return (
     <ContextMenu.Root>
-      <ContextMenu.Trigger asChild>
-        <div
-          role={focusable ? "button" : undefined}
-          tabIndex={focusable ? 0 : undefined}
-          onClick={focusable ? focus : undefined}
-          onKeyDown={
-            focusable
-              ? (e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    focus();
-                  }
-                }
-              : undefined
-          }
-          title={title}
-          className={cn(
-            "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
-            focusable
-              ? "cursor-pointer hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              : "cursor-default",
-            // Muted rows read as dialed-down so the silence is obvious at a glance.
-            session.muted && "opacity-60",
-          )}
-        >
-          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span className="truncate text-sm font-medium text-foreground">
-                {session.name?.trim() || basename(session.cwd)}
-              </span>
-              {focusable && (
-                <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
-              )}
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-              <span className="truncate">{shortPath(session.cwd)}</span>
-              <span aria-hidden>·</span>
-              <span className="shrink-0">{session.host}</span>
-              {stamp != null && (
-                <>
-                  <span aria-hidden>·</span>
-                  <span className="shrink-0 tabular-nums">{relativeTime(stamp, now)}</span>
-                </>
-              )}
-            </div>
-          </div>
-          {session.muted && (
-            <span
-              title="Notifications muted — right-click to unmute"
-              className="shrink-0 text-muted-foreground"
-            >
-              <BellOff className="h-3.5 w-3.5" aria-label="Notifications muted" />
-            </span>
-          )}
-          <StatusBadge activity={session.activity} />
-        </div>
-      </ContextMenu.Trigger>
+      <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Content
           className="z-50 min-w-[11rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"

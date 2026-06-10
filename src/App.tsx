@@ -47,7 +47,16 @@ function readPinMode(): PinMode {
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);
-  const count = useSessions((s) => s.sessions.length);
+  // Live sessions only — tombstones (ended_at set) ride the same list but
+  // belong to the "Recently ended" group, not the headline count.
+  const count = useSessions(
+    (s) => s.sessions.filter((x) => x.ended_at == null).length,
+  );
+  const waiting = useSessions(
+    (s) =>
+      s.sessions.filter((x) => x.ended_at == null && x.activity === "waiting")
+        .length,
+  );
   const ready = useSessions((s) => s.ready);
   const focusError = useSessions((s) => s.focusError);
   const setFocusError = useSessions((s) => s.setFocusError);
@@ -185,6 +194,12 @@ function App() {
           {ready && (
             <span className="text-xs text-muted-foreground">
               {count === 0 ? "no sessions" : count === 1 ? "1 session" : `${count} sessions`}
+              {waiting > 0 && (
+                <span className="text-amber-300">
+                  {" "}
+                  · {waiting} need{waiting === 1 ? "s" : ""} you
+                </span>
+              )}
             </span>
           )}
         </div>

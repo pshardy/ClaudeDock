@@ -16,7 +16,9 @@ mod event_log;
 mod named_pipe;
 
 use crate::logging;
-use crate::watcher::{short_cwd, HookSignal, RateWindow, UsageState, WatcherMsg, WatcherTx};
+use crate::watcher::{
+    short_cwd, summarize, HookSignal, RateWindow, SessionStatus, UsageState, WatcherMsg, WatcherTx,
+};
 use event_schema::{HookEvent, SCHEMA_VERSION};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -103,13 +105,16 @@ pub(crate) fn process_event_line<R: Runtime>(
                     event.schema_version
                 ));
             }
-            // Status (statusline) events carry account usage, not session
-            // lifecycle: route to the actor's usage slot and stop. Quiet on
-            // purpose — they tick every assistant message; the actor logs a
-            // USAGE line only when the readings actually change.
+            // Status (statusline) events carry account usage + per-session
+            // model/context readings, not session lifecycle: route both to the
+            // actor and stop. Quiet on purpose — they tick every assistant
+            // message; the actor logs USAGE/STATUS lines only on real change.
             if event.event == "Status" {
                 if let Some(usage) = parse_usage(&event) {
                     let _ = hook_tx.send(WatcherMsg::Usage(usage));
+                }
+                if let Some(status) = parse_session_status(&event) {
+                    let _ = hook_tx.send(WatcherMsg::SessionStatus(status));
                 }
                 return;
             }
@@ -140,11 +145,21 @@ pub(crate) fn process_event_line<R: Runtime>(
                     .get("tool_name")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
+                // agent_id is present only on tool events fired from inside a
+                // subagent — the actor's active-agent counter keys off it.
+                let agent_id = event
+                    .payload
+                    .get("agent_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let detail = signal_detail(&event, tool_name.as_deref());
                 let _ = hook_tx.send(WatcherMsg::Hook(HookSignal {
                     session_id,
                     event: event.event.clone(),
                     ts: event.ts,
                     tool_name,
+                    detail,
+                    agent_id,
                 }));
             }
         }
@@ -153,6 +168,63 @@ pub(crate) fn process_event_line<R: Runtime>(
             logging::log(&format!("HOOK[{source}] unparseable event ({e}): {preview}"));
         }
     }
+}
+
+/// The human-readable text a hook carries, per event — what the user asked,
+/// what Claude needs or just said, the question being posed, or why a session
+/// ended. Field names verified against live captured payloads (2026-06-09).
+/// Summarized to one bounded line here so the snapshot never carries full text.
+fn signal_detail(event: &event_schema::HookEvent, tool_name: Option<&str>) -> Option<String> {
+    let p = &event.payload;
+    let text = |key: &str| p.get(key).and_then(|v| v.as_str());
+    match event.event.as_str() {
+        "UserPromptSubmit" => text("prompt").and_then(|s| summarize(s, 160)),
+        // The generic idle nag ("Claude is waiting for your input") says nothing
+        // the Waiting badge doesn't — dropping it lets the row/toast fall back
+        // to the last reply, which actually identifies the session. Permission
+        // requests and other notification types pass through verbatim.
+        "Notification" if text("notification_type") == Some("idle_prompt") => None,
+        "Notification" => text("message").and_then(|s| summarize(s, 160)),
+        "Stop" => text("last_assistant_message").and_then(|s| summarize(s, 160)),
+        // clear / prompt_input_exit / other — shown on the tombstone.
+        "SessionEnd" => text("reason").and_then(|s| summarize(s, 40)),
+        // Blocking tools: surface WHAT is being asked, not just that something is.
+        "PreToolUse" => match tool_name {
+            Some("AskUserQuestion") => p
+                .pointer("/tool_input/questions/0/question")
+                .and_then(|v| v.as_str())
+                .and_then(|s| summarize(s, 160))
+                .or(Some("Asking you a question".into())),
+            Some("ExitPlanMode") => Some("Plan ready for review".into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Per-session readings on the same statusline payload: the model the session
+/// runs and how full its context window is. Independent of `rate_limits`, so
+/// API-key sessions (no quota) still report model + context.
+fn parse_session_status(event: &event_schema::HookEvent) -> Option<SessionStatus> {
+    let session_id = event.session_id.clone()?;
+    let model = event
+        .payload
+        .pointer("/model/display_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let context_pct = event
+        .payload
+        .pointer("/context_window/used_percentage")
+        .and_then(|v| v.as_f64());
+    if model.is_none() && context_pct.is_none() {
+        return None;
+    }
+    Some(SessionStatus {
+        session_id,
+        model,
+        context_pct,
+        ts: event.ts,
+    })
 }
 
 /// Extract the account-usage readings from a Status event's payload — the
@@ -237,5 +309,110 @@ mod tests {
             serde_json::json!({ "rate_limits": { "five_hour": { "used_percentage": "n/a" } } })
         ))
         .is_none());
+    }
+
+    #[test]
+    fn parse_session_status_reads_model_and_context() {
+        // The real statusline shape (captured 2026-06-09).
+        let e = status_event(serde_json::json!({
+            "model": { "display_name": "Fable 5", "id": "claude-fable-5[1m]" },
+            "context_window": { "used_percentage": 5, "remaining_percentage": 95 },
+            "rate_limits": { "five_hour": { "used_percentage": 75 } }
+        }));
+        let s = parse_session_status(&e).expect("usable status");
+        assert_eq!(s.session_id, "abc");
+        assert_eq!(s.model.as_deref(), Some("Fable 5"));
+        assert_eq!(s.context_pct, Some(5.0));
+        // Either reading alone is still usable; neither is not.
+        let only_model = status_event(serde_json::json!({ "model": { "display_name": "X" } }));
+        assert!(parse_session_status(&only_model).is_some());
+        assert!(parse_session_status(&status_event(serde_json::json!({ "cost": {} }))).is_none());
+    }
+
+    fn hook_event(event: &str, payload: serde_json::Value) -> HookEvent {
+        HookEvent {
+            schema_version: SCHEMA_VERSION,
+            ts: 1,
+            event: event.into(),
+            session_id: Some("abc".into()),
+            transcript_path: None,
+            cwd: None,
+            payload,
+        }
+    }
+
+    #[test]
+    fn signal_detail_extracts_the_event_specific_text() {
+        // Field names per live captured payloads.
+        let prompt = hook_event(
+            "UserPromptSubmit",
+            serde_json::json!({ "prompt": "fix the bug\nand more context" }),
+        );
+        assert_eq!(
+            signal_detail(&prompt, None).as_deref(),
+            Some("fix the bug"),
+            "first line only"
+        );
+        let notif = hook_event(
+            "Notification",
+            serde_json::json!({
+                "message": "Claude needs your permission to use Bash",
+                "notification_type": "permission_request"
+            }),
+        );
+        assert_eq!(
+            signal_detail(&notif, None).as_deref(),
+            Some("Claude needs your permission to use Bash")
+        );
+        // The generic idle nag is dropped so the reply can show instead.
+        let idle = hook_event(
+            "Notification",
+            serde_json::json!({
+                "message": "Claude is waiting for your input",
+                "notification_type": "idle_prompt"
+            }),
+        );
+        assert_eq!(signal_detail(&idle, None), None);
+        let stop = hook_event(
+            "Stop",
+            serde_json::json!({ "last_assistant_message": "Committed as f235c1d." }),
+        );
+        assert_eq!(signal_detail(&stop, None).as_deref(), Some("Committed as f235c1d."));
+        let end = hook_event("SessionEnd", serde_json::json!({ "reason": "clear" }));
+        assert_eq!(signal_detail(&end, None).as_deref(), Some("clear"));
+    }
+
+    #[test]
+    fn signal_detail_surfaces_blocking_tools_but_not_ordinary_work() {
+        let ask = hook_event(
+            "PreToolUse",
+            serde_json::json!({
+                "tool_name": "AskUserQuestion",
+                "tool_input": { "questions": [{ "question": "Which auth method?" }] }
+            }),
+        );
+        assert_eq!(
+            signal_detail(&ask, Some("AskUserQuestion")).as_deref(),
+            Some("Which auth method?")
+        );
+        // Malformed/missing question still labels the wait.
+        let ask_bare = hook_event(
+            "PreToolUse",
+            serde_json::json!({ "tool_name": "AskUserQuestion" }),
+        );
+        assert_eq!(
+            signal_detail(&ask_bare, Some("AskUserQuestion")).as_deref(),
+            Some("Asking you a question")
+        );
+        let plan = hook_event("PreToolUse", serde_json::json!({ "tool_name": "ExitPlanMode" }));
+        assert_eq!(
+            signal_detail(&plan, Some("ExitPlanMode")).as_deref(),
+            Some("Plan ready for review")
+        );
+        // Ordinary tools and unhandled events carry no detail.
+        let bash = hook_event("PreToolUse", serde_json::json!({ "tool_name": "Bash" }));
+        assert_eq!(signal_detail(&bash, Some("Bash")), None);
+        let start = hook_event("SessionStart", serde_json::json!({ "model": "claude-x" }));
+        assert_eq!(signal_detail(&start, None), None);
     }
 }

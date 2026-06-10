@@ -29,6 +29,23 @@ pub type WatcherTx = std::sync::mpsc::Sender<WatcherMsg>;
 /// (or hooks were lost) and the transcript is the better guess by then.
 const HOOK_STALE_MS: i64 = 90_000;
 
+/// A subagent that hasn't fired a tool hook for this long is no longer counted
+/// as active. Agents call tools far more often than this while alive, so a quiet
+/// gap means done (its turn's `Stop` clears the set anyway) or abandoned.
+const AGENT_STALE_MS: i64 = 90_000;
+
+/// How long an ended session stays in the "recently ended" list, and how many
+/// tombstones we keep at most (newest first).
+const ENDED_RETENTION_MS: i64 = 10 * 60_000;
+const ENDED_CAP: usize = 8;
+
+/// Per-session status reports that arrived before discovery expire after this
+/// (e.g. the startup usage snapshot naming a session that's no longer running).
+const PENDING_STATUS_TTL_MS: i64 = 10 * 60_000;
+
+/// Hooks buffered for an undiscovered session, per session (replay can burst).
+const PENDING_HOOKS_CAP: usize = 64;
+
 /// Messages into the actor.
 pub enum WatcherMsg {
     /// One poll cycle's worth of sessions whose process is confirmed alive.
@@ -41,6 +58,9 @@ pub enum WatcherMsg {
     /// An account-usage report parsed from a status-line (`Status`) event.
     /// Account-global, not per-session — the actor keeps one, newest wins.
     Usage(UsageState),
+    /// Per-session readings off the same status-line payload: which model the
+    /// session runs and how full its context window is.
+    SessionStatus(SessionStatus),
 }
 
 /// A hook event reduced to the fields the actor fuses on.
@@ -52,6 +72,23 @@ pub struct HookSignal {
     /// payload — lets `PreToolUse` tell a blocking tool (a question) from
     /// ordinary work. `None` for non-tool events.
     pub tool_name: Option<String>,
+    /// Bounded human-readable text the event carries — the submitted prompt,
+    /// the notification message, the last assistant line, a pending question,
+    /// or the SessionEnd reason. Already summarized to one line by the ipc layer.
+    pub detail: Option<String>,
+    /// For tool events fired from inside a subagent, its `agent_id`. Main-loop
+    /// tool calls never carry one (verified against live hook history), so
+    /// presence is the subagent discriminator.
+    pub agent_id: Option<String>,
+}
+
+/// Model + context readings one session's status line reported.
+pub struct SessionStatus {
+    pub session_id: String,
+    pub model: Option<String>,
+    pub context_pct: Option<f64>,
+    /// Envelope ts, epoch ms.
+    pub ts: i64,
 }
 
 /// Canonical per-session state: the latest poll snapshot beside the latest hook
@@ -80,14 +117,48 @@ struct Fused {
     /// acknowledge — the IDE window becomes foreground (incl. clicking the row to
     /// focus it) — or when new work starts. Always false for other session kinds.
     awaiting_input: bool,
+    /// Hook-fed content (see the `SessionSnapshot` fields of the same names).
+    /// Actor-owned like `ide`/`muted`: re-stamped onto each refreshed snapshot.
+    current_task: Option<String>,
+    waiting_message: Option<String>,
+    last_reply: Option<String>,
+    /// When the *displayed* activity last changed (epoch ms).
+    activity_since: Option<i64>,
+    /// Status-line readings for this session.
+    model: Option<String>,
+    context_pct: Option<f64>,
+    status_ts: Option<i64>,
+    /// Active subagents: agent_id → last tool-hook ts (epoch ms). Pruned by
+    /// staleness each poll; cleared outright when the turn ends.
+    agents: HashMap<String, i64>,
+    /// SessionEnd `reason`, kept for the tombstone this session may become.
+    end_reason: Option<String>,
 }
 
-/// A hook that arrived before the poll loop discovered its session. Held until
-/// the session shows up in a poll cycle, then folded in. (Only hooks that assert
-/// an activity are worth stashing.)
-struct PendingHook {
-    activity: Activity,
-    ts: i64,
+impl Fused {
+    /// Re-stamp every actor-owned field onto the (possibly poll-refreshed)
+    /// snapshot. One place, so a new field can't be forgotten at one of the
+    /// refresh sites. Does not touch `activity` (set by the caller from
+    /// `resolve_display`) or the tombstone fields (set at removal).
+    fn stamp(&mut self) {
+        self.snap.ide = self.ide.clone();
+        self.snap.muted = self.muted;
+        self.snap.current_task = self.current_task.clone();
+        self.snap.waiting_message = self.waiting_message.clone();
+        self.snap.last_reply = self.last_reply.clone();
+        self.snap.activity_since = self.activity_since;
+        self.snap.model = self.model.clone();
+        self.snap.context_pct = self.context_pct;
+        self.snap.status_ts = self.status_ts;
+        self.snap.agents = self.agents.len() as u32;
+    }
+}
+
+/// Hooks that arrived before the poll loop discovered their session, buffered in
+/// arrival order and replayed at discovery — so a session adopted mid-flight gets
+/// its task / message / agent set, not just the last activity. Bounded.
+struct PendingHooks {
+    signals: Vec<HookSignal>,
 }
 
 /// Recompute a session's displayed activity, maintaining the VS Code
@@ -242,6 +313,29 @@ fn fuse_activity(
 /// flow) so the panel's "as of" timestamp stays honest without per-tick emits.
 const USAGE_HEARTBEAT_MS: i64 = 60_000;
 
+/// Everything the actor owns, grouped so the apply_* functions share one
+/// signature instead of a growing parameter list.
+struct ActorState {
+    sessions: HashMap<String, Fused>,
+    pending: HashMap<String, PendingHooks>,
+    pending_status: HashMap<String, SessionStatus>,
+    /// Recently ended sessions (tombstones), newest first. Emitted alongside the
+    /// live list with `ended_at` set; the panel shows them in a collapsed group.
+    ended: Vec<SessionSnapshot>,
+    usage: Option<UsageState>,
+    usage_emitted_ts: i64,
+    /// Waiting-session count last pushed to the tray badge, to skip redundant
+    /// icon swaps.
+    tray_waiting: usize,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Run the actor loop. Returns only when every sender has dropped (app shutdown).
 pub fn run<R: Runtime>(
     app: AppHandle<R>,
@@ -249,23 +343,27 @@ pub fn run<R: Runtime>(
     registry: SessionRegistry,
     usage_registry: UsageRegistry,
 ) {
-    let mut sessions: HashMap<String, Fused> = HashMap::new();
-    let mut pending: HashMap<String, PendingHook> = HashMap::new();
-    let mut usage: Option<UsageState> = None;
-    let mut usage_emitted_ts: i64 = 0;
+    let mut st = ActorState {
+        sessions: HashMap::new(),
+        pending: HashMap::new(),
+        pending_status: HashMap::new(),
+        ended: Vec::new(),
+        usage: None,
+        usage_emitted_ts: 0,
+        tray_waiting: 0,
+    };
 
     while let Ok(msg) = rx.recv() {
         match msg {
-            WatcherMsg::Poll(snapshots) => {
-                apply_poll(&app, &mut sessions, &mut pending, snapshots, &registry)
-            }
-            WatcherMsg::Hook(sig) => apply_hook(&app, &mut sessions, &mut pending, sig, &registry),
+            WatcherMsg::Poll(snapshots) => apply_poll(&app, &mut st, snapshots, &registry),
+            WatcherMsg::Hook(sig) => apply_hook(&app, &mut st, sig, &registry),
             WatcherMsg::SetMuted { session_id, muted } => {
-                apply_set_muted(&app, &mut sessions, session_id, muted, &registry)
+                apply_set_muted(&app, &mut st, session_id, muted, &registry)
             }
             WatcherMsg::Usage(new) => {
-                apply_usage(&app, &mut usage, &mut usage_emitted_ts, new, &usage_registry)
+                apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry)
             }
+            WatcherMsg::SessionStatus(stat) => apply_session_status(&app, &mut st, stat, &registry),
         }
     }
     logging::log("watcher actor stopped (all producers dropped)");
@@ -307,14 +405,14 @@ fn fmt_window(w: &Option<RateWindow>) -> String {
 }
 
 /// Apply one poll cycle. Poll is the membership authority: any session not in
-/// this set has ended (process dead or file gone) and is dropped.
+/// this set has ended (process dead or file gone) and becomes a tombstone.
 fn apply_poll<R: Runtime>(
     app: &AppHandle<R>,
-    sessions: &mut HashMap<String, Fused>,
-    pending: &mut HashMap<String, PendingHook>,
+    st: &mut ActorState,
     snapshots: Vec<SessionSnapshot>,
     registry: &SessionRegistry,
 ) {
+    let now = now_ms();
     let mut seen: HashSet<String> = HashSet::new();
 
     for snap in snapshots {
@@ -323,15 +421,23 @@ fn apply_poll<R: Runtime>(
         let poll_activity = snap.activity.clone();
         let poll_ts = snap.updated_at;
 
-        match sessions.get_mut(&id) {
+        match st.sessions.get_mut(&id) {
             Some(f) => {
                 let before = f.snap.activity.clone();
                 f.snap = snap; // refresh all poll-derived fields
-                f.snap.ide = f.ide.clone(); // re-stamp the cached IDE window
-                f.snap.muted = f.muted; // re-stamp the actor-owned mute flag
                 f.poll_activity = poll_activity;
                 f.poll_ts = poll_ts;
+                // Drop subagents that stopped reporting (tool hooks are chatty,
+                // so a quiet AGENT_STALE_MS means done or abandoned).
+                f.agents
+                    .retain(|_, ts| now.saturating_sub(*ts) <= AGENT_STALE_MS);
                 let after = resolve_display(f);
+                if before != after {
+                    // The poll timestamp is the real state-change instant for
+                    // CLI sessions (`updatedAt`); fall back to now.
+                    f.activity_since = Some(poll_ts.unwrap_or(now));
+                }
+                f.stamp(); // re-stamp actor-owned fields onto the fresh snapshot
                 f.snap.activity = after.clone();
                 if before != after {
                     log_change(f, &before, &after, "poll");
@@ -349,64 +455,187 @@ fn apply_poll<R: Runtime>(
                     poll_ts,
                     hook_activity: None,
                     hook_ts: None,
-                    ide: ide.clone(),
+                    ide,
                     muted: false,
                     // A session discovered already-finished must NOT flag Waiting
                     // (the "old loaded session" case): starting from Unknown means
                     // there's no Busy→Idle edge here, so the latch stays clear.
                     raw_activity: Activity::Unknown,
                     awaiting_input: false,
+                    current_task: None,
+                    waiting_message: None,
+                    last_reply: None,
+                    activity_since: None,
+                    model: None,
+                    context_pct: None,
+                    status_ts: None,
+                    agents: HashMap::new(),
+                    end_reason: None,
                 };
-                f.snap.ide = ide;
-                // Fold in a hook that beat us to discovery.
-                if let Some(p) = pending.remove(&id) {
-                    f.hook_activity = Some(p.activity);
-                    f.hook_ts = Some(p.ts);
+                // Replay hooks that beat us to discovery — activity and content
+                // alike, in arrival order (last activity-bearing one wins).
+                if let Some(p) = st.pending.remove(&id) {
+                    for sig in p.signals {
+                        if let Some(act) =
+                            Activity::from_hook(&sig.event, sig.tool_name.as_deref())
+                        {
+                            f.hook_activity = Some(act);
+                            f.hook_ts = Some(sig.ts);
+                        }
+                        apply_hook_content(&mut f, &sig.event, sig.detail, sig.agent_id, sig.ts);
+                    }
                 }
-                f.snap.activity = resolve_display(&mut f);
+                // ...and a status report that did the same.
+                if let Some(stat) = st.pending_status.remove(&id) {
+                    if stat.model.is_some() {
+                        f.model = stat.model;
+                    }
+                    if stat.context_pct.is_some() {
+                        f.context_pct = stat.context_pct;
+                    }
+                    f.status_ts = Some(stat.ts);
+                }
+                let display = resolve_display(&mut f);
+                if display != Activity::Unknown {
+                    // Best-known instant the state was entered: freshest signal.
+                    f.activity_since = match (f.hook_ts, f.poll_ts) {
+                        (Some(h), Some(p)) => Some(h.max(p)),
+                        (h, p) => h.or(p).or(Some(now)),
+                    };
+                }
+                f.stamp();
+                f.snap.activity = display;
                 log_started(&f);
                 log_resolve(&f);
                 // A session discovered already Waiting (an adopted pending hook)
                 // is a fresh edge into Waiting from nothing.
                 maybe_notify(app, &Activity::Unknown, &f.snap.activity.clone(), &f.snap);
-                sessions.insert(id, f);
+                st.sessions.insert(id, f);
             }
         }
     }
 
-    let gone: Vec<String> = sessions
+    let gone: Vec<String> = st
+        .sessions
         .keys()
         .filter(|k| !seen.contains(*k))
         .cloned()
         .collect();
     for id in gone {
-        if let Some(f) = sessions.remove(&id) {
+        if let Some(mut f) = st.sessions.remove(&id) {
             log_ended(&f, &id);
+            // Keep it around briefly as a tombstone: a session that vanished
+            // while you were away still shows up as "recently ended" instead of
+            // silently disappearing from the panel.
+            f.stamp();
+            f.snap.ended_at = Some(now);
+            f.snap.end_reason = f.end_reason.clone();
+            st.ended.insert(0, f.snap);
+        }
+    }
+    // A returning session_id (e.g. /resume) replaces its tombstone; old or
+    // excess tombstones age out.
+    st.ended.retain(|s| !seen.contains(&s.session_id));
+    st.ended
+        .retain(|s| now.saturating_sub(s.ended_at.unwrap_or(0)) <= ENDED_RETENTION_MS);
+    st.ended.truncate(ENDED_CAP);
+    // Status reports for sessions that never materialized expire too.
+    st.pending_status
+        .retain(|_, s| now.saturating_sub(s.ts) <= PENDING_STATUS_TTL_MS);
+
+    emit(app, st, registry);
+}
+
+/// Fold a hook's content into a session: what's being worked on, what it's
+/// blocked on, what it last said, which subagents are active. Returns true when
+/// any displayed field changed (part of the caller's emit gate).
+fn apply_hook_content(
+    f: &mut Fused,
+    event: &str,
+    detail: Option<String>,
+    agent_id: Option<String>,
+    ts: i64,
+) -> bool {
+    fn assign(slot: &mut Option<String>, v: Option<String>, changed: &mut bool) {
+        if v.is_some() && *slot != v {
+            *slot = v;
+            *changed = true;
+        }
+    }
+    fn clear(slot: &mut Option<String>, changed: &mut bool) {
+        if slot.is_some() {
+            *slot = None;
+            *changed = true;
         }
     }
 
-    emit(app, sessions, registry);
+    let mut changed = false;
+    match event {
+        "UserPromptSubmit" => {
+            // A new turn: this is now the task, nothing is pending, and the
+            // previous turn's subagents are history.
+            assign(&mut f.current_task, detail, &mut changed);
+            clear(&mut f.waiting_message, &mut changed);
+            if !f.agents.is_empty() {
+                f.agents.clear();
+                changed = true;
+            }
+        }
+        "Notification" => assign(&mut f.waiting_message, detail, &mut changed),
+        "Stop" => {
+            assign(&mut f.last_reply, detail, &mut changed);
+            clear(&mut f.waiting_message, &mut changed);
+            if !f.agents.is_empty() {
+                f.agents.clear();
+                changed = true;
+            }
+        }
+        "PreToolUse" | "PostToolUse" => {
+            if let Some(id) = agent_id {
+                // Subagent chatter: feeds the active-agent count. It must NOT
+                // clear a "needs your permission" message the main loop raised —
+                // background agents keep working while you're being asked.
+                let n = f.agents.len();
+                f.agents.insert(id, ts);
+                changed |= f.agents.len() != n;
+                // A blocking tool surfaced from inside an agent still asks YOU.
+                assign(&mut f.waiting_message, detail, &mut changed);
+            } else if detail.is_some() {
+                // Main-loop blocking tool (question / plan review): the ask.
+                assign(&mut f.waiting_message, detail, &mut changed);
+            } else {
+                // Ordinary main-loop work resumed — a stale ask no longer applies.
+                clear(&mut f.waiting_message, &mut changed);
+            }
+        }
+        _ => {}
+    }
+    changed
 }
 
 /// Apply one hook event. May flip activity immediately (no poll wait) and emit.
 fn apply_hook<R: Runtime>(
     app: &AppHandle<R>,
-    sessions: &mut HashMap<String, Fused>,
-    pending: &mut HashMap<String, PendingHook>,
+    st: &mut ActorState,
     sig: HookSignal,
     registry: &SessionRegistry,
 ) {
     // SessionEnd: the session is wrapping up. Membership stays poll-driven (the
-    // process can briefly outlive the hook), so we only clear the hook overlay
-    // and let poll-absence log the ENDED. Also drop any unclaimed pending hook.
+    // process can briefly outlive the hook), so we only clear the hook overlay,
+    // remember the reason for the tombstone, and let poll-absence log the ENDED.
     if sig.event == "SessionEnd" {
-        pending.remove(&sig.session_id);
+        st.pending.remove(&sig.session_id);
         let mut changed = false;
-        if let Some(f) = sessions.get_mut(&sig.session_id) {
+        if let Some(f) = st.sessions.get_mut(&sig.session_id) {
+            f.end_reason = sig.detail.clone();
             let before = f.snap.activity.clone();
             f.hook_activity = None;
             f.hook_ts = None;
             let after = resolve_display(f);
+            if before != after {
+                f.activity_since = Some(sig.ts);
+            }
+            f.stamp();
             f.snap.activity = after.clone();
             if before != after {
                 log_change(f, &before, &after, "hook");
@@ -414,44 +643,101 @@ fn apply_hook<R: Runtime>(
             }
         }
         if changed {
-            emit(app, sessions, registry);
+            emit(app, st, registry);
         }
         return;
     }
 
-    // SessionStart asserts no activity (discovery only); the activity-bearing
-    // events (Notification/Stop/UserPromptSubmit/Pre+PostToolUse) map via from_hook.
-    let Some(activity) = Activity::from_hook(&sig.event, sig.tool_name.as_deref()) else {
+    // SessionStart asserts no activity and carries no content — nothing to fuse.
+    let activity = Activity::from_hook(&sig.event, sig.tool_name.as_deref());
+    if activity.is_none() && sig.detail.is_none() && sig.agent_id.is_none() {
         return;
-    };
+    }
 
-    let mut changed = false;
-    match sessions.get_mut(&sig.session_id) {
+    let mut should_emit = false;
+    match st.sessions.get_mut(&sig.session_id) {
         Some(f) => {
+            let mut changed =
+                apply_hook_content(f, &sig.event, sig.detail, sig.agent_id, sig.ts);
             let before = f.snap.activity.clone();
-            f.hook_activity = Some(activity);
-            f.hook_ts = Some(sig.ts);
-            let after = resolve_display(f);
+            let mut after = before.clone();
+            if let Some(activity) = activity {
+                f.hook_activity = Some(activity);
+                f.hook_ts = Some(sig.ts);
+                after = resolve_display(f);
+            }
+            if before != after {
+                f.activity_since = Some(sig.ts);
+            }
+            f.stamp();
             f.snap.activity = after.clone();
             if before != after {
                 log_change(f, &before, &after, "hook");
                 maybe_notify(app, &before, &after, &f.snap);
                 changed = true;
             }
+            should_emit = changed;
         }
         None => {
-            // Hook beat poll discovery — stash it for the poll loop to fold in.
-            pending.insert(
-                sig.session_id.clone(),
-                PendingHook {
-                    activity,
-                    ts: sig.ts,
-                },
-            );
+            // Hook beat poll discovery — buffer it (bounded) for the fold-in.
+            let p = st
+                .pending
+                .entry(sig.session_id.clone())
+                .or_insert_with(|| PendingHooks { signals: Vec::new() });
+            if p.signals.len() >= PENDING_HOOKS_CAP {
+                p.signals.remove(0);
+            }
+            p.signals.push(sig);
+        }
+    }
+    if should_emit {
+        emit(app, st, registry);
+    }
+}
+
+/// Fold one session's status-line readings (model, context fill) into its
+/// snapshot. Display granularity is whole percent, so sub-point context drift
+/// doesn't wake the frontend; the poll's regular emits carry `status_ts` along
+/// for staleness either way.
+fn apply_session_status<R: Runtime>(
+    app: &AppHandle<R>,
+    st: &mut ActorState,
+    stat: SessionStatus,
+    registry: &SessionRegistry,
+) {
+    let mut changed = false;
+    match st.sessions.get_mut(&stat.session_id) {
+        Some(f) => {
+            let bucket = |p: Option<f64>| p.map(|v| v.round() as i64);
+            if stat.model.is_some() && f.model != stat.model {
+                f.model = stat.model.clone();
+                changed = true;
+            }
+            if stat.context_pct.is_some() && bucket(f.context_pct) != bucket(stat.context_pct) {
+                f.context_pct = stat.context_pct;
+                changed = true;
+            }
+            f.status_ts = Some(stat.ts);
+            f.stamp();
+            if changed {
+                logging::log(&format!(
+                    "STATUS  session={} model={} ctx={}",
+                    stat.session_id,
+                    f.model.as_deref().unwrap_or("?"),
+                    f.context_pct
+                        .map(|p| format!("{}%", p.round() as i64))
+                        .unwrap_or_else(|| "?".into()),
+                ));
+            }
+        }
+        None => {
+            // Status line ticked before discovery (or the startup snapshot named
+            // a session that's gone) — hold it for the poll loop, TTL-bounded.
+            st.pending_status.insert(stat.session_id.clone(), stat);
         }
     }
     if changed {
-        emit(app, sessions, registry);
+        emit(app, st, registry);
     }
 }
 
@@ -461,13 +747,13 @@ fn apply_hook<R: Runtime>(
 /// No-ops if the session is gone or already in the requested state.
 fn apply_set_muted<R: Runtime>(
     app: &AppHandle<R>,
-    sessions: &mut HashMap<String, Fused>,
+    st: &mut ActorState,
     session_id: String,
     muted: bool,
     registry: &SessionRegistry,
 ) {
     let mut changed = false;
-    match sessions.get_mut(&session_id) {
+    match st.sessions.get_mut(&session_id) {
         Some(f) if f.muted != muted => {
             f.muted = muted;
             f.snap.muted = muted;
@@ -483,7 +769,7 @@ fn apply_set_muted<R: Runtime>(
         )),
     }
     if changed {
-        emit(app, sessions, registry);
+        emit(app, st, registry);
     }
 }
 
@@ -500,17 +786,28 @@ fn maybe_notify<R: Runtime>(
     }
 }
 
-fn emit<R: Runtime>(
-    app: &AppHandle<R>,
-    sessions: &HashMap<String, Fused>,
-    registry: &SessionRegistry,
-) {
+fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionRegistry) {
     // One owned list serves both consumers: the frontend event and the shared
     // registry that commands resolve sessions from. The clone is cheap (a few
-    // entries per ~2.5s cycle).
-    let list: Vec<SessionSnapshot> = sessions.values().map(|f| f.snap.clone()).collect();
+    // entries per ~2.5s cycle). Tombstones ride along with `ended_at` set; the
+    // registry keeps them too so a clicked "recently ended" row can still focus
+    // its (possibly still-open) IDE window.
+    let mut list: Vec<SessionSnapshot> = st.sessions.values().map(|f| f.snap.clone()).collect();
+    list.extend(st.ended.iter().cloned());
     let _ = app.emit("sessions-update", &list);
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
+
+    // Tray attention: a badge while anything waits (insight with the panel
+    // closed). Only touch the tray when the count actually changes.
+    let waiting = st
+        .sessions
+        .values()
+        .filter(|f| f.snap.activity == Activity::Waiting)
+        .count();
+    if waiting != st.tray_waiting {
+        st.tray_waiting = waiting;
+        crate::tray::set_attention(app, waiting);
+    }
 }
 
 fn log_started(f: &Fused) {
@@ -770,5 +1067,159 @@ mod tests {
         assert_eq!(Activity::from_hook("SessionStart", None), None);
         assert_eq!(Activity::from_hook("SessionEnd", None), None);
         assert_eq!(Activity::from_hook("Whatever", None), None);
+    }
+
+    // apply_hook_content: the per-session content rules.
+    fn test_fused() -> Fused {
+        Fused {
+            snap: SessionSnapshot {
+                pid: 1,
+                session_id: "s".into(),
+                cwd: "C:\\x\\y".into(),
+                host: "CLI".into(),
+                name: None,
+                activity: Activity::Unknown,
+                status_raw: None,
+                updated_at: None,
+                version: None,
+                kind: None,
+                started_at: None,
+                ide: None,
+                muted: false,
+                current_task: None,
+                waiting_message: None,
+                last_reply: None,
+                activity_since: None,
+                model: None,
+                context_pct: None,
+                status_ts: None,
+                agents: 0,
+                ended_at: None,
+                end_reason: None,
+            },
+            poll_activity: Activity::Unknown,
+            poll_ts: None,
+            hook_activity: None,
+            hook_ts: None,
+            ide: None,
+            muted: false,
+            raw_activity: Activity::Unknown,
+            awaiting_input: false,
+            current_task: None,
+            waiting_message: None,
+            last_reply: None,
+            activity_since: None,
+            model: None,
+            context_pct: None,
+            status_ts: None,
+            agents: HashMap::new(),
+            end_reason: None,
+        }
+    }
+
+    #[test]
+    fn content_prompt_sets_task_clears_ask_and_last_turns_agents() {
+        let mut f = test_fused();
+        f.waiting_message = Some("Claude is waiting for your input".into());
+        f.agents.insert("a1".into(), 10);
+        let changed = apply_hook_content(
+            &mut f,
+            "UserPromptSubmit",
+            Some("fix the flaky test".into()),
+            None,
+            20,
+        );
+        assert!(changed);
+        assert_eq!(f.current_task.as_deref(), Some("fix the flaky test"));
+        assert_eq!(f.waiting_message, None, "answered — the ask is gone");
+        assert!(f.agents.is_empty(), "a new turn retires the old agents");
+    }
+
+    #[test]
+    fn content_stop_records_reply_and_clears_ask_and_agents() {
+        let mut f = test_fused();
+        f.waiting_message = Some("permission to use Bash".into());
+        f.agents.insert("a1".into(), 10);
+        let changed = apply_hook_content(
+            &mut f,
+            "Stop",
+            Some("Committed as f235c1d.".into()),
+            None,
+            20,
+        );
+        assert!(changed);
+        assert_eq!(f.last_reply.as_deref(), Some("Committed as f235c1d."));
+        assert_eq!(f.waiting_message, None);
+        assert!(f.agents.is_empty());
+    }
+
+    #[test]
+    fn content_subagent_tools_count_agents_but_never_clear_the_ask() {
+        let mut f = test_fused();
+        f.waiting_message = Some("Claude needs your permission to use Bash".into());
+        // Two distinct agents reporting → count 2, ask untouched.
+        assert!(apply_hook_content(&mut f, "PreToolUse", None, Some("a1".into()), 10));
+        assert!(apply_hook_content(&mut f, "PostToolUse", None, Some("a2".into()), 11));
+        assert_eq!(f.agents.len(), 2);
+        assert!(f.waiting_message.is_some(), "agent chatter must not clear it");
+        // Same agent again: refreshes its timestamp, nothing displayed changes.
+        assert!(!apply_hook_content(&mut f, "PostToolUse", None, Some("a1".into()), 12));
+        assert_eq!(f.agents.get("a1"), Some(&12));
+        // A main-loop tool resuming work DOES clear the stale ask.
+        assert!(apply_hook_content(&mut f, "PostToolUse", None, None, 13));
+        assert_eq!(f.waiting_message, None);
+    }
+
+    #[test]
+    fn content_blocking_question_sets_the_ask() {
+        let mut f = test_fused();
+        let changed = apply_hook_content(
+            &mut f,
+            "PreToolUse",
+            Some("Which auth method should we use?".into()),
+            None,
+            10,
+        );
+        assert!(changed);
+        assert_eq!(
+            f.waiting_message.as_deref(),
+            Some("Which auth method should we use?")
+        );
+        // Notification text lands in the same slot.
+        assert!(apply_hook_content(
+            &mut f,
+            "Notification",
+            Some("Claude is waiting for your input".into()),
+            None,
+            11,
+        ));
+        assert_eq!(
+            f.waiting_message.as_deref(),
+            Some("Claude is waiting for your input")
+        );
+    }
+
+    #[test]
+    fn content_stamp_mirrors_actor_fields_onto_the_snapshot() {
+        let mut f = test_fused();
+        f.current_task = Some("task".into());
+        f.waiting_message = Some("ask".into());
+        f.last_reply = Some("reply".into());
+        f.activity_since = Some(42);
+        f.model = Some("Fable 5".into());
+        f.context_pct = Some(61.4);
+        f.status_ts = Some(43);
+        f.agents.insert("a1".into(), 1);
+        f.muted = true;
+        f.stamp();
+        assert_eq!(f.snap.current_task.as_deref(), Some("task"));
+        assert_eq!(f.snap.waiting_message.as_deref(), Some("ask"));
+        assert_eq!(f.snap.last_reply.as_deref(), Some("reply"));
+        assert_eq!(f.snap.activity_since, Some(42));
+        assert_eq!(f.snap.model.as_deref(), Some("Fable 5"));
+        assert_eq!(f.snap.context_pct, Some(61.4));
+        assert_eq!(f.snap.status_ts, Some(43));
+        assert_eq!(f.snap.agents, 1);
+        assert!(f.snap.muted);
     }
 }

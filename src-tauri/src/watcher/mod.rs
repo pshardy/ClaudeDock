@@ -11,7 +11,7 @@ mod jsonl_infer;
 pub mod pid_liveness;
 pub mod sessions_poll;
 
-pub use actor::{HookSignal, WatcherMsg, WatcherTx};
+pub use actor::{HookSignal, SessionStatus, WatcherMsg, WatcherTx};
 
 use crate::logging;
 use sessions_poll::RawSessionFile;
@@ -102,6 +102,33 @@ pub struct SessionSnapshot {
     /// refreshed snapshot, exactly like the cached `ide` window above. In-memory
     /// only — mute lasts the session's lifetime, not across app restarts.
     pub muted: bool,
+    /// What the session is working on: the last submitted prompt, reduced to one
+    /// bounded line. Hook-fed and actor-owned (re-stamped across poll refreshes).
+    /// With several sessions in one folder this line is what tells them apart.
+    pub current_task: Option<String>,
+    /// What it's blocked on while `Waiting`: the Notification hook's message or a
+    /// pending question's text. Cleared as soon as work resumes or the turn ends,
+    /// so it can never describe yesterday's prompt.
+    pub waiting_message: Option<String>,
+    /// First line of the last assistant message (the Stop hook payload) — what
+    /// the session just finished saying.
+    pub last_reply: Option<String>,
+    /// When `activity` last changed, epoch ms — drives "waiting 14m". `None`
+    /// until the first observed transition (we won't invent a duration).
+    pub activity_since: Option<i64>,
+    /// Model + context-window fill, relayed from this session's status line.
+    /// Only updates while the session is mid-turn; `status_ts` says how fresh.
+    pub model: Option<String>,
+    pub context_pct: Option<f64>,
+    pub status_ts: Option<i64>,
+    /// Subagents active right now (agent_ids seen recently in tool hooks).
+    pub agents: u32,
+    /// Tombstone marker: set only on "recently ended" entries the actor retains
+    /// for a few minutes after the process disappears. `None` on live sessions.
+    pub ended_at: Option<i64>,
+    /// SessionEnd hook `reason` (clear / logout / prompt_input_exit / other),
+    /// when one arrived before the process vanished.
+    pub end_reason: Option<String>,
 }
 
 /// One subscription rate-limit window, as Claude Code's status line reports it
@@ -168,10 +195,33 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         // Resolved by the actor at discovery (needs the PID + Win32); the poll
         // layer only knows the session file.
         ide: None,
-        // Mute is actor-owned; the poll layer never sets it (re-stamped by the
-        // actor across refreshes, like `ide`).
+        // Everything below is actor-owned (hook/status-fed); the poll layer
+        // never sets it and the actor re-stamps the real values across refreshes.
         muted: false,
+        current_task: None,
+        waiting_message: None,
+        last_reply: None,
+        activity_since: None,
+        model: None,
+        context_pct: None,
+        status_ts: None,
+        agents: 0,
+        ended_at: None,
+        end_reason: None,
     }
+}
+
+/// First non-empty line of `text`, trimmed and capped at `max_chars` (with an
+/// ellipsis when cut). Snapshots carry these bounded previews — never the full
+/// prompt/reply — so the emit payload stays small and the panel stays one-line.
+/// `None` for whitespace-only input.
+pub(crate) fn summarize(text: &str, max_chars: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut out: String = line.chars().take(max_chars).collect();
+    if line.chars().count() > max_chars {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// Last two path segments of a cwd, for compact logs (`worktrees/project`).
@@ -268,4 +318,20 @@ pub fn start<R: Runtime>(
     });
 
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize;
+
+    #[test]
+    fn summarize_takes_first_nonempty_line_and_caps_length() {
+        assert_eq!(summarize("  \n\nfix the bug\nthen more", 160).as_deref(), Some("fix the bug"));
+        // Char-safe truncation with an ellipsis marker.
+        assert_eq!(summarize("abcdef", 4).as_deref(), Some("abcd…"));
+        // Exactly at the cap: untouched.
+        assert_eq!(summarize("abcd", 4).as_deref(), Some("abcd"));
+        // Whitespace-only input carries no preview.
+        assert_eq!(summarize("   \n\t\n", 160), None);
+    }
 }

@@ -10,6 +10,7 @@ mod ipc;
 mod logging;
 mod notify;
 mod state;
+mod tray;
 mod watcher;
 mod win;
 
@@ -252,7 +253,7 @@ pub fn run() {
             // The menu-event closure needs its own handle to the checkbox so it
             // can reconcile the checkmark after toggling autostart.
             let autostart_cb = autostart_item.clone();
-            let mut tray_builder = TrayIconBuilder::with_id("claudedock-tray")
+            let mut tray_builder = TrayIconBuilder::with_id(tray::TRAY_ID)
                 .tooltip("ClaudeDock")
                 .menu(&menu)
                 // Left-click should toggle the panel, not open the menu.

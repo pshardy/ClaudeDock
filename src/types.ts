@@ -73,4 +73,23 @@ export interface Session {
   /** User muted notifications for this session (right-click → Mute). In-memory
    *  on the backend; resets when the session ends or the app restarts. */
   muted: boolean;
+  /** Last submitted prompt, one bounded line — what the session is working on. */
+  current_task: string | null;
+  /** What it's blocked on while waiting (notification message / pending
+   *  question). Cleared the moment work resumes. */
+  waiting_message: string | null;
+  /** First line of the last assistant message — what it just finished saying. */
+  last_reply: string | null;
+  /** When `activity` last changed (epoch ms) — drives "waiting 14m". */
+  activity_since: number | null;
+  /** Model + context-window fill from this session's status line; `status_ts`
+   *  (epoch ms) says how fresh they are (they only tick mid-turn). */
+  model: string | null;
+  context_pct: number | null;
+  status_ts: number | null;
+  /** Subagents active right now. */
+  agents: number;
+  /** Tombstone marker (epoch ms): set only on "recently ended" entries. */
+  ended_at: number | null;
+  end_reason: string | null;
 }

@@ -63,9 +63,26 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         .as_ref()
         .map(|w| w.host.clone())
         .unwrap_or_else(|| snap.host.clone());
-    let location = short_cwd(&snap.cwd);
-    let title = format!("Claude needs input — {host}");
-    let body = format!("{location} is waiting for your response.");
+    let location = snap
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| short_cwd(&snap.cwd));
+    let title = format!("Claude needs input — {location}");
+    // Say WHAT it needs, not just that it's waiting: the hook's message (or the
+    // last reply for the "finished, awaiting you" latch), plus the task line so
+    // same-folder sessions are tellable apart from the toast alone.
+    let what = match (&snap.waiting_message, &snap.last_reply) {
+        (Some(m), _) => m.clone(),
+        (None, Some(r)) => format!("Done — {r}"),
+        (None, None) => format!("{location} is waiting for your response."),
+    };
+    let body = match &snap.current_task {
+        Some(task) => format!("{what}\n{host} · {task}"),
+        None => format!("{what}\n{host}"),
+    };
 
     match super::toast(app, sid, &title, &body) {
         Ok(()) => logging::log(&format!("NOTIFY session={sid} host={host} ({location})")),

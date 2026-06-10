@@ -46,6 +46,19 @@ export function countdown(toMs: number, now: number): string | null {
   return h ? `${days}d ${h}h` : `${days}d`;
 }
 
+/** Elapsed time since an epoch-ms instant, without the "ago" ("42s", "14m",
+ *  "3h", "2d") — for duration labels like "waiting 14m". Same floors as
+ *  `relativeTime` so the two never disagree about the same instant. */
+export function duration(sinceMs: number, now: number): string {
+  const secs = Math.max(0, Math.floor((now - sinceMs) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
 /** Compact relative time from an epoch-ms instant to `now` ("3s", "5m", "2h").
  *  Floors each unit so a label never advances before the unit has fully elapsed
  *  (e.g. 59m30s reads "59m ago", not "1h ago"). */
