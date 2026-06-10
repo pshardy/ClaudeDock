@@ -56,17 +56,20 @@ export function SessionList() {
   // Recomputed each render; the list re-renders on every backend emit (~2.5s),
   // which is frequent enough to keep relative timestamps fresh without a ticker.
   const now = Date.now();
+  // Sessions that need an answer — the headline signal, surfaced in the section
+  // header (amber) and, when the panel is closed, on the tray badge.
+  const waiting = live.filter((s) => s.activity === "waiting").length;
+  const Chevron = showEnded ? ChevronDown : ChevronRight;
 
+  let body;
   if (!ready) {
-    return (
+    body = (
       <div className="flex flex-1 items-center justify-center p-6 text-center">
         <p className="text-sm text-muted-foreground">Connecting to watcher…</p>
       </div>
     );
-  }
-
-  if (live.length === 0 && ended.length === 0) {
-    return (
+  } else if (live.length === 0 && ended.length === 0) {
+    body = (
       <div className="flex flex-1 flex-col items-center justify-center gap-1 p-6 text-center">
         <p className="text-sm font-medium text-foreground">No active sessions</p>
         <p className="text-xs text-muted-foreground">
@@ -74,29 +77,47 @@ export function SessionList() {
         </p>
       </div>
     );
+  } else {
+    body = (
+      <div className="flex flex-1 flex-col gap-1.5 overflow-y-auto p-2">
+        {live.map((s) => (
+          <SessionRow key={s.session_id} session={s} now={now} />
+        ))}
+        {ended.length > 0 && (
+          <div className="mt-1 flex flex-col gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowEnded((v) => !v)}
+              className="flex items-center gap-1 self-start rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <Chevron className="h-3 w-3" />
+              Recently ended ({ended.length})
+            </button>
+            {showEnded &&
+              ended.map((s) => <SessionRow key={s.session_id} session={s} now={now} />)}
+          </div>
+        )}
+      </div>
+    );
   }
 
-  const Chevron = showEnded ? ChevronDown : ChevronRight;
-
+  // A titled section header that mirrors the Terminals section above: label +
+  // live count on the left, the "needs you" attention signal on the right. The
+  // header stays put while the body below scrolls (and renders under it for the
+  // empty / connecting states).
   return (
-    <div className="flex flex-1 flex-col gap-1.5 overflow-y-auto p-2">
-      {live.map((s) => (
-        <SessionRow key={s.session_id} session={s} now={now} />
-      ))}
-      {ended.length > 0 && (
-        <div className="mt-1 flex flex-col gap-1.5">
-          <button
-            type="button"
-            onClick={() => setShowEnded((v) => !v)}
-            className="flex items-center gap-1 self-start rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <Chevron className="h-3 w-3" />
-            Recently ended ({ended.length})
-          </button>
-          {showEnded &&
-            ended.map((s) => <SessionRow key={s.session_id} session={s} now={now} />)}
-        </div>
-      )}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center justify-between px-3 pb-1 pt-2">
+        <span className="text-xs font-medium text-muted-foreground">
+          Sessions{ready && live.length > 0 ? ` (${live.length})` : ""}
+        </span>
+        {waiting > 0 && (
+          <span className="text-xs font-medium text-amber-300">
+            {waiting} need{waiting === 1 ? "s" : ""} you
+          </span>
+        )}
+      </div>
+      {body}
     </div>
   );
 }
