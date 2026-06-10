@@ -21,10 +21,19 @@ const STYLES: Record<Activity, BadgeStyle> = {
   unknown: { label: "Unknown", dot: "bg-slate-600", text: "text-muted-foreground", pulse: false },
 };
 
-export function StatusBadge({ activity }: { activity: Activity }) {
+export function StatusBadge({
+  activity,
+  detail,
+}: {
+  activity: Activity;
+  /** Optional time shown after the label ("14m", "2m ago"). The label already
+   *  names the state, so this carries only the duration/recency — putting both
+   *  here is what keeps the row from saying "waiting 14m" *and* "Waiting". */
+  detail?: string | null;
+}) {
   const s = STYLES[activity];
   return (
-    <span className="inline-flex shrink-0 items-center gap-1.5">
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
       <span className="relative flex h-2 w-2">
         {s.pulse && (
           <span
@@ -37,6 +46,9 @@ export function StatusBadge({ activity }: { activity: Activity }) {
         <span className={cn("relative inline-flex h-2 w-2 rounded-full", s.dot)} />
       </span>
       <span className={cn("text-xs font-medium", s.text)}>{s.label}</span>
+      {detail && (
+        <span className="text-xs tabular-nums text-muted-foreground">{detail}</span>
+      )}
     </span>
   );
 }

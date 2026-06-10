@@ -9,8 +9,10 @@
 //     waiting (the notification/question text), the submitted prompt while
 //     working, the last reply once finished. With several sessions in one
 //     folder this line is the only thing that tells them apart.
-//   - HOW LONG? "waiting 14m" / "working 8m" from the backend's transition
-//     stamp — the triage signal for which row to attend to first.
+//   - HOW LONG? The status badge carries the time — "Waiting 14m" / "Working
+//     8m" from the backend's transition stamp, the triage signal for which row
+//     to attend first. The word rides the badge so the meta line below doesn't
+//     repeat it (and, at the default width, doesn't collide with it).
 //   - HOW FULL? The model + context fill from the session's status line
 //     ("Fable 5 · ctx 72%"), dimmed once the report is stale (it only ticks
 //     mid-turn). Amber/red thresholds mirror the usage strip.
@@ -62,16 +64,17 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
         ? session.current_task
         : (session.last_reply ?? session.current_task);
 
-  // How long it's been in the state that matters; plain recency as fallback.
-  const timeLabel = ended
-    ? `ended ${relativeTime(session.ended_at ?? now, now)}`
-    : session.activity === "waiting" && session.activity_since != null
-      ? `waiting ${duration(session.activity_since, now)}`
-      : session.activity === "busy" && session.activity_since != null
-        ? `working ${duration(session.activity_since, now)}`
-        : stamp != null
-          ? relativeTime(stamp, now)
-          : null;
+  // The time shown beside the status, with no state word: how long it's been in
+  // the state that matters (waiting/working), else plain recency. The word lives
+  // on the badge (or the "ended" tag), so a "waiting" here never sits next to a
+  // "Waiting" badge. Ended rows carry their own "ended Xm ago" in the badge slot.
+  const timeLabel =
+    (session.activity === "waiting" || session.activity === "busy") &&
+    session.activity_since != null
+      ? duration(session.activity_since, now)
+      : stamp != null
+        ? relativeTime(stamp, now)
+        : null;
 
   const ctx =
     session.context_pct != null
@@ -160,8 +163,11 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
             <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
           )}
         </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span className="truncate">{shortPath(session.cwd)}</span>
+        {/* overflow-hidden is the hard stop: the path truncates (it has min-w-0,
+            so it can shrink to ellipsis), and anything still over budget clips
+            at this box rather than painting across the status badge. */}
+        <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-xs text-muted-foreground">
+          <span className="min-w-0 truncate">{shortPath(session.cwd)}</span>
           {/* The host icon already names the host; once the status line tells
               us the model, that's the more useful token in this slot. */}
           <span aria-hidden>·</span>
@@ -188,19 +194,6 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
               </span>
             </>
           )}
-          {timeLabel != null && (
-            <>
-              <span aria-hidden>·</span>
-              <span
-                className={cn(
-                  "shrink-0 tabular-nums",
-                  !ended && session.activity === "waiting" && "text-amber-300/90",
-                )}
-              >
-                {timeLabel}
-              </span>
-            </>
-          )}
         </div>
         {detail && (
           <div
@@ -224,9 +217,11 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
         </span>
       )}
       {ended ? (
-        <span className="shrink-0 text-xs text-muted-foreground">ended</span>
+        <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
+          ended {relativeTime(session.ended_at ?? now, now)}
+        </span>
       ) : (
-        <StatusBadge activity={session.activity} />
+        <StatusBadge activity={session.activity} detail={timeLabel} />
       )}
     </div>
   );
