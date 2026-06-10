@@ -33,7 +33,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, UIA_ListItemControlTypeId,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellView, IShellWindows,
     SHGetKnownFolderPath, SHGetPathFromIDListW, ShellWindows, KNOWN_FOLDER_FLAG,
@@ -55,16 +57,18 @@ pub enum DropResult {
     Folder(String),
     /// Released over one of our own windows — a cancelled gesture, not an error.
     OurWindow,
+    /// The user aborted mid-drag (right-click or Esc) — no terminal, no error.
+    Cancelled,
     /// Released somewhere that names no directory (another app, a virtual
     /// shell location, the taskbar…).
     NotAFolder,
 }
 
 /// Block until the left mouse button is released, then resolve the folder
-/// under the cursor. `excluded_roots` are our own top-level HWNDs (releasing
-/// there means "never mind"). `on_tick` fires with the cursor position every
-/// poll step — the caller floats the drag badge there. Call from a worker
-/// thread — this sleeps.
+/// under the cursor — or until the user cancels with a right-click or Esc.
+/// `excluded_roots` are our own top-level HWNDs (releasing there means "never
+/// mind"). `on_tick` fires with the cursor position every poll step — the caller
+/// floats the drag badge there. Call from a worker thread — this sleeps.
 pub fn wait_for_drop_folder(
     excluded_roots: &[isize],
     mut on_tick: impl FnMut(i32, i32),
@@ -73,24 +77,40 @@ pub fn wait_for_drop_folder(
         // The shell registry and UIA both want an apartment; S_FALSE (already
         // initialized) still requires the balancing CoUninitialize below.
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
-        let mut pt = POINT::default();
-        while (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 {
-            if GetCursorPos(&mut pt).is_ok() {
-                on_tick(pt.x, pt.y);
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        let result = if GetCursorPos(&mut pt).is_ok() {
-            folder_at_point(pt, excluded_roots)
-        } else {
-            DropResult::NotAFolder
-        };
-
+        let result = track_until_release(excluded_roots, &mut on_tick);
         if com.is_ok() {
             CoUninitialize();
         }
         result
+    }
+}
+
+/// Held pressed? `GetAsyncKeyState`'s high bit (0x8000) is set while down.
+unsafe fn key_down(vk: i32) -> bool {
+    (GetAsyncKeyState(vk) as u16) & 0x8000 != 0
+}
+
+/// Poll until the left button is released (then resolve the folder underneath),
+/// or the user cancels by pressing the right button or Esc.
+unsafe fn track_until_release(
+    excluded_roots: &[isize],
+    on_tick: &mut impl FnMut(i32, i32),
+) -> DropResult {
+    let mut pt = POINT::default();
+    while key_down(VK_LBUTTON.0 as i32) {
+        // A right-click or Esc mid-drag aborts — no terminal, no error.
+        if key_down(VK_RBUTTON.0 as i32) || key_down(VK_ESCAPE.0 as i32) {
+            return DropResult::Cancelled;
+        }
+        if GetCursorPos(&mut pt).is_ok() {
+            on_tick(pt.x, pt.y);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if GetCursorPos(&mut pt).is_ok() {
+        folder_at_point(pt, excluded_roots)
+    } else {
+        DropResult::NotAFolder
     }
 }
 

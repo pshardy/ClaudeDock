@@ -39,6 +39,7 @@ pub use shell_drop::{wait_for_drop_folder, DropResult};
 pub enum DropResult {
     Folder(String),
     OurWindow,
+    Cancelled,
     NotAFolder,
 }
 
@@ -171,3 +172,30 @@ pub fn find_ancestor_in(
 ) -> Option<u32> {
     None
 }
+
+/// Reposition `hwnd` to `(x, y)` *and* re-assert it as the top-most window in a
+/// single Win32 call. Used to float the drag badge above everything (Explorer
+/// included) on every tick of the drag loop: `set_position` alone preserves
+/// z-order (SWP_NOZORDER), so once any window came forward the badge could stay
+/// stuck behind it — re-topping each tick makes it self-heal. No-op off-Windows.
+#[cfg(windows)]
+pub fn place_window_topmost(hwnd: isize, x: i32, y: i32) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut core::ffi::c_void),
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn place_window_topmost(_hwnd: isize, _x: i32, _y: i32) {}

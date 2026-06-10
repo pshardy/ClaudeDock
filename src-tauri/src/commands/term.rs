@@ -114,21 +114,25 @@ pub async fn term_drag_create(
     let excluded: Vec<isize> = Vec::new();
 
     let badge = app.get_webview_window("dragbadge");
-    if let Some(b) = &badge {
-        // Re-assert topmost for the life of the drag. The badge is configured
-        // `alwaysOnTop`, but the startup `set_ignore_cursor_events` rewrites
-        // GWL_EXSTYLE (where WS_EX_TOPMOST also lives) and can drop the flag —
-        // leaving the badge to sink behind whatever gets activated mid-drag (an
-        // Explorer window, say). This also lifts it above our own dock/viewport.
-        let _ = b.set_always_on_top(true);
-    }
+    // Raw HWND so each tick can reposition AND re-assert topmost in one Win32
+    // call. The badge is configured `alwaysOnTop`, but the startup
+    // `set_ignore_cursor_events` rewrites GWL_EXSTYLE (where WS_EX_TOPMOST lives)
+    // and can drop the flag; even with it set, `set_position` preserves z-order,
+    // so any window that comes forward mid-drag could leave the badge stuck
+    // behind it. Re-topping every tick keeps it above everything (Explorer
+    // included) and self-heals if anything re-stacks.
+    #[cfg(windows)]
+    let badge_hwnd = badge
+        .as_ref()
+        .and_then(|b| b.hwnd().ok())
+        .map(|h| h.0 as isize);
+    #[cfg(not(windows))]
+    let badge_hwnd: Option<isize> = None;
+
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let result = crate::win::wait_for_drop_folder(&excluded, |x, y| {
-            if let Some(b) = &badge {
-                let _ = b.set_position(tauri::PhysicalPosition::new(
-                    x + BADGE_OFFSET,
-                    y + BADGE_OFFSET,
-                ));
+            if let Some(h) = badge_hwnd {
+                crate::win::place_window_topmost(h, x + BADGE_OFFSET, y + BADGE_OFFSET);
             }
         });
         if let Some(b) = &badge {
@@ -145,6 +149,10 @@ pub async fn term_drag_create(
             mgr.create(&app, pids.inner(), &path, true).map(|_| ())
         }
         crate::win::DropResult::OurWindow => Ok(()),
+        crate::win::DropResult::Cancelled => {
+            crate::logging::log("TERM drag-create cancelled");
+            Ok(())
+        }
         crate::win::DropResult::NotAFolder => Err(
             "Release over a folder — an Explorer window, a folder icon, or the desktop."
                 .to_string(),
