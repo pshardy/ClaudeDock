@@ -8,8 +8,10 @@
 // module blocks until the mouse button is released, then works out what sits
 // under the cursor:
 //   1. An open Explorer window → its current folder, via the shell's
-//      IShellWindows registry (match the top-level HWND, then
-//      IShellBrowser → IShellView → IFolderView → IPersistFolder2 → PIDL).
+//      IShellWindows registry (match the active tab's window, then
+//      IShellBrowser → IShellView → IFolderView → IPersistFolder2 → PIDL). On
+//      Win11 tabbed Explorer the active tab is the topmost ShellTabWindowClass
+//      child of the frame (see `explorer_window_folder`).
 //   2. The desktop (Progman/WorkerW) → the Desktop known folder.
 //   3. Either way, if the cursor is over a folder *item* (a list-view icon in
 //      the window or on the desktop), refine to that subfolder via a UI
@@ -21,7 +23,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use windows::core::Interface;
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IServiceProvider,
@@ -33,11 +35,11 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows,
+    FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellView, IShellWindows,
     SHGetKnownFolderPath, SHGetPathFromIDListW, ShellWindows, KNOWN_FOLDER_FLAG,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetCursorPos, WindowFromPoint, GA_ROOT,
+    FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, WindowFromPoint, GA_ROOT,
 };
 
 use crate::logging;
@@ -138,10 +140,28 @@ unsafe fn desktop_path() -> Option<String> {
     s
 }
 
-/// The current folder of the Explorer window whose top-level HWND is `root`.
+/// The current folder of the Explorer window under the cursor, whose top-level
+/// HWND is `root`.
+///
+/// Windows 11's tabbed Explorer puts every tab behind one frame HWND as its own
+/// `ShellTabWindowClass` child window, and each tab is a separate IShellWindows
+/// entry whose `IShellBrowser::GetWindow` returns *that tab's* window (not the
+/// frame). The active tab is the one whose tab window sits at the top of the
+/// frame's child z-order — `FindWindowEx` returns children topmost-first, so the
+/// first `ShellTabWindowClass` under the frame is the visible tab. We therefore
+/// match the registry entry whose tab window equals that active tab. (Matching
+/// on the frame HWND alone would pick whichever tab enumerates first — the bug
+/// this replaces.) Pre-tab Explorer has no `ShellTabWindowClass` child and one
+/// entry per frame, so `active_tab` is `None` and we take the sole entry.
 unsafe fn explorer_window_folder(root: HWND) -> Option<String> {
+    // Topmost (= active) tab child of the frame, if this is tabbed Explorer.
+    let active_tab =
+        FindWindowExW(Some(root), None, w!("ShellTabWindowClass"), PCWSTR::null()).ok();
+
     let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
     let count = windows.Count().ok()?;
+    let mut fallback: Option<String> = None;
+    let mut matched = false;
     for i in 0..count {
         let Ok(disp): Result<IDispatch, _> = windows.Item(&VARIANT::from(i)) else {
             continue; // windows can vanish mid-enumeration
@@ -152,36 +172,59 @@ unsafe fn explorer_window_folder(root: HWND) -> Option<String> {
         let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_S_TOP_LEVEL_BROWSER) else {
             continue;
         };
-        let Ok(hwnd) = browser.GetWindow() else {
+        let Ok(win) = browser.GetWindow() else {
             continue;
         };
-        if GetAncestor(hwnd, GA_ROOT).0 != root.0 {
-            continue;
+        if GetAncestor(win, GA_ROOT).0 != root.0 {
+            continue; // a different Explorer window
         }
-        // This is the window under the cursor; its active view names the folder.
-        let path = (|| {
-            let view = browser.QueryActiveShellView().ok()?;
-            let folder_view = view.cast::<IFolderView>().ok()?;
-            let pf2 = folder_view.GetFolder::<IPersistFolder2>().ok()?;
-            let pidl = pf2.GetCurFolder().ok()?;
-            if pidl.is_null() {
-                return None;
+        matched = true;
+        // Tabbed: this entry's tab window must be the active one. Non-tabbed:
+        // `win` is the frame itself and there's only this entry — take it.
+        let is_active = match active_tab {
+            Some(tab) => win.0 == tab.0,
+            None => true,
+        };
+        if is_active {
+            let folder = browser
+                .QueryActiveShellView()
+                .ok()
+                .and_then(|v| shell_view_folder(&v));
+            if folder.is_none() {
+                logging::log("TERM drag: active explorer tab names no filesystem folder");
             }
-            let mut buf = [0u16; 260];
-            let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
-            CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
-            if !ok {
-                return None; // virtual folder (This PC, …) — no filesystem path
-            }
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            Some(String::from_utf16_lossy(&buf[..len]))
-        })();
-        if path.is_none() {
-            logging::log("TERM drag: explorer window matched but names no filesystem folder");
+            return folder; // the active tab is the drop target
         }
-        return path; // matched the window — no point scanning further
+        if fallback.is_none() {
+            fallback = browser
+                .QueryActiveShellView()
+                .ok()
+                .and_then(|v| shell_view_folder(&v));
+        }
     }
-    None
+    if matched && active_tab.is_some() && fallback.is_none() {
+        logging::log("TERM drag: explorer tabs found but none matched the active tab");
+    }
+    fallback
+}
+
+/// The filesystem path backing a shell view, or `None` for a virtual location
+/// (This PC, Control Panel, …) that has no path.
+unsafe fn shell_view_folder(view: &IShellView) -> Option<String> {
+    let folder_view = view.cast::<IFolderView>().ok()?;
+    let pf2 = folder_view.GetFolder::<IPersistFolder2>().ok()?;
+    let pidl = pf2.GetCurFolder().ok()?;
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+    CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+    if !ok {
+        return None; // virtual folder (This PC, …) — no filesystem path
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 /// Name of the shell item (list-view icon) under the cursor, if any — a UIA

@@ -114,6 +114,14 @@ pub async fn term_drag_create(
     let excluded: Vec<isize> = Vec::new();
 
     let badge = app.get_webview_window("dragbadge");
+    if let Some(b) = &badge {
+        // Re-assert topmost for the life of the drag. The badge is configured
+        // `alwaysOnTop`, but the startup `set_ignore_cursor_events` rewrites
+        // GWL_EXSTYLE (where WS_EX_TOPMOST also lives) and can drop the flag —
+        // leaving the badge to sink behind whatever gets activated mid-drag (an
+        // Explorer window, say). This also lifts it above our own dock/viewport.
+        let _ = b.set_always_on_top(true);
+    }
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let result = crate::win::wait_for_drop_folder(&excluded, |x, y| {
             if let Some(b) = &badge {
