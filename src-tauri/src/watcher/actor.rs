@@ -55,6 +55,10 @@ pub enum WatcherMsg {
     /// User toggled notification muting for a session (Phase 4). Routed through
     /// the actor so it stays the single writer of the session map.
     SetMuted { session_id: String, muted: bool },
+    /// User dismissed "recently ended" tombstones: `Some(id)` drops that one,
+    /// `None` clears them all. Actor-owned like the rest of the list, so it can
+    /// only ever come back if the same session_id genuinely ends again.
+    DismissEnded { session_id: Option<String> },
     /// An account-usage report parsed from a status-line (`Status`) event.
     /// Account-global, not per-session — the actor keeps one, newest wins.
     Usage(UsageState),
@@ -372,6 +376,9 @@ pub fn run<R: Runtime>(
             WatcherMsg::Hook(sig) => apply_hook(&app, &mut st, sig, &registry),
             WatcherMsg::SetMuted { session_id, muted } => {
                 apply_set_muted(&app, &mut st, session_id, muted, &registry)
+            }
+            WatcherMsg::DismissEnded { session_id } => {
+                apply_dismiss_ended(&app, &mut st, session_id, &registry)
             }
             WatcherMsg::Usage(new) => {
                 apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry)
@@ -877,6 +884,31 @@ fn apply_set_muted<R: Runtime>(
         )),
     }
     if changed {
+        emit(app, st, registry);
+    }
+}
+
+/// Drop "recently ended" tombstones the user dismissed — one by id, or all when
+/// `session_id` is `None`. Re-emits only when something actually left the list.
+/// A dismissed entry won't reappear: tombstones are only re-added when a *live*
+/// session disappears, and a dismissed one is no longer live.
+fn apply_dismiss_ended<R: Runtime>(
+    app: &AppHandle<R>,
+    st: &mut ActorState,
+    session_id: Option<String>,
+    registry: &SessionRegistry,
+) {
+    let before = st.ended.len();
+    match &session_id {
+        Some(id) => st.ended.retain(|s| &s.session_id != id),
+        None => st.ended.clear(),
+    }
+    if st.ended.len() != before {
+        logging::log(&format!(
+            "ENDED   dismissed {} ({before} -> {})",
+            session_id.as_deref().unwrap_or("all"),
+            st.ended.len()
+        ));
         emit(app, st, registry);
     }
 }

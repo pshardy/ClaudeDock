@@ -8,6 +8,7 @@
 // the function, which a re-export would not carry.
 
 pub mod dev;
+pub mod dismiss_ended;
 pub mod focus_window;
 pub mod get_sessions;
 pub mod get_usage;

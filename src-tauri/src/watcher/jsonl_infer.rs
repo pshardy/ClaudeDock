@@ -142,6 +142,17 @@ fn encode_cwd(cwd: &str) -> String {
         .collect()
 }
 
+/// Does a transcript for `session_id` (a session that ran in `cwd`) exist under
+/// `projects_dir`? Stateless sibling of `Inferencer::resolve` — fast path by
+/// encoded cwd, then a scan by the globally-unique id. Used to gate a
+/// `claude --resume <id>` launch: a conversation that's been cleaned up should
+/// degrade to a fresh `claude` rather than a `--resume` that errors in the shell.
+pub(crate) fn transcript_exists(projects_dir: &Path, session_id: &str, cwd: &str) -> bool {
+    let file = format!("{session_id}.jsonl");
+    projects_dir.join(encode_cwd(cwd)).join(&file).is_file()
+        || scan_for_file(projects_dir, &file).is_some()
+}
+
 /// Find `<file>` directly inside any immediate subdirectory of `projects_dir`.
 fn scan_for_file(projects_dir: &Path, file: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(projects_dir).ok()?.flatten() {
@@ -311,6 +322,35 @@ mod tests {
             encode_cwd(r"D:\Dev\SampleApp\worktrees\feature-a-5.8\project"),
             "D--Dev-SampleApp-worktrees-feature-a-5-8-project"
         );
+    }
+
+    #[test]
+    fn transcript_exists_via_fast_path_and_scan() {
+        let root =
+            std::env::temp_dir().join(format!("cd-jsonl-exists-{}", std::process::id()));
+        let cwd = r"D:\Dev\ClaudeDock";
+        let id = "11111111-2222-3333-4444-555555555555";
+        let encoded = root.join(encode_cwd(cwd));
+        std::fs::create_dir_all(&encoded).unwrap();
+
+        // Nothing on disk yet → no resume.
+        assert!(!transcript_exists(&root, id, cwd));
+
+        // Fast path: file under the encoded-cwd dir.
+        std::fs::write(encoded.join(format!("{id}.jsonl")), b"{}").unwrap();
+        assert!(transcript_exists(&root, id, cwd));
+
+        // Fallback scan: same id under a differently-named project dir (e.g. a
+        // drive-letter-case mismatch) is still found by the unique id.
+        let other = root.join("d--Dev-ClaudeDock");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(format!("{id}.jsonl")), b"{}").unwrap();
+        assert!(transcript_exists(&root, id, r"d:\Other\Path"));
+
+        // A different id is absent.
+        assert!(!transcript_exists(&root, "no-such-id", cwd));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

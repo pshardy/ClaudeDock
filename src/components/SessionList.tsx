@@ -9,6 +9,7 @@
 // that finished or died while you were away doesn't just vanish.
 
 import { useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { SessionRow } from "./SessionRow";
 import { useSessions } from "@/store/sessions";
@@ -85,14 +86,24 @@ export function SessionList() {
         ))}
         {ended.length > 0 && (
           <div className="mt-1 flex flex-col gap-1.5">
-            <button
-              type="button"
-              onClick={() => setShowEnded((v) => !v)}
-              className="flex items-center gap-1 self-start rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <Chevron className="h-3 w-3" />
-              Recently ended ({ended.length})
-            </button>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowEnded((v) => !v)}
+                className="flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <Chevron className="h-3 w-3" />
+                Recently ended ({ended.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => void invoke("dismiss_ended", {}).catch(() => {})}
+                title="Clear all recently ended"
+                className="rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+              >
+                Clear all
+              </button>
+            </div>
             {showEnded &&
               ended.map((s) => <SessionRow key={s.session_id} session={s} now={now} />)}
           </div>

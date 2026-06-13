@@ -9,6 +9,8 @@ use tauri::{AppHandle, Manager, State};
 
 /// Spawn a new dock terminal in `cwd`. `run_claude` (default true) types
 /// `claude` into the fresh shell — the user's launch, not an app AI call.
+/// `resume_session_id`, when given, launches `claude --resume <id>` instead —
+/// how a recently-ended dock session is reopened in its original folder.
 #[tauri::command]
 pub fn term_create(
     app: AppHandle,
@@ -16,8 +18,15 @@ pub fn term_create(
     pids: State<'_, ShellPids>,
     cwd: String,
     run_claude: Option<bool>,
+    resume_session_id: Option<String>,
 ) -> Result<TermInfo, String> {
-    mgr.create(&app, pids.inner(), &cwd, run_claude.unwrap_or(true))
+    mgr.create(
+        &app,
+        pids.inner(),
+        &cwd,
+        run_claude.unwrap_or(true),
+        resume_session_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -146,7 +155,7 @@ pub async fn term_drag_create(
     match outcome {
         crate::win::DropResult::Folder(path) => {
             crate::logging::log(&format!("TERM drag-create -> {path}"));
-            mgr.create(&app, pids.inner(), &path, true).map(|_| ())
+            mgr.create(&app, pids.inner(), &path, true, None).map(|_| ())
         }
         crate::win::DropResult::OurWindow => Ok(()),
         crate::win::DropResult::Cancelled => {

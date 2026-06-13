@@ -7,7 +7,7 @@
 // named-pipe hook server in Phase 1b will introduce the async runtime.
 
 mod actor;
-mod jsonl_infer;
+pub(crate) mod jsonl_infer;
 pub mod pid_liveness;
 pub mod sessions_poll;
 

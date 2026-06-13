@@ -175,12 +175,17 @@ impl TermManager {
 
     /// Spawn a shell in `cwd` (optionally auto-running `claude`) and register
     /// it. The PTY spawn happens before any lock is taken.
+    ///
+    /// `resume` (when `Some`) auto-runs `claude --resume <id>` instead of bare
+    /// `claude` — used to reopen a recently-ended dock session in its original
+    /// folder. Ignored unless `run_claude` is set.
     pub fn create<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         pids: &ShellPids,
         cwd: &str,
         run_claude: bool,
+        resume: Option<&str>,
     ) -> Result<TermInfo, String> {
         let cwd = normalize_cwd(cwd)?;
         let shell = detect_shell();
@@ -210,10 +215,24 @@ impl TermManager {
             .master
             .take_writer()
             .map_err(|e| format!("Couldn't write to the terminal: {e}"))?;
+        // Resume only when the id is well-formed AND its conversation still
+        // exists on disk. The id is typed verbatim into a live shell, so the
+        // char guard (Claude's session_ids are UUIDs) closes off injection; the
+        // transcript check means a cleaned-up conversation degrades to a fresh
+        // `claude` instead of a `--resume` that errors in the shell.
+        let resume = resume.filter(|&id| {
+            !id.is_empty()
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && resume_transcript_exists(app, &cwd, id)
+        });
         if run_claude {
+            let line = match resume {
+                Some(id) => format!("claude --resume {id}\r"),
+                None => "claude\r".to_string(),
+            };
             // The console input buffer holds the line until the shell reads it,
             // so writing immediately after spawn is race-free.
-            let _ = writer.write_all(b"claude\r");
+            let _ = writer.write_all(line.as_bytes());
             let _ = writer.flush();
         }
 
@@ -261,7 +280,9 @@ impl TermManager {
         pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
 
         logging::log(&format!(
-            "TERM create id={id} shell={shell} pid={shell_pid} claude={run_claude} cwd={cwd}"
+            "TERM create id={id} shell={shell} pid={shell_pid} claude={run_claude} \
+             resume={} cwd={cwd}",
+            resume.unwrap_or("-")
         ));
         // A fresh terminal is what the user wants to look at: select it, which
         // shows + focuses the viewport beside the panel (and emits the update
@@ -567,6 +588,19 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_id(ts: i64) -> String {
     format!("t{ts}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Does a Claude transcript exist for `session_id` run in `cwd`? Gates the
+/// `--resume` launch in `create`: a vanished conversation falls back to a fresh
+/// `claude`. Resolves `~/.claude/projects` and defers the encoding + scan to the
+/// watcher's resolver (its `encode_cwd` is the tested source of truth). A failed
+/// home-dir lookup reads as "absent", which is the safe degrade.
+fn resume_transcript_exists<R: Runtime>(app: &AppHandle<R>, cwd: &str, session_id: &str) -> bool {
+    let Ok(home) = app.path().home_dir() else {
+        return false;
+    };
+    let projects = home.join(".claude").join("projects");
+    crate::watcher::jsonl_infer::transcript_exists(&projects, session_id, cwd)
 }
 
 /// PowerShell 7 if it's on PATH, else Windows PowerShell — the shells this

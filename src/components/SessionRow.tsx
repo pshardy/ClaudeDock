@@ -28,6 +28,7 @@ import {
   ExternalLink,
   SquareTerminal,
   Terminal,
+  X,
 } from "lucide-react";
 import { ContextMenu } from "radix-ui";
 import type { ComponentType } from "react";
@@ -63,6 +64,11 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
   // Dock-hosted sessions are "focusable" too — the backend routes the same
   // focus_window command to showing their terminal in the viewport.
   const focusable = session.ide != null || session.dock_terminal_id != null;
+  // A recently-ended dock session: its terminal is gone, so clicking reopens a
+  // fresh one in the same folder and resumes the conversation (see `reopen`)
+  // rather than trying to focus a window that no longer exists.
+  const reopenable = ended && session.host === "Dock";
+  const clickable = focusable || reopenable;
   const Icon = hostIcon(session.host);
   const stamp = session.updated_at ?? session.started_at ?? null;
 
@@ -112,9 +118,11 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       : null,
     session.ide
       ? `Click to focus ${session.ide.title}`
-      : session.dock_terminal_id
-        ? "Click to show its dock terminal"
-        : null,
+      : reopenable
+        ? "Click to reopen and resume this session"
+        : session.dock_terminal_id
+          ? "Click to show its dock terminal"
+          : null,
   ]
     .filter(Boolean)
     .join("\n");
@@ -134,6 +142,35 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       });
   };
 
+  const reopen = () => {
+    // Spawn a fresh dock terminal in the ended session's folder, auto-running
+    // `claude --resume <id>` to pick the conversation back up. `term_create`
+    // selects the new terminal, so it becomes the active viewport. Once the
+    // resumed session registers, the watcher drops this tombstone (its id is
+    // live again) and a live row takes its place.
+    const { setFocusError } = useSessions.getState();
+    void invoke("term_create", {
+      cwd: session.cwd,
+      resumeSessionId: session.session_id,
+    })
+      .then(() => setFocusError(null))
+      .catch((err: unknown) => {
+        setFocusError(
+          typeof err === "string" ? err : "Couldn't reopen that terminal.",
+        );
+      });
+  };
+
+  // Ended dock rows reopen+resume; everything else focuses its live window.
+  const activate = reopenable ? reopen : focus;
+
+  const dismiss = () => {
+    // Fire-and-forget: the actor drops the tombstone and re-emits, so the row
+    // disappears on the next sessions-update. The only failure is the actor
+    // being gone (app exiting), where there's nothing left to dismiss.
+    void invoke("dismiss_ended", { sessionId: session.session_id }).catch(() => {});
+  };
+
   const toggleMute = () => {
     // Fire-and-forget: the actor flips the flag and re-emits, so the muted
     // indicator follows from the next `sessions-update`. The only failure is the
@@ -146,15 +183,15 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
 
   const row = (
     <div
-      role={focusable ? "button" : undefined}
-      tabIndex={focusable ? 0 : undefined}
-      onClick={focusable ? focus : undefined}
+      role={clickable ? "button" : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      onClick={clickable ? activate : undefined}
       onKeyDown={
-        focusable
+        clickable
           ? (e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                focus();
+                activate();
               }
             }
           : undefined
@@ -162,7 +199,7 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       title={tooltip}
       className={cn(
         "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
-        focusable
+        clickable
           ? "cursor-pointer hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           : "cursor-default",
         // Muted and ended rows read as dialed-down at a glance.
@@ -175,7 +212,7 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
           <span className="truncate text-sm font-medium text-foreground">
             {session.name?.trim() || basename(session.cwd)}
           </span>
-          {focusable && (
+          {clickable && (
             <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
           )}
         </div>
@@ -242,8 +279,25 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     </div>
   );
 
-  // Tombstones get no context menu (nothing left to mute).
-  if (ended) return row;
+  // Tombstones can't be muted, but they can be dismissed from the list.
+  if (ended) {
+    return (
+      <ContextMenu.Root>
+        <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
+        <ContextMenu.Portal>
+          <ContextMenu.Content className="z-50 min-w-[11rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md">
+            <ContextMenu.Item
+              onSelect={dismiss}
+              className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+              Remove from recently ended
+            </ContextMenu.Item>
+          </ContextMenu.Content>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
+    );
+  }
 
   return (
     <ContextMenu.Root>

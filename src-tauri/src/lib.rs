@@ -156,6 +156,7 @@ pub fn run() {
         // pull the current session list to seed the panel on open.
         .invoke_handler(tauri::generate_handler![
             commands::dev::dev_heartbeat,
+            commands::dismiss_ended::dismiss_ended,
             commands::focus_window::focus_window,
             commands::get_sessions::get_sessions,
             commands::get_usage::get_usage,
