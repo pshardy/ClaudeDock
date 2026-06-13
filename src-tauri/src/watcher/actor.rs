@@ -19,7 +19,7 @@ use crate::logging;
 use crate::state::{SessionRegistry, UsageRegistry};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub type WatcherTx = std::sync::mpsc::Sender<WatcherMsg>;
 
@@ -175,45 +175,49 @@ struct PendingHooks {
     signals: Vec<HookSignal>,
 }
 
-/// Recompute a session's displayed activity, maintaining the VS Code
-/// "awaiting your input" latch. Mutates `f.raw_activity` and `f.awaiting_input`.
+/// Recompute a session's displayed activity, maintaining the "awaiting your
+/// input" latch. Mutates `f.raw_activity` and `f.awaiting_input`.
 ///
-/// Why a latch instead of a pure map: a VS Code (`claude-vscode`) session writes
-/// no `status`, and the extension owns its prompt UX so it suppresses Claude's
-/// `Notification` hook (verified from live hook history) — the signal that means
-/// "blocked on you, raise the toast." VS Code *does* fire the lifecycle/activity
-/// hooks (UserPromptSubmit/Pre+PostToolUse/Stop) so Busy/Idle is now push-driven,
-/// but with `Notification` missing a plain turn-end (`Stop`) is indistinguishable
-/// from "finished, awaiting you." So we synthesize that `Waiting`: it must be
-/// *transient* ("needs you now"), not a permanent label — a finished turn you've
-/// already seen, or one already done when the app started, should read `Idle`. We
-/// flag it only on the real Busy→Idle edge while the IDE window isn't foreground,
-/// and clear it once you look at that window (which also covers clicking the row
-/// to focus it). (An explicit question — AskUserQuestion/ExitPlanMode — is a
-/// *real* `Waiting` via the `PreToolUse` hook or inference, not this latch.)
-fn resolve_display(f: &mut Fused) -> Activity {
+/// Why a latch instead of a pure map: when a turn finishes (`Stop` → Idle) while
+/// you're not looking, we want to surface a *transient* `Waiting` ("finished,
+/// your move") and raise the toast on that edge. Two independent reasons it can't
+/// be a pure map. A VS Code (`claude-vscode`) session writes no `status`, and the
+/// extension suppresses Claude's `Notification` hook, so a plain `Stop` is the
+/// only "done" signal it gives us. And for CLI/dock sessions the *only other*
+/// "done → notify" signal is Claude Code's idle-prompt `Notification`, which it
+/// holds for ~60s — so without this latch a finished CLI/dock turn wouldn't toast
+/// until a minute after you could already see it was done (the very lag this
+/// latch removes). The synthesized `Waiting` stays transient: a finished turn
+/// you've already seen, or one already done when the app started, must read
+/// `Idle`. So we flag it only on the real Busy→Idle edge while the session isn't
+/// attended, and clear it the moment you attend it (focus its IDE window, or
+/// select its dock terminal in the shown viewport) or new work starts. (An
+/// explicit question — AskUserQuestion/ExitPlanMode — is a *real* `Waiting` via
+/// the `PreToolUse` hook or inference, not this latch.)
+fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
     let raw = fuse(f);
     let prev_raw = std::mem::replace(&mut f.raw_activity, raw.clone());
 
-    // Only IDE-hosted, status-less sessions (VS Code) use the latch. CLI/Rider
-    // (have `status` + a real Notification hook) and Desktop/SDK (no focusable
-    // window) display the raw activity unchanged.
-    let ide_jsonl = f.snap.ide.is_some() && f.snap.status_raw.is_none();
-    let foreground = ide_jsonl
-        && f.snap
-            .ide
-            .as_ref()
-            .map(|w| crate::win::is_foreground(w.hwnd))
-            .unwrap_or(false);
+    // Which sessions get the done-edge latch: anything with a status stream
+    // (CLI, dock) or a resolved window (VS Code, Rider). Desktop/SDK have neither,
+    // so they pass raw activity through. Read ide/dock from the `Fused` fields,
+    // NOT `snap`: the poll path replaces `snap` wholesale and calls this *before*
+    // `stamp()` restores ide/dock onto it, so `snap.ide`/`snap.dock_terminal_id`
+    // are transiently `None` here every cycle. `status_raw` rides the poll snap so
+    // it's safe to read from `snap`.
+    let should_latch =
+        f.snap.status_raw.is_some() || f.ide.is_some() || f.dock_terminal_id.is_some();
+    let attended = should_latch && session_attended(app, f);
 
     // The latch may only arm on a *hook*-sourced Idle (the Stop hook): a
-    // transcript-inferred Idle is too noisy to trust as "the turn finished".
+    // transcript- or status-inferred Idle is too noisy to trust as "the turn
+    // finished" (it flaps to Idle mid-turn, e.g. right after UserPromptSubmit).
     let idle_from_hook = matches!(f.hook_activity, Some(Activity::Idle));
     let (latch, display) = update_latch(
         &prev_raw,
         &raw,
-        ide_jsonl,
-        foreground,
+        should_latch,
+        attended,
         idle_from_hook,
         f.awaiting_input,
     );
@@ -221,19 +225,42 @@ fn resolve_display(f: &mut Fused) -> Activity {
     display
 }
 
+/// Whether the user is currently looking at `f`'s session — so a finished turn
+/// shouldn't flag for attention (and a flagged one should clear). Dock sessions:
+/// their terminal is selected in the shown viewport. Windowed sessions (VS
+/// Code/Rider): the IDE window is foreground. A bare CLI session (no window we
+/// track) is never attendable, so it always flags on finish. Reads the cached
+/// `Fused` fields, which are populated in both the poll and hook paths (unlike
+/// `snap`, see `resolve_display`).
+fn session_attended<R: Runtime>(app: &AppHandle<R>, f: &Fused) -> bool {
+    if let Some(tid) = &f.dock_terminal_id {
+        return app
+            .try_state::<crate::term::TermManager>()
+            .map(|mgr| mgr.is_attended(app, tid))
+            .unwrap_or(false);
+    }
+    if let Some(w) = &f.ide {
+        return crate::win::is_foreground(w.hwnd);
+    }
+    false
+}
+
 /// Pure latch transition — the testable core of `resolve_display`. Returns the
-/// new latch value and the activity to display. `idle_from_hook` is true only
-/// when the current Idle came from the Stop hook; the latch arms on the Busy→Idle
-/// edge only then, since a transcript-inferred Idle can be a mid-turn pause.
+/// new latch value and the activity to display. `should_latch` gates the whole
+/// mechanism (Desktop/SDK pass raw through). `attended` is whether you're already
+/// looking at the session (IDE foreground / dock terminal selected). `idle_from_hook`
+/// is true only when the current Idle came from the Stop hook; the latch arms on
+/// the Busy→Idle edge only then, since a transcript/status Idle can be a mid-turn
+/// pause.
 fn update_latch(
     prev_raw: &Activity,
     raw: &Activity,
-    ide_jsonl: bool,
-    foreground: bool,
+    should_latch: bool,
+    attended: bool,
     idle_from_hook: bool,
     latch: bool,
 ) -> (bool, Activity) {
-    if !ide_jsonl {
+    if !should_latch {
         return (false, raw.clone());
     }
     let new_latch = if *raw == Activity::Busy {
@@ -242,9 +269,9 @@ fn update_latch(
     } else if *raw == Activity::Idle && *prev_raw == Activity::Busy && idle_from_hook {
         // Turn just finished *per the Stop hook* (the reliable turn-end signal):
         // flag for attention unless you're already looking.
-        !foreground
-    } else if latch && foreground {
-        // Still flagged, but you've now looked at the window — acknowledged.
+        !attended
+    } else if latch && attended {
+        // Still flagged, but you've now attended the session — acknowledged.
         false
     } else {
         latch
@@ -537,7 +564,7 @@ fn apply_poll<R: Runtime>(
                 // so a quiet AGENT_STALE_MS means done or abandoned).
                 f.agents
                     .retain(|_, ts| now.saturating_sub(*ts) <= AGENT_STALE_MS);
-                let after = resolve_display(f);
+                let after = resolve_display(app, f);
                 if before != after {
                     // The poll timestamp is the real state-change instant for
                     // CLI sessions (`updatedAt`); fall back to now.
@@ -610,7 +637,7 @@ fn apply_poll<R: Runtime>(
                     }
                     f.status_ts = Some(stat.ts);
                 }
-                let display = resolve_display(&mut f);
+                let display = resolve_display(app, &mut f);
                 if display != Activity::Unknown {
                     // Best-known instant the state was entered: freshest signal.
                     f.activity_since = match (f.hook_ts, f.poll_ts) {
@@ -746,7 +773,7 @@ fn apply_hook<R: Runtime>(
             let before = f.snap.activity.clone();
             f.hook_activity = None;
             f.hook_ts = None;
-            let after = resolve_display(f);
+            let after = resolve_display(app, f);
             if before != after {
                 f.activity_since = Some(sig.ts);
             }
@@ -779,7 +806,7 @@ fn apply_hook<R: Runtime>(
             if let Some(activity) = activity {
                 f.hook_activity = Some(activity);
                 f.hook_ts = Some(sig.ts);
-                after = resolve_display(f);
+                after = resolve_display(app, f);
             }
             if before != after {
                 f.activity_since = Some(sig.ts);
@@ -1099,20 +1126,22 @@ mod tests {
         assert_eq!(got, Activity::Waiting);
     }
 
-    // The VS Code latch: update_latch(prev_raw, raw, ide_jsonl, foreground,
-    // idle_from_hook, latch).
+    // The done-edge latch: update_latch(prev_raw, raw, should_latch, attended,
+    // idle_from_hook, latch). Host-agnostic — VS Code, CLI, and dock all latch
+    // (should_latch=true); only Desktop/SDK pass raw through (should_latch=false).
     #[test]
-    fn latch_non_ide_sessions_display_raw_unchanged() {
+    fn latch_non_latching_sessions_display_raw_unchanged() {
         use Activity::*;
-        // CLI/Rider/Desktop (ide_jsonl=false): never latched, raw passes through.
+        // Desktop/SDK (should_latch=false): never latched, raw passes through.
         assert_eq!(update_latch(&Busy, &Idle, false, false, false, false), (false, Idle));
         assert_eq!(update_latch(&Busy, &Idle, false, false, false, true), (false, Idle));
     }
 
     #[test]
-    fn latch_arms_on_finish_edge_when_not_foreground() {
+    fn latch_arms_on_finish_edge_when_not_attended() {
         use Activity::*;
-        // Busy→Idle via the Stop hook while you're NOT looking → Waiting (toast edge).
+        // Busy→Idle via the Stop hook while you're NOT looking → Waiting (toast
+        // edge). Same for any latching host: VS Code, CLI, dock.
         assert_eq!(update_latch(&Busy, &Idle, true, false, true, false), (true, Waiting));
     }
 
