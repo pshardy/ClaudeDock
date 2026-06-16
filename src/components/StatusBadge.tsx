@@ -17,6 +17,9 @@ interface BadgeStyle {
 const STYLES: Record<Activity, BadgeStyle> = {
   waiting: { label: "Waiting", dot: "bg-amber-400", text: "text-amber-300", pulse: true },
   busy: { label: "Working", dot: "bg-emerald-400", text: "text-emerald-300", pulse: true },
+  // A background task is still running — sky-blue, gently pulsing: live (not done)
+  // but typeable. Distinct from Working (green) and Idle (grey).
+  background: { label: "Background", dot: "bg-sky-400", text: "text-sky-300", pulse: true },
   idle: { label: "Idle", dot: "bg-slate-400", text: "text-muted-foreground", pulse: false },
   unknown: { label: "Unknown", dot: "bg-slate-600", text: "text-muted-foreground", pulse: false },
 };

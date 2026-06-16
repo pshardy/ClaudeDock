@@ -5,7 +5,10 @@
 // serde uses the field names verbatim (snake_case) for the snapshot, and
 // lowercases the Activity variants.
 
-export type Activity = "busy" | "idle" | "waiting" | "unknown";
+// "background" = the turn ended but a background task the agent launched is still
+// running; it'll be re-invoked when the task finishes. Distinct from "idle" so the
+// row reads "still working, you can type" rather than "done" — and it never toasts.
+export type Activity = "busy" | "idle" | "waiting" | "unknown" | "background";
 
 /** The IDE window hosting a session, resolved once at discovery (Phase 1d).
  *  `null` for CLI/Desktop/SDK sessions or when no window could be resolved. */

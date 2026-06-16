@@ -84,6 +84,12 @@ pub struct HookSignal {
     /// tool calls never carry one (verified against live hook history), so
     /// presence is the subagent discriminator.
     pub agent_id: Option<String>,
+    /// Did this session leave a background task running? Computed by the ipc layer
+    /// from the hook's `transcript_path`, but only for the `Stop` event (turn-end
+    /// is the only edge that matters) — `None` for every other event, which leaves
+    /// the actor's stored flag untouched. Lets the toast be suppressed at the exact
+    /// turn-end instant instead of waiting for the next poll to notice.
+    pub bg_outstanding: Option<bool>,
 }
 
 /// Model + context readings one session's status line reported.
@@ -125,6 +131,11 @@ struct Fused {
     /// acknowledge — the IDE window becomes foreground (incl. clicking the row to
     /// focus it) — or when new work starts. Always false for other session kinds.
     awaiting_input: bool,
+    /// Background task still running for this session? Fed by the poll snapshot
+    /// every cycle and refreshed at the `Stop` hook (closing the gap before the
+    /// next poll). `resolve_display` reads it to turn a turn-end into `Background`
+    /// instead of `Idle`/`Waiting`, suppressing the "done — your move" toast.
+    bg_outstanding: bool,
     /// Hook-fed content (see the `SessionSnapshot` fields of the same names).
     /// Actor-owned like `ide`/`muted`: re-stamped onto each refreshed snapshot.
     current_task: Option<String>,
@@ -222,7 +233,32 @@ fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
         f.awaiting_input,
     );
     f.awaiting_input = latch;
+
+    let display = bg_overlay(display, f.bg_outstanding, f.waiting_message.is_some());
+    if display == Activity::Background {
+        // A turn-end with background work outstanding is "still running, you can
+        // type", not "needs you" — it must never hold the attention latch.
+        f.awaiting_input = false;
+    }
     display
+}
+
+/// Fold the background-task overlay onto a freshly-resolved display state. A turn
+/// that ended while a background task is still running isn't "done — your move",
+/// so it must neither toast nor latch: a plain finish (`Idle`) and the synthetic
+/// done-latch / idle-nag `Waiting` both become `Background`. The one `Waiting`
+/// that survives is a *real* attention request — a question / permission / plan,
+/// which carries a `has_ask` (`waiting_message`): you genuinely are needed even
+/// mid-background-work, so it stays `Waiting` and notifies. Everything else
+/// (`Busy`, `Unknown`, no outstanding task) passes through untouched.
+fn bg_overlay(display: Activity, bg_outstanding: bool, has_ask: bool) -> Activity {
+    if bg_outstanding
+        && (display == Activity::Idle || (display == Activity::Waiting && !has_ask))
+    {
+        Activity::Background
+    } else {
+        display
+    }
 }
 
 /// Whether the user is currently looking at `f`'s session — so a finished turn
@@ -536,6 +572,7 @@ fn apply_poll<R: Runtime>(
         seen.insert(id.clone());
         let poll_activity = snap.activity.clone();
         let poll_ts = snap.updated_at;
+        let poll_bg = snap.bg_outstanding;
 
         match st.sessions.get_mut(&id) {
             Some(f) => {
@@ -557,6 +594,7 @@ fn apply_poll<R: Runtime>(
                 f.snap = snap; // refresh all poll-derived fields
                 f.poll_activity = poll_activity;
                 f.poll_ts = poll_ts;
+                f.bg_outstanding = poll_bg;
                 if pid_changed {
                     log_resolve(f);
                 }
@@ -604,6 +642,7 @@ fn apply_poll<R: Runtime>(
                     // there's no Busy→Idle edge here, so the latch stays clear.
                     raw_activity: Activity::Unknown,
                     awaiting_input: false,
+                    bg_outstanding: poll_bg,
                     current_task: None,
                     waiting_message: None,
                     last_reply: None,
@@ -623,6 +662,9 @@ fn apply_poll<R: Runtime>(
                         {
                             f.hook_activity = Some(act);
                             f.hook_ts = Some(sig.ts);
+                        }
+                        if let Some(bg) = sig.bg_outstanding {
+                            f.bg_outstanding = bg;
                         }
                         apply_hook_content(&mut f, &sig.event, sig.detail, sig.agent_id, sig.ts);
                     }
@@ -799,6 +841,12 @@ fn apply_hook<R: Runtime>(
     let mut should_emit = false;
     match st.sessions.get_mut(&sig.session_id) {
         Some(f) => {
+            // Refresh the background flag at the turn-end instant (the ipc layer
+            // sets it only for `Stop`), so the latch/notify decision just below
+            // sees the truth without waiting for the next poll.
+            if let Some(bg) = sig.bg_outstanding {
+                f.bg_outstanding = bg;
+            }
             let mut changed =
                 apply_hook_content(f, &sig.event, sig.detail, sig.agent_id, sig.ts);
             let before = f.snap.activity.clone();
@@ -1185,6 +1233,29 @@ mod tests {
         assert_eq!(update_latch(&Idle, &Busy, true, false, false, true), (false, Busy));
     }
 
+    // The background overlay: bg_overlay(display, bg_outstanding, has_ask).
+    #[test]
+    fn bg_overlay_only_rewrites_turn_end_states_when_a_task_runs() {
+        use Activity::*;
+        // No outstanding task → everything passes through untouched.
+        assert_eq!(bg_overlay(Idle, false, false), Idle);
+        assert_eq!(bg_overlay(Waiting, false, false), Waiting);
+        assert_eq!(bg_overlay(Busy, false, false), Busy);
+
+        // Outstanding task: a plain finish and the synthetic/idle-nag Waiting
+        // (no real ask) both fold into Background — no toast, no latch.
+        assert_eq!(bg_overlay(Idle, true, false), Background);
+        assert_eq!(bg_overlay(Waiting, true, false), Background);
+
+        // A *real* attention request (carries a waiting_message) stays Waiting
+        // and still notifies, even with background work outstanding.
+        assert_eq!(bg_overlay(Waiting, true, true), Waiting);
+
+        // Active work and unknown are never background — only turn-end states are.
+        assert_eq!(bg_overlay(Busy, true, false), Busy);
+        assert_eq!(bg_overlay(Unknown, true, false), Unknown);
+    }
+
     // The usage emit gate: `UsageState::same_readings` ignores the timestamp.
     fn usage(five: Option<(f64, Option<i64>)>, week: Option<(f64, Option<i64>)>, ts: i64) -> UsageState {
         let win = |w: Option<(f64, Option<i64>)>| {
@@ -1309,6 +1380,7 @@ mod tests {
                 name: None,
                 activity: Activity::Unknown,
                 status_raw: None,
+                bg_outstanding: false,
                 updated_at: None,
                 version: None,
                 kind: None,
@@ -1336,6 +1408,7 @@ mod tests {
             muted: false,
             raw_activity: Activity::Unknown,
             awaiting_input: false,
+            bg_outstanding: false,
             current_task: None,
             waiting_message: None,
             last_reply: None,

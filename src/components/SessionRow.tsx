@@ -77,7 +77,7 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     ? (session.last_reply ?? session.current_task)
     : session.activity === "waiting"
       ? (session.waiting_message ?? session.last_reply ?? session.current_task)
-      : session.activity === "busy"
+      : session.activity === "busy" || session.activity === "background"
         ? session.current_task
         : (session.last_reply ?? session.current_task);
 
@@ -86,7 +86,9 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
   // on the badge (or the "ended" tag), so a "waiting" here never sits next to a
   // "Waiting" badge. Ended rows carry their own "ended Xm ago" in the badge slot.
   const timeLabel =
-    (session.activity === "waiting" || session.activity === "busy") &&
+    (session.activity === "waiting" ||
+      session.activity === "busy" ||
+      session.activity === "background") &&
     session.activity_since != null
       ? duration(session.activity_since, now)
       : stamp != null

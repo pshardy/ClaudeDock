@@ -33,6 +33,14 @@ pub enum Activity {
     /// notification dispatcher (Phase 2) keys off — and the only activity that
     /// IDE-hosted sessions, which never write `status`, can reach.
     Waiting,
+    /// The turn ended (would otherwise be `Idle`) but a background task the agent
+    /// launched is still running — Claude will be re-invoked when it finishes, so
+    /// this is "still working, but you can type", NOT "done, your move". Never
+    /// raises a toast (it isn't `Waiting`); a *real* attention request raised while
+    /// background work runs still surfaces as `Waiting` and notifies. Derived from
+    /// the transcript (outstanding `backgroundTaskId` launches vs. terminal
+    /// `<task-notification>`s), not from any `status` field or hook event directly.
+    Background,
     Unknown,
 }
 
@@ -89,6 +97,13 @@ pub struct SessionSnapshot {
     pub name: Option<String>,
     pub activity: Activity,
     pub status_raw: Option<String>,
+    /// Poll-derived: does this session have a background task still running
+    /// (launched, not yet completed/failed/killed per the transcript)? An internal
+    /// carrier from the poll thread to the actor — the actor folds it into the
+    /// displayed `activity` (`Idle` → `Background`), so the frontend reads it off
+    /// `activity` and never needs this field. `#[serde(skip)]` keeps it off the wire.
+    #[serde(skip)]
+    pub bg_outstanding: bool,
     pub updated_at: Option<i64>,
     pub version: Option<String>,
     pub kind: Option<String>,
@@ -191,6 +206,9 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         activity,
         name: raw.name,
         status_raw: raw.status,
+        // Filled in by the poll loop after this (needs the transcript); the bare
+        // session file never carries it.
+        bg_outstanding: false,
         updated_at: raw.updated_at,
         version: raw.version,
         kind: raw.kind,
@@ -340,13 +358,26 @@ pub fn start<R: Runtime>(
                 let mut snap = to_snapshot(record);
                 // No `status` in the file (IDE-hosted etc.) → try transcript
                 // inference. This rides the poll activity+timestamp slot, so the
-                // actor fuses it exactly like a CLI session's `status`.
+                // actor fuses it exactly like a CLI session's `status`. The same
+                // read also reports whether a background task is still running.
                 if snap.status_raw.is_none() {
-                    if let Some((activity, ts)) =
-                        inferencer.infer(&snap.session_id, &snap.cwd)
+                    if let Some((activity, bg, ts)) =
+                        inferencer.analyze(&snap.session_id, &snap.cwd)
                     {
                         snap.activity = activity;
                         snap.updated_at = Some(ts);
+                        snap.bg_outstanding = bg;
+                    }
+                } else if snap.activity == Activity::Idle {
+                    // Status-bearing session (CLI/dock) that just went idle: the
+                    // `status` field can't tell "done" from "waiting on a background
+                    // task". Check the transcript only now — an idle session's
+                    // transcript stops changing, so this is one mtime-cached stat,
+                    // not the global tailing the design forbids for busy sessions.
+                    if let Some((_, bg, _)) =
+                        inferencer.analyze(&snap.session_id, &snap.cwd)
+                    {
+                        snap.bg_outstanding = bg;
                     }
                 }
                 alive.push(snap);
@@ -407,6 +438,7 @@ mod tests {
             name: None,
             activity: Activity::Idle,
             status_raw: None,
+            bg_outstanding: false,
             updated_at,
             version: None,
             kind: None,

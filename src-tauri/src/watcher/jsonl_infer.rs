@@ -50,8 +50,10 @@ pub struct Inferencer {
     projects_dir: PathBuf,
     /// session_id -> resolved transcript path (stable for a session's life).
     paths: HashMap<String, PathBuf>,
-    /// session_id -> (mtime_ms, activity) from the last read, to skip re-reads.
-    cache: HashMap<String, (i64, Activity)>,
+    /// session_id -> (mtime_ms, activity, bg_outstanding) from the last read, to
+    /// skip re-reads. `bg_outstanding` rides the same cache slot so the poll
+    /// loop's idle-session background check costs one stat on an unchanged file.
+    cache: HashMap<String, (i64, Activity, bool)>,
     /// session_id -> when we last ran the full project-dir scan for it, to
     /// throttle re-scans of sessions the fast path can't resolve.
     last_scan: HashMap<String, Instant>,
@@ -67,24 +69,27 @@ impl Inferencer {
         }
     }
 
-    /// Infer `(activity, mtime_ms)` for a session from its transcript, or `None`
-    /// if there's no transcript yet or no assistant record in the tail. `cwd`
+    /// Analyze a session's transcript: `(activity, bg_outstanding, mtime_ms)`, or
+    /// `None` if there's no transcript yet or no decisive record in the tail. `cwd`
     /// seeds the fast-path directory guess; `session_id` is the file stem and the
     /// unique key for the robust fallback scan. The returned `mtime_ms` is used as
     /// the activity's timestamp so it fuses against hook timestamps correctly.
-    pub fn infer(&mut self, session_id: &str, cwd: &str) -> Option<(Activity, i64)> {
+    /// `bg_outstanding` is true when the tail shows a background task launched but
+    /// not yet finished — the poll loop turns an otherwise-`Idle` session into
+    /// `Background` from this.
+    pub fn analyze(&mut self, session_id: &str, cwd: &str) -> Option<(Activity, bool, i64)> {
         let path = self.resolve(session_id, cwd)?;
         let mtime = mtime_ms(&path)?;
         // Unchanged since we last looked → reuse the cached classification.
-        if let Some((cached_mtime, act)) = self.cache.get(session_id) {
+        if let Some((cached_mtime, act, bg)) = self.cache.get(session_id) {
             if *cached_mtime == mtime {
-                return Some((act.clone(), mtime));
+                return Some((act.clone(), *bg, mtime));
             }
         }
-        let activity = read_tail_activity(&path)?;
+        let (activity, bg) = read_tail(&path)?;
         self.cache
-            .insert(session_id.to_string(), (mtime, activity.clone()));
-        Some((activity, mtime))
+            .insert(session_id.to_string(), (mtime, activity.clone(), bg));
+        Some((activity, bg, mtime))
     }
 
     /// Drop cached state for sessions no longer present, so the maps don't grow
@@ -171,7 +176,96 @@ fn mtime_ms(path: &Path) -> Option<i64> {
     Some(dur.as_millis() as i64)
 }
 
-/// Read the file tail and classify from the last *meaningful* record. We scan
+/// Read the file tail as text, with the partial leading line (left over from a
+/// mid-file seek) already dropped. Returns `None` only on I/O error. Reads bytes
+/// (not `read_to_string`): a tail offset can split a multi-byte UTF-8 char, which
+/// `read_to_string` rejects; `from_utf8_lossy` tolerates it, and the partial
+/// leading line is discarded anyway.
+fn read_tail_text(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if start == 0 {
+        return Some(text);
+    }
+    // Started mid-file → the first line is a partial record; drop it.
+    match text.find('\n') {
+        Some(i) => Some(text[i + 1..].to_string()),
+        None => Some(String::new()),
+    }
+}
+
+/// Read the tail and return `(activity, bg_outstanding)` — the displayed-state
+/// classification plus whether a background task is still running. `None` only
+/// when the tail holds no decisive activity record (honestly Unknown — never a
+/// guess); the background bit is meaningless without an activity, so it rides
+/// the same `Option`.
+fn read_tail(path: &Path) -> Option<(Activity, bool)> {
+    let text = read_tail_text(path)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let bg = scan_outstanding_bg(&lines);
+    let activity = classify_activity(&lines)?;
+    Some((activity, bg))
+}
+
+/// True iff the tail shows at least one background task that was launched but has
+/// not yet finished. A launch is a tool_result carrying `backgroundTaskId`; a
+/// finish is a `<task-notification>` for that id with a *terminal* status
+/// (`completed`/`failed`/`killed`). A `running` notification is interim output,
+/// NOT a finish, so it must not clear the task. Bounded by the tail window: a
+/// launch that scrolled out of view is simply not counted, which fails safe — we
+/// under-report (a stray toast at worst), never wrongly suppress a real "done".
+fn scan_outstanding_bg(lines: &[&str]) -> bool {
+    use std::collections::HashSet;
+    let mut launched: HashSet<&str> = HashSet::new();
+    let mut finished: HashSet<&str> = HashSet::new();
+    for line in lines {
+        if let Some(id) = between(line, "\"backgroundTaskId\":\"", "\"") {
+            launched.insert(id);
+        }
+        // Each notification record carries one task-id and one status.
+        if line.contains("task-notification") {
+            if let (Some(id), Some(status)) = (
+                between(line, "<task-id>", "</task-id>"),
+                between(line, "<status>", "</status>"),
+            ) {
+                if matches!(status, "completed" | "failed" | "killed") {
+                    finished.insert(id);
+                }
+            }
+        }
+    }
+    launched.iter().any(|id| !finished.contains(id))
+}
+
+/// The substring of `s` between the first `start` marker and the next `end`
+/// after it, or `None` if either is absent. Used for the cheap id/status pulls
+/// above — the markers are unambiguous and the values (task ids, statuses) hold
+/// no `"`/`<`, so this is reliable without pulling in a regex dependency.
+fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = s.find(start)? + start.len();
+    let rest = &s[from..];
+    let to = rest.find(end)?;
+    Some(&rest[..to])
+}
+
+/// Whether a session has a background task still running, read straight from its
+/// transcript at `path`. Stateless sibling of `Inferencer::analyze` for the hook
+/// path: the `Stop` hook carries `transcript_path`, so the ipc layer can decide
+/// at the exact turn-end instant (no wait for the next poll) whether the
+/// finishing turn left a background task behind. `false` on any I/O error.
+pub(crate) fn outstanding_background(path: &Path) -> bool {
+    match read_tail_text(path) {
+        Some(text) => scan_outstanding_bg(&text.lines().collect::<Vec<_>>()),
+        None => false,
+    }
+}
+
+/// Classify the displayed activity from the last *meaningful* record. We scan
 /// backwards past records that assert nothing (metadata: last-prompt, ai-title,
 /// mode, attachments, ...) and decide on the first one that does:
 ///   - `assistant` → Busy if it has a `tool_use` block (Waiting if that tool
@@ -190,24 +284,7 @@ fn mtime_ms(path: &Path) -> Option<i64> {
 ///     makes "Working" appear within a poll cycle instead of lagging.
 /// Returns `None` (honestly Unknown — never a guess) if nothing decisive is in
 /// the tail.
-fn read_tail_activity(path: &Path) -> Option<Activity> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    // Read bytes (not read_to_string): a tail offset can split a multi-byte UTF-8
-    // char, which read_to_string rejects. from_utf8_lossy tolerates it, and the
-    // partial leading line is dropped below anyway.
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-
-    let mut lines: Vec<&str> = text.lines().collect();
-    // If we started mid-file the first line is a partial record — discard it.
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-
+fn classify_activity(lines: &[&str]) -> Option<Activity> {
     let mut trailing_user = false;
     for line in lines.iter().rev() {
         let line = line.trim();
@@ -314,6 +391,12 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// The activity half of `read_tail`, for the classification tests below
+    /// (which predate the background bit and only care about the state).
+    fn act(path: &Path) -> Option<Activity> {
+        read_tail(path).map(|(a, _)| a)
+    }
+
     #[test]
     fn encode_cwd_matches_claude_layout() {
         assert_eq!(encode_cwd(r"d:\Dev\My Projects\WebApp"), "d--Dev-My-Projects-WebApp");
@@ -376,13 +459,13 @@ mod tests {
         writeln!(f, r#"{{"type":"last-prompt"}}"#).unwrap();
         writeln!(f, r#"{{"type":"ai-title"}}"#).unwrap();
         f.flush().unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Idle));
+        assert_eq!(act(&path), Some(Activity::Idle));
 
         // Append a fresh tool_use turn → now Busy.
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"tool_use","content":[]}}}}"#).unwrap();
         f.flush().unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -400,7 +483,7 @@ mod tests {
         writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[]}}}}"#).unwrap();
         writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text"}}]}}}}"#).unwrap();
         f.flush().unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -418,13 +501,13 @@ mod tests {
         let answer = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}"#;
 
         std::fs::write(&path, format!("{ask}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Waiting));
+        assert_eq!(act(&path), Some(Activity::Waiting));
 
         std::fs::write(&path, format!("{bash}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
 
         std::fs::write(&path, format!("{ask}\n{answer}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -442,22 +525,22 @@ mod tests {
         // end_turn stamped on a tool_use block → still Busy (work in progress).
         let tool = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#;
         std::fs::write(&path, format!("{tool}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
 
         // end_turn stamped on a blocking tool → Waiting.
         let ask = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}"#;
         std::fs::write(&path, format!("{ask}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Waiting));
+        assert_eq!(act(&path), Some(Activity::Waiting));
 
         // A tool-less end_turn record (pure text) is genuinely Idle.
         let text = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#;
         std::fs::write(&path, format!("{text}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Idle));
+        assert_eq!(act(&path), Some(Activity::Idle));
 
         // A tool-less record mid-message (stop_reason tool_use) → Busy (more coming).
         let midtext = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":"let me check"}]}}"#;
         std::fs::write(&path, format!("{midtext}\n")).unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -481,14 +564,85 @@ mod tests {
         writeln!(f, r#"{{"type":"queue-operation"}}"#).unwrap();
         writeln!(f, r#"{{"type":"file-history-snapshot"}}"#).unwrap();
         f.flush().unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Idle));
+        assert_eq!(act(&path), Some(Activity::Idle));
 
         // Once Claude starts answering post-compact, its assistant record is
         // newest → Busy again.
         let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"tool_use","content":[]}}}}"#).unwrap();
         f.flush().unwrap();
-        assert_eq!(read_tail_activity(&path), Some(Activity::Busy));
+        assert_eq!(act(&path), Some(Activity::Busy));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launch→finish matching, on the real record shapes: a `tool_result`
+    /// carrying `backgroundTaskId`, and a `<task-notification>` whose `<status>`
+    /// is terminal. A `running` notification is interim output and must NOT clear
+    /// the task; an unmatched launch stays outstanding.
+    #[test]
+    fn scan_outstanding_bg_matches_launch_to_terminal_status() {
+        let launch = |id: &str| {
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","content":"Command running in background with ID: {id}."}}]}},"toolUseResult":{{"backgroundTaskId":"{id}"}}}}"#
+            )
+        };
+        let notify = |id: &str, status: &str| {
+            format!(
+                r#"{{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>{id}</task-id>\n<status>{status}</status>\n</task-notification>"}}"#
+            )
+        };
+
+        // Launched, no notification yet → outstanding.
+        let lines = vec![launch("bru9t4nm2")];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert!(scan_outstanding_bg(&refs));
+
+        // A `running` (interim) notification does not finish it.
+        let lines = vec![launch("bru9t4nm2"), notify("bru9t4nm2", "running")];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert!(scan_outstanding_bg(&refs));
+
+        // Each terminal status clears its task.
+        for status in ["completed", "failed", "killed"] {
+            let lines = vec![launch("bru9t4nm2"), notify("bru9t4nm2", status)];
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            assert!(!scan_outstanding_bg(&refs), "{status} should finish the task");
+        }
+
+        // One of two launches still running → outstanding.
+        let lines = vec![
+            launch("aaa"),
+            launch("bbb"),
+            notify("aaa", "completed"),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert!(scan_outstanding_bg(&refs));
+
+        // No background tasks at all.
+        assert!(!scan_outstanding_bg(&["{\"type\":\"assistant\"}"]));
+    }
+
+    /// End-to-end through `read_tail`: a finished turn (`end_turn` text) that left
+    /// a background task running classifies Idle *and* reports bg outstanding —
+    /// the pair the actor turns into `Background`. Once the task completes, bg
+    /// clears and the turn reads as a plain finish.
+    #[test]
+    fn read_tail_pairs_idle_with_outstanding_background() {
+        let dir = std::env::temp_dir().join(format!("cd-jsonl-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+
+        let launch = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"running"}]},"toolUseResult":{"backgroundTaskId":"bz1"}}"#;
+        let done_turn = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"kicked it off"}]}}"#;
+        let finish = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>bz1</task-id>\n<status>completed</status>\n</task-notification>"}"#;
+
+        std::fs::write(&path, format!("{launch}\n{done_turn}\n")).unwrap();
+        assert_eq!(read_tail(&path), Some((Activity::Idle, true)));
+
+        // Task finished: still an idle turn, but no longer outstanding.
+        std::fs::write(&path, format!("{launch}\n{done_turn}\n{finish}\n")).unwrap();
+        assert_eq!(read_tail(&path), Some((Activity::Idle, false)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

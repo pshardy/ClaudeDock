@@ -18,8 +18,11 @@ import type { Activity, Session } from "@/types";
 const PRIORITY: Record<Activity, number> = {
   waiting: 0,
   busy: 1,
-  idle: 2,
-  unknown: 3,
+  // Still doing work (a background task), just not blocking on you — sorts below
+  // active work but above idle/done.
+  background: 2,
+  idle: 3,
+  unknown: 4,
 };
 
 function sortSessions(sessions: Session[]): Session[] {

@@ -153,6 +153,22 @@ pub(crate) fn process_event_line<R: Runtime>(
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
                 let detail = signal_detail(&event, tool_name.as_deref());
+                // Turn-end only: did this stop leave a background task running? The
+                // Stop hook carries `transcript_path`, so we answer at the exact
+                // turn-end instant and let the actor show `Background` (and stay
+                // silent) instead of the latch's "done — your move" toast. Every
+                // other event leaves the actor's stored flag untouched (`None`).
+                let bg_outstanding = (event.event == "Stop").then(|| {
+                    event
+                        .transcript_path
+                        .as_deref()
+                        .map(|p| {
+                            crate::watcher::jsonl_infer::outstanding_background(
+                                std::path::Path::new(p),
+                            )
+                        })
+                        .unwrap_or(false)
+                });
                 let _ = hook_tx.send(WatcherMsg::Hook(HookSignal {
                     session_id,
                     event: event.event.clone(),
@@ -160,6 +176,7 @@ pub(crate) fn process_event_line<R: Runtime>(
                     tool_name,
                     detail,
                     agent_id,
+                    bg_outstanding,
                 }));
             }
         }
