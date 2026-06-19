@@ -2,10 +2,26 @@
 // injected (rather than calling Date.now internally) so they stay trivially
 // testable and deterministic.
 
+import type { Session } from "@/types";
+
 /** Last path segment of a Windows or POSIX path — the project folder name. */
 export function basename(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : path;
+}
+
+/** The name shown for a session (and the dock terminal hosting it): a manual
+ *  rename wins, then the conversation's auto title, then the session-file name,
+ *  then the folder. Mirrors the backend precedence the toast uses. */
+export function sessionName(
+  s: Pick<Session, "custom_name" | "ai_title" | "name" | "cwd">,
+): string {
+  return (
+    s.custom_name?.trim() ||
+    s.ai_title?.trim() ||
+    s.name?.trim() ||
+    basename(s.cwd)
+  );
 }
 
 /** "parent/leaf" — a compact two-segment tail for secondary text. */

@@ -165,6 +165,7 @@ pub fn run() {
             commands::hooks::skip_hook_consent,
             commands::set_muted::set_session_muted,
             commands::set_pin_mode::set_pin_mode,
+            commands::set_session_name::set_session_name,
             commands::term::term_create,
             commands::term::term_drag_create,
             commands::term::term_close,

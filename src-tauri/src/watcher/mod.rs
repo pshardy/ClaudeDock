@@ -95,6 +95,17 @@ pub struct SessionSnapshot {
     pub cwd: String,
     pub host: String,
     pub name: Option<String>,
+    /// The conversation's auto-generated title — the latest `aiTitle` from the
+    /// session's transcript — or `None` before Claude Code produces one. Poll-
+    /// derived (read throttled by the inferencer) and refreshed on the snapshot
+    /// each cycle like `cwd`/`name`, so it isn't actor-owned and needs no re-stamp.
+    pub ai_title: Option<String>,
+    /// User-set name override (right-click a session → Rename). Wins over
+    /// `ai_title`/`name` in the displayed name. Actor-owned and in-memory like
+    /// `muted`: the poll layer always emits `None` and the actor re-stamps the
+    /// real value, so a poll refresh can't clobber it. Lasts the session's
+    /// lifetime, not across app restarts.
+    pub custom_name: Option<String>,
     pub activity: Activity,
     pub status_raw: Option<String>,
     /// Poll-derived: does this session have a background task still running
@@ -205,6 +216,10 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         host,
         activity,
         name: raw.name,
+        // Filled in by the poll loop (needs the transcript); the bare session
+        // file never carries it. `custom_name` is actor-owned (re-stamped).
+        ai_title: None,
+        custom_name: None,
         status_raw: raw.status,
         // Filled in by the poll loop after this (needs the transcript); the bare
         // session file never carries it.
@@ -380,6 +395,10 @@ pub fn start<R: Runtime>(
                         snap.bg_outstanding = bg;
                     }
                 }
+                // The conversation title, for every session (the activity reads
+                // above skip busy CLI/dock ones). Throttled inside the inferencer,
+                // so this is ~one tail read per session per TITLE_REFRESH.
+                snap.ai_title = inferencer.title(&snap.session_id, &snap.cwd);
                 alive.push(snap);
             }
 
@@ -436,6 +455,8 @@ mod tests {
             cwd: "C:\\x".into(),
             host: "CLI".into(),
             name: None,
+            ai_title: None,
+            custom_name: None,
             activity: Activity::Idle,
             status_raw: None,
             bg_outstanding: false,

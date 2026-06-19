@@ -410,6 +410,11 @@ impl TermManager {
         }
     }
 
+    /// Rename a terminal, or — when `title` is empty/whitespace — reset it to the
+    /// cwd's folder name (deduped against the other terminals). The empty case is
+    /// the "reset to auto title" path: a dock terminal hosting a session shows the
+    /// session's conversation title regardless of this field, so resetting it just
+    /// restores the right fallback for once the session ends.
     pub fn rename<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -417,16 +422,31 @@ impl TermManager {
         title: &str,
     ) -> Result<(), String> {
         let title = title.trim();
-        if title.is_empty() {
-            return Err("Name can't be empty.".to_string());
-        }
         {
             let mut st = self.lock();
+            let new_title = if title.is_empty() {
+                let cwd = st
+                    .terms
+                    .get(id)
+                    .ok_or_else(|| "That terminal is no longer open.".to_string())?
+                    .info
+                    .cwd
+                    .clone();
+                let others: Vec<String> = st
+                    .terms
+                    .iter()
+                    .filter(|(other, _)| other.as_str() != id)
+                    .map(|(_, t)| t.info.title.clone())
+                    .collect();
+                dedup_title(&others, &default_title(&cwd))
+            } else {
+                title.to_string()
+            };
             let t = st
                 .terms
                 .get_mut(id)
                 .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-            t.info.title = title.to_string();
+            t.info.title = new_title;
         }
         self.emit(app);
         Ok(())

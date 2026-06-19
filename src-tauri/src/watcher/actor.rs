@@ -55,6 +55,10 @@ pub enum WatcherMsg {
     /// User toggled notification muting for a session (Phase 4). Routed through
     /// the actor so it stays the single writer of the session map.
     SetMuted { session_id: String, muted: bool },
+    /// User set or cleared a session's name override (right-click → Rename).
+    /// Routed through the actor so it stays the single writer of the session map;
+    /// `None` clears the override (display reverts to the conversation title).
+    SetName { session_id: String, custom_name: Option<String> },
     /// User dismissed "recently ended" tombstones: `Some(id)` drops that one,
     /// `None` clears them all. Actor-owned like the rest of the list, so it can
     /// only ever come back if the same session_id genuinely ends again.
@@ -121,6 +125,9 @@ struct Fused {
     /// User mute flag (Phase 4). Like `ide`, this is actor-owned state stamped
     /// onto each refreshed snapshot so a poll cycle can't clobber it.
     muted: bool,
+    /// User name override (right-click → Rename). Actor-owned and stamped like
+    /// `muted`; wins over the poll-derived `ai_title`/`name` in the display.
+    custom_name: Option<String>,
     /// Last *raw* fused activity (Busy/Idle/Unknown, pre-latch). Kept so we can
     /// detect the Busy→Idle "turn just finished" edge that arms the VS Code
     /// "awaiting your input" latch below.
@@ -168,6 +175,7 @@ impl Fused {
             self.snap.host = "Dock".to_string();
         }
         self.snap.muted = self.muted;
+        self.snap.custom_name = self.custom_name.clone();
         self.snap.current_task = self.current_task.clone();
         self.snap.waiting_message = self.waiting_message.clone();
         self.snap.last_reply = self.last_reply.clone();
@@ -440,6 +448,9 @@ pub fn run<R: Runtime>(
             WatcherMsg::SetMuted { session_id, muted } => {
                 apply_set_muted(&app, &mut st, session_id, muted, &registry)
             }
+            WatcherMsg::SetName { session_id, custom_name } => {
+                apply_set_name(&app, &mut st, session_id, custom_name, &registry)
+            }
             WatcherMsg::DismissEnded { session_id } => {
                 apply_dismiss_ended(&app, &mut st, session_id, &registry)
             }
@@ -637,6 +648,7 @@ fn apply_poll<R: Runtime>(
                     ide,
                     dock_terminal_id,
                     muted: false,
+                    custom_name: None,
                     // A session discovered already-finished must NOT flag Waiting
                     // (the "old loaded session" case): starting from Unknown means
                     // there's no Busy→Idle edge here, so the latch stays clear.
@@ -957,6 +969,42 @@ fn apply_set_muted<R: Runtime>(
         Some(_) => {} // already in the requested state — nothing to do
         None => logging::log(&format!(
             "MUTE    session={session_id} muted={muted} (no such session)"
+        )),
+    }
+    if changed {
+        emit(app, st, registry);
+    }
+}
+
+/// Set or clear a session's user name override (right-click → Rename). Actor-
+/// owned like mute, so the command routes here to keep the actor the single
+/// writer. `None` clears the override (display reverts to the conversation title
+/// / folder). Re-emits so the panel reflects it at once; no-ops if the session is
+/// gone or already in the requested state. A dock terminal hosting the session
+/// shares its name — the frontend mirrors the rename to `term_rename`, so this
+/// only owns the session side.
+fn apply_set_name<R: Runtime>(
+    app: &AppHandle<R>,
+    st: &mut ActorState,
+    session_id: String,
+    custom_name: Option<String>,
+    registry: &SessionRegistry,
+) {
+    let mut changed = false;
+    match st.sessions.get_mut(&session_id) {
+        Some(f) if f.custom_name != custom_name => {
+            f.custom_name = custom_name.clone();
+            f.snap.custom_name = custom_name.clone();
+            logging::log(&format!(
+                "RENAME  session={session_id} name={:?} ({})",
+                custom_name.as_deref().unwrap_or(""),
+                short_cwd(&f.snap.cwd)
+            ));
+            changed = true;
+        }
+        Some(_) => {} // already in the requested state — nothing to do
+        None => logging::log(&format!(
+            "RENAME  session={session_id} (no such session)"
         )),
     }
     if changed {
@@ -1384,6 +1432,8 @@ mod tests {
                 cwd: "C:\\x\\y".into(),
                 host: "CLI".into(),
                 name: None,
+                ai_title: None,
+                custom_name: None,
                 activity: Activity::Unknown,
                 status_raw: None,
                 bg_outstanding: false,
@@ -1412,6 +1462,7 @@ mod tests {
             ide: None,
             dock_terminal_id: None,
             muted: false,
+            custom_name: None,
             raw_activity: Activity::Unknown,
             awaiting_input: false,
             bg_outstanding: false,

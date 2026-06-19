@@ -26,15 +26,17 @@ import {
   BellOff,
   Code,
   ExternalLink,
+  Pencil,
+  RotateCcw,
   SquareTerminal,
   Terminal,
   X,
 } from "lucide-react";
 import { ContextMenu } from "radix-ui";
-import type { ComponentType } from "react";
+import { useState, type ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
-import { basename, duration, relativeTime, shortPath } from "@/lib/format";
+import { duration, relativeTime, sessionName, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
 import type { Session } from "@/types";
 
@@ -71,6 +73,10 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
   const clickable = focusable || reopenable;
   const Icon = hostIcon(session.host);
   const stamp = session.updated_at ?? session.started_at ?? null;
+  const displayName = sessionName(session);
+  // Right-click → Rename, or double-click the name. Enter/blur commits, Esc cancels.
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
 
   // What the row says under the title, keyed to the state (see header comment).
   const detail = ended
@@ -173,6 +179,43 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     void invoke("dismiss_ended", { sessionId: session.session_id }).catch(() => {});
   };
 
+  const startRename = () => {
+    setDraft(displayName);
+    setEditing(true);
+  };
+
+  const commitRename = () => {
+    setEditing(false);
+    const name = draft.trim();
+    if (!name || name === displayName) return;
+    void invoke("set_session_name", {
+      sessionId: session.session_id,
+      name,
+    }).catch(() => {});
+    // A dock terminal and the session running inside it share one name.
+    if (session.dock_terminal_id) {
+      void invoke("term_rename", {
+        id: session.dock_terminal_id,
+        title: name,
+      }).catch(() => {});
+    }
+  };
+
+  const resetName = () => {
+    // Clear the manual override on both sides — the name falls back to the
+    // conversation title (an empty term_rename resets the terminal to its folder).
+    void invoke("set_session_name", {
+      sessionId: session.session_id,
+      name: "",
+    }).catch(() => {});
+    if (session.dock_terminal_id) {
+      void invoke("term_rename", {
+        id: session.dock_terminal_id,
+        title: "",
+      }).catch(() => {});
+    }
+  };
+
   const toggleMute = () => {
     // Fire-and-forget: the actor flips the flag and re-emits, so the muted
     // indicator follows from the next `sessions-update`. The only failure is the
@@ -211,10 +254,36 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <span className="truncate text-sm font-medium text-foreground">
-            {session.name?.trim() || basename(session.cwd)}
-          </span>
-          {clickable && (
+          {editing ? (
+            <input
+              autoFocus
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
+              onBlur={commitRename}
+              onKeyDown={(e) => {
+                e.stopPropagation(); // keep Space/Enter from activating the row
+                if (e.key === "Enter") commitRename();
+                if (e.key === "Escape") setEditing(false);
+              }}
+              aria-label="Session name"
+              className="w-full min-w-0 border-b border-ring bg-transparent text-sm font-medium text-foreground outline-none"
+            />
+          ) : (
+            <span
+              // Double-click the name to rename (same gesture as a terminal row);
+              // the context menu's "Rename" is the conflict-free path.
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (!ended) startRename();
+              }}
+              title={ended ? displayName : `${displayName} — double-click to rename`}
+              className="truncate text-sm font-medium text-foreground"
+            >
+              {displayName}
+            </span>
+          )}
+          {clickable && !editing && (
             <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
           )}
         </div>
@@ -306,8 +375,28 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Content
+          // Don't return focus to the row on close — it would blur (and instantly
+          // commit) the rename input the "Rename" item just opened.
+          onCloseAutoFocus={(e) => e.preventDefault()}
           className="z-50 min-w-[11rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
         >
+          <ContextMenu.Item
+            onSelect={startRename}
+            className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            Rename
+          </ContextMenu.Item>
+          {/* Only when there's a manual name to clear — otherwise it's already auto. */}
+          {session.custom_name?.trim() && (
+            <ContextMenu.Item
+              onSelect={resetName}
+              className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset to auto title
+            </ContextMenu.Item>
+          )}
           <ContextMenu.Item
             onSelect={toggleMute}
             className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"

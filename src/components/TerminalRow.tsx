@@ -13,9 +13,9 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { SquareTerminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { shortPath } from "@/lib/format";
+import { sessionName, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
-import type { Activity, TermInfo } from "@/types";
+import type { Activity, Session, TermInfo } from "@/types";
 
 /** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
 const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
@@ -28,13 +28,20 @@ const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
 
 export function TerminalRow({ term, selected }: { term: TermInfo; selected: boolean }) {
   // The live Claude session running inside this terminal, if any (ended ones
-  // drop their dot — the shell may outlive the session).
-  const activity = useSessions(
-    (s) =>
-      s.sessions.find(
-        (x) => x.dock_terminal_id === term.id && x.ended_at == null,
-      )?.activity ?? null,
-  );
+  // drop their dot — the shell may outlive the session). Selected as primitives
+  // (not the session object) so the row only re-renders when one of these
+  // actually changes, not on every ~2.5s emit that replaces the array wholesale.
+  const matchTerm = (x: Session) =>
+    x.dock_terminal_id === term.id && x.ended_at == null;
+  const activity = useSessions((s) => s.sessions.find(matchTerm)?.activity ?? null);
+  const sessionId = useSessions((s) => s.sessions.find(matchTerm)?.session_id ?? null);
+  const hostedName = useSessions((s) => {
+    const x = s.sessions.find(matchTerm);
+    return x ? sessionName(x) : null;
+  });
+  // A terminal hosting a Claude session shares its name (the conversation title);
+  // a bare shell, or one whose session ended, shows its own title (folder/rename).
+  const displayName = hostedName ?? term.title;
   // Double-click the title to rename; Enter/blur commits, Escape cancels.
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -55,8 +62,11 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
   const commitRename = () => {
     setEditing(false);
     const title = draft.trim();
-    if (title && title !== term.title) {
-      void invoke("term_rename", { id: term.id, title }).catch(() => {});
+    if (!title || title === displayName) return;
+    void invoke("term_rename", { id: term.id, title }).catch(() => {});
+    // Share the name with the Claude session running inside, if any.
+    if (sessionId) {
+      void invoke("set_session_name", { sessionId, name: title }).catch(() => {});
     }
   };
 
@@ -104,13 +114,13 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
           <span
             onDoubleClick={(e) => {
               e.stopPropagation();
-              setDraft(term.title);
+              setDraft(displayName);
               setEditing(true);
             }}
-            title={`${term.title} — double-click to rename`}
+            title={`${displayName} — double-click to rename`}
             className="truncate text-xs font-medium text-foreground"
           >
-            {term.title}
+            {displayName}
           </span>
         )}
         <span className="min-w-0 truncate text-xs text-muted-foreground">

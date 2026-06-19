@@ -75,6 +75,8 @@ pub fn term_select(
     mgr.select(&app, id)
 }
 
+/// Rename a terminal, or reset it to the folder default when `title` is empty
+/// (the "reset to auto title" path the panel uses).
 #[tauri::command]
 pub fn term_rename(
     app: AppHandle,

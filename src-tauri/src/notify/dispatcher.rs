@@ -99,13 +99,20 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         .as_ref()
         .map(|w| w.host.clone())
         .unwrap_or_else(|| snap.host.clone());
-    let location = snap
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| short_cwd(&snap.cwd));
+    // Same precedence the panel shows: a manual rename, then the conversation's
+    // auto title, then the session-file name — so the toast names the session the
+    // way the user sees it, falling back to the folder.
+    let location = [
+        snap.custom_name.as_deref(),
+        snap.ai_title.as_deref(),
+        snap.name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|n| !n.is_empty())
+    .map(str::to_string)
+    .unwrap_or_else(|| short_cwd(&snap.cwd));
     let title = format!("Claude needs input — {location}");
     // Say WHAT it needs, not just that it's waiting: the hook's message (or the
     // last reply for the "finished, awaiting you" latch), plus the task line so

@@ -87,6 +87,12 @@ export interface Session {
   cwd: string;
   host: string;
   name: string | null;
+  /** Conversation's auto-generated title (Claude Code's latest `aiTitle`), or
+   *  null before one exists. Updates as the conversation evolves. */
+  ai_title: string | null;
+  /** User rename (right-click → Rename); wins over `ai_title`/`name`. In-memory
+   *  on the backend, cleared when the session ends or the app restarts. */
+  custom_name: string | null;
   activity: Activity;
   status_raw: string | null;
   /** Last state-change epoch-ms (poll-derived; null for IDE-hosted sessions). */

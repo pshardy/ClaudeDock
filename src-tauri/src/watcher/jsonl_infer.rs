@@ -43,6 +43,15 @@ const TAIL_BYTES: u64 = 256 * 1024;
 /// (SDK sessions, or stale/duplicate session files with no transcript).
 const SCAN_RETRY: Duration = Duration::from_secs(30);
 
+/// How often to re-read a session's transcript tail just for its `aiTitle`.
+/// Titles change slowly (Claude Code regenerates one every few turns), so a
+/// per-poll read — which a busy session's ever-changing mtime would otherwise
+/// force — is pure waste. This throttle keeps the title cost at ~one tail read
+/// per session per interval, independent of how hot the transcript is, so the
+/// "do NOT tail JSONL globally" rule still holds even though *every* session
+/// (busy CLI/dock included, which the activity path skips) needs a title.
+const TITLE_REFRESH: Duration = Duration::from_secs(30);
+
 /// Resolves + caches each session's transcript path and the last mtime we
 /// inferred from, so an unchanged transcript costs one `stat`. One instance per
 /// poll thread (single-threaded use — no locking needed).
@@ -57,6 +66,11 @@ pub struct Inferencer {
     /// session_id -> when we last ran the full project-dir scan for it, to
     /// throttle re-scans of sessions the fast path can't resolve.
     last_scan: HashMap<String, Instant>,
+    /// session_id -> (when we last read its title, the title we found). Time-
+    /// throttled by `TITLE_REFRESH`, separate from the activity cache: the title
+    /// is wanted for *every* session (the activity path skips busy CLI/dock ones),
+    /// but only occasionally, so it can't ride the per-cycle activity reads.
+    titles: HashMap<String, (Instant, Option<String>)>,
 }
 
 impl Inferencer {
@@ -66,7 +80,31 @@ impl Inferencer {
             paths: HashMap::new(),
             cache: HashMap::new(),
             last_scan: HashMap::new(),
+            titles: HashMap::new(),
         }
+    }
+
+    /// The session's current conversation title — the latest `aiTitle` record in
+    /// its transcript tail — or `None` until Claude Code has generated one. Read
+    /// throttled (see `TITLE_REFRESH`): between reads the cached value is returned.
+    /// A read that momentarily finds no title keeps the last one we had: Claude
+    /// Code never clears a title, so a `None` here only means it scrolled past the
+    /// tail window this once, and holding the prior value avoids a name flicker.
+    pub fn title(&mut self, session_id: &str, cwd: &str) -> Option<String> {
+        if let Some((at, title)) = self.titles.get(session_id) {
+            if at.elapsed() < TITLE_REFRESH {
+                return title.clone();
+            }
+        }
+        let prev = self.titles.get(session_id).and_then(|(_, t)| t.clone());
+        let found = self
+            .resolve(session_id, cwd)
+            .and_then(|p| read_tail_text(&p))
+            .and_then(|text| extract_ai_title(&text.lines().collect::<Vec<_>>()));
+        let title = found.or(prev);
+        self.titles
+            .insert(session_id.to_string(), (Instant::now(), title.clone()));
+        title
     }
 
     /// Analyze a session's transcript: `(activity, bg_outstanding, mtime_ms)`, or
@@ -99,6 +137,7 @@ impl Inferencer {
         self.paths.retain(|id, _| alive.contains(id));
         self.cache.retain(|id, _| alive.contains(id));
         self.last_scan.retain(|id, _| alive.contains(id));
+        self.titles.retain(|id, _| alive.contains(id));
     }
 
     /// Resolve the transcript path, caching it. Fast path (every cycle): derive
@@ -263,6 +302,35 @@ pub(crate) fn outstanding_background(path: &Path) -> bool {
         Some(text) => scan_outstanding_bg(&text.lines().collect::<Vec<_>>()),
         None => false,
     }
+}
+
+/// The most recent `aiTitle` in the tail — Claude Code's auto-generated
+/// conversation title, which it rewrites into the transcript every few turns (so
+/// the last occurrence is the current one). Scanned back-to-front and returned on
+/// the first title record found. `None` when the tail holds no `ai-title` record
+/// (a brand-new conversation, before Claude Code generates the first title).
+fn extract_ai_title(lines: &[&str]) -> Option<String> {
+    for line in lines.iter().rev() {
+        let line = line.trim();
+        // Cheap substring gate before the JSON parse — most records aren't titles.
+        if line.is_empty() || !line.contains("ai-title") {
+            continue;
+        }
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("ai-title") {
+            continue;
+        }
+        if let Some(t) = v.get("aiTitle").and_then(|s| s.as_str()) {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Classify the displayed activity from the last *meaningful* record. We scan
@@ -434,6 +502,31 @@ mod tests {
         assert!(!transcript_exists(&root, "no-such-id", cwd));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_ai_title_takes_the_last_record_and_ignores_others() {
+        // No title record yet → None (a fresh conversation).
+        let none = [r#"{"type":"assistant","message":{}}"#, r#"{"type":"user"}"#];
+        assert_eq!(extract_ai_title(&none), None);
+
+        // The latest title wins (Claude Code rewrites it as the chat evolves), and
+        // unparseable / unrelated lines around it are skipped, not fatal.
+        let lines = [
+            r#"{"type":"ai-title","aiTitle":"Initial guess"}"#,
+            r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#,
+            r#"{ truncated mid-write"#,
+            r#"{"type":"ai-title","aiTitle":"Add dynamic naming for terminals and sessions"}"#,
+            r#"{"type":"user","message":{"content":[]}}"#,
+        ];
+        assert_eq!(
+            extract_ai_title(&lines).as_deref(),
+            Some("Add dynamic naming for terminals and sessions")
+        );
+
+        // A blank title is treated as absent.
+        let blank = [r#"{"type":"ai-title","aiTitle":"   "}"#];
+        assert_eq!(extract_ai_title(&blank), None);
     }
 
     #[test]
