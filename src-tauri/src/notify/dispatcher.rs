@@ -1,26 +1,47 @@
 // Decide whether a "waiting" transition should raise a native toast, and raise
-// it. Four suppression gates, all logged:
+// it. Three suppression gates, all logged:
 //   0. muted      — the user muted notifications for this session.
 //   1. foreground — the hosting IDE window is already the active window, or
 //                   (dock-hosted) its terminal is selected in the foregrounded
 //                   viewport. Either way the user is already looking at it.
-//   2. debounce   — we already fired for this session within DEBOUNCE.
+//   2. episode    — we already toasted this session's current waiting episode
+//                   (one toast per turn; resets only when it next goes Busy).
 
 use crate::logging;
 use crate::watcher::{short_cwd, SessionSnapshot};
 use crate::win;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime};
 
-/// Don't re-toast the same session more often than this.
-const DEBOUNCE: Duration = Duration::from_secs(5);
+/// Sessions we've already toasted for in their *current* waiting episode. An
+/// entry means "toasted, still waiting"; it's removed when the session next goes
+/// Busy (`on_active`) — a new turn / the user responded — or when it ends
+/// (`on_gone`). This is what makes a toast fire once per turn rather than once
+/// per Waiting edge: the display can re-enter Waiting within one episode (you
+/// glance at it, clearing the done-latch to Idle, then Claude's ~60s idle-prompt
+/// `Notification` hook re-raises Waiting) without toasting again.
+fn notified() -> &'static Mutex<HashSet<String>> {
+    static NOTIFIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    NOTIFIED.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
-/// session_id -> last time we fired a toast for it.
-fn last_fired() -> &'static Mutex<HashMap<String, Instant>> {
-    static LAST_FIRED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    LAST_FIRED.get_or_init(|| Mutex::new(HashMap::new()))
+/// A session resumed work (entered Busy) — the user responded or a new turn
+/// began. End its waiting episode so the next turn-end toasts again.
+pub fn on_active(session_id: &str) {
+    let mut set = notified().lock().unwrap_or_else(|p| p.into_inner());
+    if set.remove(session_id) {
+        logging::log(&format!("notify episode reset session={session_id} (busy)"));
+    }
+}
+
+/// A session ended — forget any episode state so a returning id (e.g. /resume)
+/// starts clean.
+pub fn on_gone(session_id: &str) {
+    notified()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(session_id);
 }
 
 /// A session just entered the Waiting state. Fire a toast unless suppressed.
@@ -57,19 +78,19 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         }
     }
 
-    // Gate 2: debounce identical notifications per session.
+    // Gate 2: one toast per waiting episode. The entry persists from this toast
+    // until the session next goes Busy (`on_active`), so a display that re-enters
+    // Waiting within the same turn — you glanced at it (clearing the done-latch
+    // to Idle) and Claude's ~60s idle-prompt `Notification` hook then re-raised
+    // Waiting — does not toast a second time.
     {
-        let mut map = last_fired().lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(prev) = map.get(sid) {
-            if prev.elapsed() < DEBOUNCE {
-                logging::log(&format!(
-                    "SUPPRESS notify session={sid} reason=debounce (<{}s)",
-                    DEBOUNCE.as_secs()
-                ));
-                return;
-            }
+        let mut set = notified().lock().unwrap_or_else(|p| p.into_inner());
+        if !set.insert(sid.clone()) {
+            logging::log(&format!(
+                "SUPPRESS notify session={sid} reason=already-toasted-this-episode"
+            ));
+            return;
         }
-        map.insert(sid.clone(), Instant::now());
     }
 
     // Fire. Prefer the resolved IDE label; fall back to the entrypoint host.

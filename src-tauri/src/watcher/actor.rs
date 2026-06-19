@@ -708,6 +708,7 @@ fn apply_poll<R: Runtime>(
     for id in gone {
         if let Some(mut f) = st.sessions.remove(&id) {
             log_ended(&f, &id);
+            crate::notify::dispatcher::on_gone(&id);
             // Keep it around briefly as a tombstone: a session that vanished
             // while you were away still shows up as "recently ended" instead of
             // silently disappearing from the panel.
@@ -989,7 +990,10 @@ fn apply_dismiss_ended<R: Runtime>(
 }
 
 /// Fire a notification when a session *enters* the Waiting state (the edge, not
-/// the level). Centralized so every transition site shares one rule.
+/// the level), and close its notify episode when it resumes work. Centralized so
+/// every transition site shares one rule. Entering Busy resets the per-episode
+/// toast dedupe so the *next* turn-end toasts again — without it, the dispatcher
+/// would only ever toast a session once for its whole lifetime.
 fn maybe_notify<R: Runtime>(
     app: &AppHandle<R>,
     before: &Activity,
@@ -998,6 +1002,8 @@ fn maybe_notify<R: Runtime>(
 ) {
     if *after == Activity::Waiting && *before != Activity::Waiting {
         crate::notify::dispatcher::on_waiting(app, snap);
+    } else if *after == Activity::Busy {
+        crate::notify::dispatcher::on_active(&snap.session_id);
     }
 }
 
