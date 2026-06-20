@@ -407,7 +407,7 @@ struct ActorState {
     /// Recently ended sessions (tombstones), newest first. Emitted alongside the
     /// live list with `ended_at` set; the panel shows them in a collapsed group.
     ended: Vec<SessionSnapshot>,
-    usage: Option<UsageState>,
+    usage: UsageTracker,
     usage_emitted_ts: i64,
     /// Waiting-session count last pushed to the tray badge, to skip redundant
     /// icon swaps.
@@ -434,7 +434,7 @@ pub fn run<R: Runtime>(
         pending: HashMap::new(),
         pending_status: HashMap::new(),
         ended: Vec::new(),
-        usage: None,
+        usage: UsageTracker::default(),
         usage_emitted_ts: 0,
         tray_waiting: 0,
     };
@@ -463,56 +463,163 @@ pub fn run<R: Runtime>(
     logging::log("watcher actor stopped (all producers dropped)");
 }
 
-/// Reconcile one rate-limit window across reports. The account quota only
-/// accrues within a window — it falls solely at the `resets_at` boundary — yet a
-/// status line carries whatever figure that session had cached, which can lag.
-/// So a long-idle session finishing pushes a *lower, older* number that arrives
-/// *after* a fresher, higher one and, taken at face value, drags the panel down.
-/// Keying off the reset boundary tells a genuine rollover (accept the drop) from
-/// a stale cache (reject it).
+/// A proposed window transition (a percentage drop, or a reset boundary that
+/// moved *back*) awaiting confirmation, with how many consecutive reports have now
+/// corroborated it. A genuine reset is a *sustained* new reading; a stale cached
+/// straggler is a *lone* one from the past — so a lone report never reaches the
+/// threshold and is never displayed. "Consecutive" is gated on both the reset
+/// boundary and the value staying low (`candidate_continues`), so neither an
+/// unrelated straggler on a different boundary nor one that springs back toward the
+/// old hold can sum into a false confirmation.
+#[derive(Debug, Clone)]
+struct Candidate {
+    window: RateWindow,
+    count: u32,
+}
+
+/// Consecutive corroborating reports needed to adopt an *ambiguous* transition (a
+/// drop the reset boundary didn't clearly justify). Two is the minimum that tells
+/// a sustained reset from a one-off straggler. The asymmetry justifies leaning
+/// toward adoption: a wrongly-adopted dip self-heals on the very next real reading
+/// (it's `>=` the lowered hold, so it's taken as accrual and the true figure
+/// returns within a tick), whereas a wrongly-rejected reset stays stuck high for
+/// days — the bug this confirmation gate exists to fix.
+const RESET_CONFIRMATIONS: u32 = 2;
+
+/// The held usage value plus the per-window pending-transition candidates. Owned
+/// by the actor: `state` is what the panel sees; the candidates are the in-flight
+/// reset-confirmation machinery (see `merge_window`).
+#[derive(Default)]
+struct UsageTracker {
+    state: Option<UsageState>,
+    five_cand: Option<Candidate>,
+    seven_cand: Option<Candidate>,
+}
+
+/// Two readings describe the same window when their reset boundaries match. When
+/// either side omits the boundary (it's optional in the statusline payload) we
+/// can't tell them apart, so we assume the same window and let the percentage
+/// invariant do the discriminating.
+fn same_window(o: &RateWindow, n: &RateWindow) -> bool {
+    match (o.resets_at, n.resets_at) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Whether a new reading corroborates a pending candidate — same proposed window
+/// AND a value still in the candidate's low regime. Matching the boundary alone is
+/// not enough: a stale straggler can share the (slowly-moving) weekly boundary yet
+/// carry a figure that springs back toward the old hold, which is NOT evidence of
+/// the same reset. So we also require the reading to stay on the candidate's side
+/// of the gap to the held value — at or below their midpoint. A genuine reset
+/// rebuilds slowly from the bottom and stays well under the midpoint for many
+/// ticks; a straggler near the old hold clears the candidate and restarts the
+/// count. Threshold-free: the midpoint scales with the drop, so there's no tuned
+/// constant to get wrong (and requiring `<= candidate` instead would wrongly
+/// reject the reset's own rebuild, e.g. a 2%→3% step).
+fn candidate_continues(c: &Candidate, held: &RateWindow, n: &RateWindow) -> bool {
+    same_window(&c.window, n)
+        && n.used_percentage <= (c.window.used_percentage + held.used_percentage) / 2.0
+}
+
+/// Reconcile one rate-limit window across reports. The account quota only accrues
+/// within a window — it falls solely at the `resets_at` boundary — yet a status
+/// line carries whatever figure that session had cached, which can lag. So a
+/// long-idle session finishing pushes a *lower, older* number that arrives *after*
+/// a fresher, higher one and, taken at face value, drags the panel down.
 ///
-/// Returns the window to keep and whether `new` supplied it — the latter feeds
-/// the staleness clock, so a rejected stale report can't pose as a fresh reading.
-fn merge_window(old: Option<&RateWindow>, new: Option<&RateWindow>) -> (Option<RateWindow>, bool) {
+/// Three outcomes, in order:
+///   1. The reset boundary strictly advanced — a normal scheduled rollover. A
+///      report from the past can only carry an equal-or-earlier boundary, so a
+///      later one is unambiguous: adopt the drop at once (no confirmation lag).
+///   2. Same window, reading non-decreasing — ordinary accrual. Adopt, and clear
+///      any pending candidate (a dip it proposed has just recovered, which means
+///      that dip *was* a straggler).
+///   3. Anything else is an *ambiguous* drop: the percentage fell within the
+///      window, or the boundary moved *back*. That's either a genuine off-schedule
+///      reset (the plan can be reset ahead of its `resets_at`, leaving the boundary
+///      unchanged or re-anchored earlier — both look like a stale figure) or an
+///      actual stale straggler, and one report can't tell them apart. Rejecting it
+///      outright left an early reset stuck high until usage climbed back past the
+///      stale number; accepting it outright brought back the straggler drag-down.
+///      So we hold the established reading and remember the drop as a candidate,
+///      adopting only once `RESET_CONFIRMATIONS` consecutive reports corroborate
+///      it. A lone straggler never gets there; a real reset confirms in ~2 ticks.
+///
+/// Returns the window to keep, whether `new` supplied it (this feeds the staleness
+/// clock, so a held-back report can't pose as a fresh reading), and the candidate
+/// to carry into the next report.
+fn merge_window(
+    old: Option<&RateWindow>,
+    cand: Option<&Candidate>,
+    new: Option<&RateWindow>,
+) -> (Option<RateWindow>, bool, Option<Candidate>) {
     match (old, new) {
-        (None, None) => (None, false),
-        (None, Some(n)) => (Some(n.clone()), true),
-        // A report silent on this window says nothing new about it.
-        (Some(o), None) => (Some(o.clone()), false),
+        (None, None) => (None, false, None),
+        (None, Some(n)) => (Some(n.clone()), true, None),
+        // A report silent on this window says nothing new — keep the value and any
+        // pending candidate untouched.
+        (Some(o), None) => (Some(o.clone()), false, cand.cloned()),
         (Some(o), Some(n)) => {
-            let accept = match (o.resets_at, n.resets_at) {
-                // Window rolled over (boundary moved forward): trust the reset,
-                // even though the percentage falls.
-                (Some(a), Some(b)) if b > a => true,
-                // A reset boundary earlier than the one we hold is a report from
-                // before a rollover we've already recorded — drop it.
-                (Some(a), Some(b)) if b < a => false,
-                // Same window, or reset time unknown: usage is monotonic, so only
-                // a non-decreasing reading is real; a lower one is a stale cache.
-                _ => n.used_percentage >= o.used_percentage,
+            // 1. Scheduled rollover: boundary strictly forward → trust it at once.
+            if let (Some(a), Some(b)) = (o.resets_at, n.resets_at) {
+                if b > a {
+                    return (Some(n.clone()), true, None);
+                }
+            }
+            // 2. Accrual in the established window: usage is monotonic, so an
+            // at-or-above reading is real. Recovering past the hold also retires a
+            // candidate the previous (straggler) dip had opened.
+            if same_window(o, n) && n.used_percentage >= o.used_percentage {
+                return (Some(n.clone()), true, None);
+            }
+            // 3. Ambiguous drop — confirm before adopting (see the doc comment).
+            // Corroboration needs the same boundary AND a value still in the low
+            // regime (`candidate_continues`), so a straggler sharing the boundary
+            // can't pose as the second vote.
+            let next = match cand {
+                Some(c) if candidate_continues(c, o, n) => Candidate {
+                    window: n.clone(),
+                    count: c.count + 1,
+                },
+                _ => Candidate { window: n.clone(), count: 1 },
             };
-            if accept {
-                (Some(n.clone()), true)
+            if next.count >= RESET_CONFIRMATIONS {
+                (Some(n.clone()), true, None)
             } else {
-                (Some(o.clone()), false)
+                (Some(o.clone()), false, Some(next))
             }
         }
     }
 }
 
-/// Pure core of `apply_usage`: fold `new` onto `prev`, keeping the higher reading
-/// in each window and holding the prior "as of" when `new` adds nothing fresh.
-fn reconcile_usage(prev: Option<&UsageState>, new: &UsageState) -> UsageState {
-    let (five_hour, fresh_five) =
-        merge_window(prev.and_then(|u| u.five_hour.as_ref()), new.five_hour.as_ref());
-    let (seven_day, fresh_seven) =
-        merge_window(prev.and_then(|u| u.seven_day.as_ref()), new.seven_day.as_ref());
+/// Pure core of `apply_usage`: fold `new` onto the held `prev` and its per-window
+/// candidates, keeping/confirming each window via `merge_window`, and holding the
+/// prior "as of" when `new` adds nothing fresh. Returns the reconciled state and
+/// the candidates to carry into the next report.
+fn reconcile_usage(
+    prev: Option<&UsageState>,
+    five_cand: Option<&Candidate>,
+    seven_cand: Option<&Candidate>,
+    new: &UsageState,
+) -> (UsageState, Option<Candidate>, Option<Candidate>) {
+    let (five_hour, fresh_five, five_cand) = merge_window(
+        prev.and_then(|u| u.five_hour.as_ref()),
+        five_cand,
+        new.five_hour.as_ref(),
+    );
+    let (seven_day, fresh_seven, seven_cand) = merge_window(
+        prev.and_then(|u| u.seven_day.as_ref()),
+        seven_cand,
+        new.seven_day.as_ref(),
+    );
     // A report counts as "adopted" when it contributed a reading to either
     // window (or is the first one). Only then do the timestamp and reporting
-    // session advance; a wholly-stale report leaves them where they were so the
-    // strip dims rather than claiming the held number is current.
+    // session advance; a wholly-held-back report leaves them where they were so
+    // the strip dims rather than claiming the held number is current.
     let adopted = fresh_five || fresh_seven || prev.is_none();
-    UsageState {
+    let state = UsageState {
         five_hour,
         seven_day,
         ts: if adopted {
@@ -525,7 +632,8 @@ fn reconcile_usage(prev: Option<&UsageState>, new: &UsageState) -> UsageState {
         } else {
             prev.and_then(|p| p.session_id.clone())
         },
-    }
+    };
+    (state, five_cand, seven_cand)
 }
 
 /// Fold in one usage report. Rather than overwrite (freshest *arrival* isn't the
@@ -536,13 +644,21 @@ fn reconcile_usage(prev: Option<&UsageState>, new: &UsageState) -> UsageState {
 /// percentages still refreshes the panel's staleness clock.
 fn apply_usage<R: Runtime>(
     app: &AppHandle<R>,
-    last: &mut Option<UsageState>,
+    tracker: &mut UsageTracker,
     emitted_ts: &mut i64,
     new: UsageState,
     registry: &UsageRegistry,
 ) {
-    let merged = reconcile_usage(last.as_ref(), &new);
-    let changed = last.as_ref().is_none_or(|old| !old.same_readings(&merged));
+    let (merged, five_cand, seven_cand) = reconcile_usage(
+        tracker.state.as_ref(),
+        tracker.five_cand.as_ref(),
+        tracker.seven_cand.as_ref(),
+        &new,
+    );
+    let changed = tracker
+        .state
+        .as_ref()
+        .is_none_or(|old| !old.same_readings(&merged));
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = Some(merged.clone());
     if changed {
         logging::log(&format!(
@@ -556,7 +672,9 @@ fn apply_usage<R: Runtime>(
         let _ = app.emit("usage-update", &merged);
         *emitted_ts = merged.ts;
     }
-    *last = Some(merged);
+    tracker.state = Some(merged);
+    tracker.five_cand = five_cand;
+    tracker.seven_cand = seven_cand;
 }
 
 fn fmt_window(w: &Option<RateWindow>) -> String {
@@ -1351,7 +1469,7 @@ mod tests {
         // for the same window (same reset instant). The held value must not drop.
         let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
         let stale = usage(Some((50.0, Some(100))), Some((30.0, Some(200))), 5_000);
-        let out = reconcile_usage(Some(&held), &stale);
+        let (out, _, _) = reconcile_usage(Some(&held), None, None, &stale);
         assert_eq!(out.five_hour.unwrap().used_percentage, 60.0);
         assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
         // Nothing fresh adopted → the "as of" clock holds, so the strip can dim.
@@ -1362,7 +1480,7 @@ mod tests {
     fn reconcile_accepts_a_higher_reading_and_advances_the_clock() {
         let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
         let higher = usage(Some((63.0, Some(100))), Some((40.0, Some(200))), 5_000);
-        let out = reconcile_usage(Some(&held), &higher);
+        let (out, _, _) = reconcile_usage(Some(&held), None, None, &higher);
         assert_eq!(out.five_hour.unwrap().used_percentage, 63.0);
         assert_eq!(out.ts, 5_000, "a real update advances the staleness clock");
     }
@@ -1372,7 +1490,7 @@ mod tests {
         // New reset instant (200 > 100) ⇒ the window reset; the low number is real.
         let held = usage(Some((95.0, Some(100))), None, 1_000);
         let rolled = usage(Some((2.0, Some(200))), None, 5_000);
-        let out = reconcile_usage(Some(&held), &rolled);
+        let (out, _, _) = reconcile_usage(Some(&held), None, None, &rolled);
         let w = out.five_hour.unwrap();
         assert_eq!(w.used_percentage, 2.0);
         assert_eq!(w.resets_at, Some(200));
@@ -1384,7 +1502,7 @@ mod tests {
         // A report carrying only the 5h window must not wipe the weekly one.
         let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
         let partial = usage(Some((61.0, Some(100))), None, 5_000);
-        let out = reconcile_usage(Some(&held), &partial);
+        let (out, _, _) = reconcile_usage(Some(&held), None, None, &partial);
         assert_eq!(out.five_hour.unwrap().used_percentage, 61.0);
         assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
     }
@@ -1392,9 +1510,169 @@ mod tests {
     #[test]
     fn reconcile_takes_the_first_report_wholesale() {
         let first = usage(Some((12.0, Some(100))), Some((8.0, Some(200))), 5_000);
-        let out = reconcile_usage(None, &first);
+        let (out, _, _) = reconcile_usage(None, None, None, &first);
         assert_eq!(out.five_hour.unwrap().used_percentage, 12.0);
         assert_eq!(out.ts, 5_000);
+    }
+
+    // merge_window(old, cand, new) -> (kept, fresh, next_candidate). The
+    // confirmation gate: an ambiguous drop is held until corroborated.
+    fn rw(pct: f64, resets_at: Option<i64>) -> RateWindow {
+        RateWindow { used_percentage: pct, resets_at }
+    }
+
+    #[test]
+    fn merge_window_accepts_a_scheduled_rollover_immediately() {
+        // Boundary strictly forward (200 > 100): unambiguous, no confirmation lag,
+        // and it supersedes any pending candidate.
+        let stale_cand = Candidate { window: rw(60.0, Some(100)), count: 1 };
+        let (kept, fresh, next) =
+            merge_window(Some(&rw(95.0, Some(100))), Some(&stale_cand), Some(&rw(2.0, Some(200))));
+        assert_eq!(kept.unwrap().used_percentage, 2.0);
+        assert!(fresh);
+        assert!(next.is_none(), "a rollover clears the pending candidate");
+    }
+
+    #[test]
+    fn merge_window_holds_a_lone_straggler_then_recovers_without_dipping() {
+        // The original drag-down bug: one stale-low report (50 < held 60, same
+        // boundary) must not be displayed — it's held back and remembered.
+        let (kept, fresh, cand) =
+            merge_window(Some(&rw(60.0, Some(100))), None, Some(&rw(50.0, Some(100))));
+        assert_eq!(kept.unwrap().used_percentage, 60.0, "the dip is suppressed");
+        assert!(!fresh, "a held-back report can't pose as fresh");
+        let cand = cand.expect("the dip is remembered as a candidate");
+        assert_eq!(cand.count, 1);
+        // The next real reading recovers past the hold → accrual wins, candidate
+        // retired, the strip never dipped.
+        let (kept, fresh, next) =
+            merge_window(Some(&rw(60.0, Some(100))), Some(&cand), Some(&rw(61.0, Some(100))));
+        assert_eq!(kept.unwrap().used_percentage, 61.0);
+        assert!(fresh);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn merge_window_confirms_an_off_schedule_reset_after_two_low_reports() {
+        // THE user's weekly bug: the plan is reset ahead of schedule, so usage
+        // drops (30 -> 2) but the reset boundary is unchanged. The first low report
+        // is held (could be a straggler); the second corroborating one confirms the
+        // reset and the strip finally drops — instead of staying stuck at 30 until
+        // usage climbs back past it.
+        let (kept, fresh, cand) =
+            merge_window(Some(&rw(30.0, Some(100))), None, Some(&rw(2.0, Some(100))));
+        assert_eq!(kept.unwrap().used_percentage, 30.0, "report 1: held pending");
+        assert!(!fresh);
+        let (kept, fresh, next) = merge_window(
+            Some(&rw(30.0, Some(100))),
+            cand.as_ref(),
+            Some(&rw(3.0, Some(100))),
+        );
+        assert_eq!(kept.unwrap().used_percentage, 3.0, "report 2: reset confirmed");
+        assert!(fresh);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn merge_window_confirms_a_reset_reanchored_to_an_earlier_boundary() {
+        // An off-schedule reset can also move the boundary *back* (100 < held 200).
+        // The old code rejected that as a pre-rollover straggler and stuck; now two
+        // consecutive reports on the new earlier boundary confirm it.
+        let (kept, _, cand) =
+            merge_window(Some(&rw(30.0, Some(200))), None, Some(&rw(5.0, Some(100))));
+        assert_eq!(kept.unwrap().used_percentage, 30.0, "report 1: held pending");
+        let (kept, fresh, next) = merge_window(
+            Some(&rw(30.0, Some(200))),
+            cand.as_ref(),
+            Some(&rw(6.0, Some(100))),
+        );
+        let kept = kept.unwrap();
+        assert_eq!(kept.used_percentage, 6.0);
+        assert_eq!(kept.resets_at, Some(100), "the new boundary is adopted with the value");
+        assert!(fresh);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn merge_window_rejects_a_same_boundary_straggler_as_false_confirmation() {
+        // An off-schedule reset (30 -> 2, boundary unchanged) is pending. Before a
+        // real corroborating reading arrives, a stale straggler from the OLD regime
+        // (25, same boundary) springs back toward the hold — it must NOT count as
+        // the second vote (the boundary matches but the value doesn't), so it
+        // restarts the count instead of adopting a wrong 25.
+        let (kept, _, cand) =
+            merge_window(Some(&rw(30.0, Some(100))), None, Some(&rw(2.0, Some(100))));
+        assert_eq!(kept.unwrap().used_percentage, 30.0);
+        let (kept, fresh, cand2) = merge_window(
+            Some(&rw(30.0, Some(100))),
+            cand.as_ref(),
+            Some(&rw(25.0, Some(100))), // near the old hold → not in the low regime
+        );
+        assert_eq!(kept.unwrap().used_percentage, 30.0, "straggler must not confirm");
+        assert!(!fresh);
+        let cand2 = cand2.expect("count restarts on the straggler");
+        assert_eq!(cand2.count, 1, "not bumped to the adoption threshold");
+        assert_eq!(cand2.window.used_percentage, 25.0);
+        // A genuine low reading (the reset rebuilding from the bottom) does confirm,
+        // even though it's *above* the prior candidate — the midpoint rule admits
+        // the rebuild that a bare `<= candidate` check would wrongly reject.
+        let (kept, fresh, next) = merge_window(
+            Some(&rw(30.0, Some(100))),
+            Some(&cand2),
+            Some(&rw(3.0, Some(100))),
+        );
+        assert_eq!(kept.unwrap().used_percentage, 3.0, "real low confirms the reset");
+        assert!(fresh);
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn merge_window_without_a_boundary_confirms_a_rollover_in_two_reports() {
+        // When resets_at is absent (the statusline payload may omit it), step 1's
+        // immediate-adopt fast path can't fire, so even a real rollover is treated
+        // as an ambiguous drop and needs corroboration. Real payloads carry
+        // resets_at, so this is the degraded fallback — pinned here so the extra
+        // confirmation latency is intentional, not an accident.
+        let (kept, fresh, cand) =
+            merge_window(Some(&rw(95.0, None)), None, Some(&rw(2.0, None)));
+        assert_eq!(kept.unwrap().used_percentage, 95.0, "first low report is held");
+        assert!(!fresh);
+        let (kept, fresh, _) =
+            merge_window(Some(&rw(95.0, None)), cand.as_ref(), Some(&rw(3.0, None)));
+        assert_eq!(kept.unwrap().used_percentage, 3.0, "confirmed on the second");
+        assert!(fresh);
+    }
+
+    #[test]
+    fn merge_window_does_not_confirm_two_unrelated_stragglers() {
+        // Two low reports that disagree on their boundary aren't a sustained reset —
+        // they're separate stragglers. The count must restart, not sum, so the hold
+        // survives until genuinely consistent reports arrive.
+        let (_, _, cand) =
+            merge_window(Some(&rw(70.0, Some(100))), None, Some(&rw(30.0, Some(100))));
+        let (kept, fresh, next) = merge_window(
+            Some(&rw(70.0, Some(100))),
+            cand.as_ref(),
+            Some(&rw(68.0, Some(50))), // different (older) boundary → not a continuation
+        );
+        assert_eq!(kept.unwrap().used_percentage, 70.0, "still held");
+        assert!(!fresh);
+        assert_eq!(next.expect("restarted candidate").count, 1);
+    }
+
+    #[test]
+    fn reconcile_confirms_a_weekly_reset_across_two_reports() {
+        // End-to-end through reconcile_usage: the weekly drops off-schedule while
+        // the 5h keeps accruing. Report 1 holds the weekly; report 2 confirms it.
+        let held = usage(Some((40.0, Some(100))), Some((30.0, Some(200))), 1_000);
+        let r1 = usage(Some((41.0, Some(100))), Some((2.0, Some(200))), 2_000);
+        let (out1, fc, sc) = reconcile_usage(Some(&held), None, None, &r1);
+        assert_eq!(out1.five_hour.as_ref().unwrap().used_percentage, 41.0, "5h accrues");
+        assert_eq!(out1.seven_day.as_ref().unwrap().used_percentage, 30.0, "weekly held");
+        let r2 = usage(Some((42.0, Some(100))), Some((3.0, Some(200))), 3_000);
+        let (out2, _, _) = reconcile_usage(Some(&out1), fc.as_ref(), sc.as_ref(), &r2);
+        assert_eq!(out2.seven_day.unwrap().used_percentage, 3.0, "weekly reset confirmed");
+        assert_eq!(out2.ts, 3_000);
     }
 
     #[test]
