@@ -13,39 +13,27 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Pin, PinOff } from "lucide-react";
+import { Check, Pin, PinOff, Settings as SettingsIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { SessionList } from "@/components/SessionList";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useSessions } from "@/store/sessions";
+import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
 import { useUsage } from "@/store/usage";
 import type { ConsentState, Session, TerminalsPayload, UsageState } from "@/types";
 
 // Pin behavior. "always" floats above every window; "smart" floats but yields
 // below whichever window you're actively using; "off" is a normal window. The
-// backend (win::topmost) enforces it; we just pick and persist the choice.
-type PinMode = "always" | "smart" | "off";
-
-const PIN_MODES: { value: PinMode; label: string; hint: string }[] = [
+// backend (win::topmost) enforces it; the persisted choice lives in the shared
+// settings store (also editable from the Settings window).
+const PIN_MODES: { value: "always" | "smart" | "off"; label: string; hint: string }[] = [
   { value: "always", label: "Always on top", hint: "Float above every window." },
   { value: "smart", label: "Smart", hint: "Yield to the window you're using." },
   { value: "off", label: "Unpinned", hint: "Normal window — others can cover it." },
 ];
-
-// localStorage key for the pin preference (persisted in the WebView2 data dir, so
-// it survives relaunches). Default "always" matches the window's `alwaysOnTop`
-// config; old boolean values are migrated.
-const PIN_KEY = "claudedock.pinned";
-
-function readPinMode(): PinMode {
-  const v = localStorage.getItem(PIN_KEY);
-  if (v === "always" || v === "smart" || v === "off") return v;
-  if (v === "false") return "off"; // migrate the old unpinned boolean
-  return "always"; // default (and old "true" / unset)
-}
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);
@@ -58,9 +46,12 @@ function App() {
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
-  // Pin mode. Read once from localStorage; the effect below applies it to the OS
-  // window (via the backend) and re-persists on every change.
-  const [pinMode, setPinMode] = useState<PinMode>(readPinMode);
+  // Pin mode lives in the shared settings store (backend-owned, persisted, and
+  // also editable from the Settings window). The backend applies the saved mode
+  // to the dock at startup, so here we only read it for the icon and write
+  // changes back. Default "always" until the first settings read arrives.
+  useSettingsSync();
+  const pinMode = useSettings((s) => s.settings?.pinMode ?? "always");
 
   useEffect(() => {
     // The backend emits the full canonical list on every change, so we just
@@ -162,14 +153,6 @@ function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  useEffect(() => {
-    // The backend owns the window behavior; we send the chosen mode — on mount
-    // (the window starts pinned per its config) and on every change — and
-    // remember it. See win::topmost / the set_pin_mode command.
-    void invoke("set_pin_mode", { mode: pinMode }).catch(() => {});
-    localStorage.setItem(PIN_KEY, pinMode);
-  }, [pinMode]);
-
   const hidePanel = () => {
     void getCurrentWindow().hide();
   };
@@ -199,6 +182,15 @@ function App() {
           <h1 className="text-sm font-semibold tracking-tight">ClaudeDock</h1>
         </div>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void invoke("toggle_settings").catch(() => {})}
+            title="Settings"
+            aria-label="Settings"
+            className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <SettingsIcon className="h-3.5 w-3.5" />
+          </button>
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <button
@@ -232,7 +224,7 @@ function App() {
                 {PIN_MODES.map((m) => (
                   <DropdownMenu.Item
                     key={m.value}
-                    onSelect={() => setPinMode(m.value)}
+                    onSelect={() => void updateSettings({ pinMode: m.value })}
                     className="flex cursor-pointer select-none items-start gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent"
                   >
                     <Check

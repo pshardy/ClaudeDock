@@ -48,6 +48,21 @@ pub fn on_gone(session_id: &str) {
 pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     let sid = &snap.session_id;
 
+    let cfg = crate::settings::read(app);
+    // Gate -1: notifications turned off globally in Settings → never toast.
+    if !cfg.notifications_enabled {
+        logging::log(&format!(
+            "SUPPRESS notify session={sid} reason=notifications-disabled"
+        ));
+        return;
+    }
+    // Gate -1b: the session is hidden from the panel (SDK/agent sessions, when
+    // that setting is on) → don't raise attention for a row the user can't see.
+    if cfg.hide_sdk_sessions && snap.host == "SDK" {
+        logging::log(&format!("SUPPRESS notify session={sid} reason=hidden-sdk"));
+        return;
+    }
+
     // Gate 0: the user muted this session → never toast it.
     if snap.muted {
         logging::log(&format!("SUPPRESS notify session={sid} reason=muted"));

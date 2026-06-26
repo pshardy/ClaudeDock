@@ -9,6 +9,7 @@ mod hooks;
 mod ipc;
 mod logging;
 mod notify;
+mod settings;
 mod state;
 mod term;
 mod tray;
@@ -27,22 +28,12 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 /// Geometry we persist for the panel. Not visibility — the tray owns show/hide.
 const PANEL_STATE_FLAGS: StateFlags = StateFlags::POSITION.union(StateFlags::SIZE);
 
-/// Flip launch-on-login and reconcile the tray checkbox with the real OS state.
-fn toggle_autostart<R: Runtime>(app: &AppHandle<R>, item: &CheckMenuItem<R>) {
-    let mgr = app.autolaunch();
-    let enabled_now = mgr.is_enabled().unwrap_or(false);
-    let res = if enabled_now { mgr.disable() } else { mgr.enable() };
-    match res {
-        Ok(()) => {
-            let state = mgr.is_enabled().unwrap_or(!enabled_now);
-            let _ = item.set_checked(state);
-            logging::log(&format!("autostart {}", if state { "enabled" } else { "disabled" }));
-        }
-        Err(e) => {
-            // Reconcile the checkbox back to the unchanged real state.
-            let _ = item.set_checked(enabled_now);
-            logging::log(&format!("autostart toggle failed: {e}"));
-        }
+/// Show (and focus) the standalone Settings window, creating nothing — it's a
+/// static window declared in tauri.conf.json that starts hidden.
+fn show_settings<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 
@@ -164,8 +155,10 @@ pub fn run() {
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
             commands::set_muted::set_session_muted,
-            commands::set_pin_mode::set_pin_mode,
             commands::set_session_name::set_session_name,
+            commands::settings::get_settings,
+            commands::settings::set_settings,
+            commands::settings::toggle_settings,
             commands::term::term_create,
             commands::term::term_drag_create,
             commands::term::term_close,
@@ -199,9 +192,9 @@ pub fn run() {
                 );
             }
             // Capture the dock window's handle and start the smart-pin z-order
-            // watcher (Windows-only). The frontend sends the desired pin state via
-            // the `set_pin_mode` command once it mounts; the watcher then keeps the
-            // dock above all windows except the one you're actively using.
+            // watcher (Windows-only). The persisted pin mode is applied just below
+            // (from `loaded_settings`); the watcher then keeps the dock above all
+            // windows except the one you're actively using.
             #[cfg(windows)]
             if let Some(dock) = app.get_webview_window("main") {
                 match dock.hwnd() {
@@ -218,6 +211,16 @@ pub fn run() {
                     Err(e) => logging::log(&format!("pin: could not resolve viewport HWND: {e}")),
                 }
             }
+            // The Settings window must float above the dock when in front, even
+            // when pinned Always — register it so the z-order watcher yields the
+            // dock below it while it's focused.
+            #[cfg(windows)]
+            if let Some(s) = app.get_webview_window("settings") {
+                match s.hwnd() {
+                    Ok(h) => win::topmost::init_settings(h.0 as isize),
+                    Err(e) => logging::log(&format!("pin: could not resolve settings HWND: {e}")),
+                }
+            }
             // The drag badge must be transparent to hit-testing: WindowFromPoint
             // at drag-release has to see the Explorer window underneath it, and
             // a click-through window can never steal focus mid-drag. It starts
@@ -230,6 +233,14 @@ pub fn run() {
                     commands::term::BADGE_PARK,
                 ));
             }
+
+            // User settings: load from disk (defaults if absent), apply the
+            // persisted pin mode to the dock's z-order before the frontend
+            // mounts, and expose the store so commands + backend gates read it.
+            let loaded_settings = settings::load(app.handle());
+            #[cfg(windows)]
+            win::topmost::set_mode(&loaded_settings.pin_mode);
+            app.manage(settings::SettingsStore::new(loaded_settings));
 
             // Embedded terminals: the PTY manager and the shell-pid map the
             // watcher reads at session discovery to tag dock-hosted sessions.
@@ -291,6 +302,8 @@ pub fn run() {
 
             let show_item =
                 MenuItem::with_id(app, "show", "Show / Hide", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let install_item = MenuItem::with_id(
                 app,
                 "install_hooks",
@@ -312,12 +325,15 @@ pub fn run() {
                 MenuItem::with_id(app, "quit", "Quit ClaudeDock", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &install_item, &autostart_item, &quit_item],
+                &[&show_item, &settings_item, &install_item, &autostart_item, &quit_item],
             )?;
 
-            // The menu-event closure needs its own handle to the checkbox so it
-            // can reconcile the checkmark after toggling autostart.
-            let autostart_cb = autostart_item.clone();
+            // Park the autostart checkbox in managed state so the Settings window
+            // (via `settings::update`) and this tray menu keep its checkmark in
+            // sync — both go through the one settings mutation path.
+            app.manage(settings::AutostartItem(std::sync::Mutex::new(
+                autostart_item.clone(),
+            )));
             let mut tray_builder = TrayIconBuilder::with_id(tray::TRAY_ID)
                 .tooltip("ClaudeDock")
                 .menu(&menu)
@@ -325,6 +341,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => toggle_panel(app),
+                    "settings" => show_settings(app),
                     "install_hooks" => {
                         // Surface the panel and let the frontend show the consent
                         // dialog (the exact entries + Install/Skip), rather than
@@ -332,7 +349,19 @@ pub fn run() {
                         show_panel(app);
                         let _ = app.emit("open-hook-consent", ());
                     }
-                    "autostart" => toggle_autostart(app, &autostart_cb),
+                    "autostart" => {
+                        // Flip just this field, routed through the one settings
+                        // mutation path (toggles the OS entry, reconciles this
+                        // checkbox, persists, broadcasts to the Settings window).
+                        let enabled = settings::read(app).autostart;
+                        settings::update(
+                            app,
+                            settings::SettingsPatch {
+                                autostart: Some(!enabled),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     "quit" => {
                         // Embedded shells are child processes: quitting kills
                         // them and any Claude session inside. Confirm first
@@ -402,6 +431,12 @@ pub fn run() {
                     "main" => {
                         let _ = window.hide();
                         sync_viewport(window.app_handle(), false);
+                        api.prevent_close();
+                    }
+                    // The Settings window hides (the app lives in the tray); its
+                    // state is already persisted on every change.
+                    "settings" => {
+                        let _ = window.hide();
                         api.prevent_close();
                     }
                     // Alt+F4 on the viewport behaves like its hide control:

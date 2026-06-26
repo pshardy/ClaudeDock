@@ -1185,11 +1185,14 @@ fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionR
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
 
     // Tray attention: a badge while anything waits (insight with the panel
-    // closed). Only touch the tray when the count actually changes.
+    // closed). Only touch the tray when the count actually changes. Hidden
+    // SDK/agent sessions are excluded so the badge matches what the panel shows.
+    let hide_sdk = crate::settings::read(app).hide_sdk_sessions;
     let waiting = st
         .sessions
         .values()
         .filter(|f| f.snap.activity == Activity::Waiting)
+        .filter(|f| !(hide_sdk && f.snap.host == "SDK"))
         .count();
     if waiting != st.tray_waiting {
         st.tray_waiting = waiting;

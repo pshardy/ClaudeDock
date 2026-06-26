@@ -127,3 +127,21 @@ export interface Session {
   ended_at: number | null;
   end_reason: string | null;
 }
+
+/** App settings — mirrors the Rust `Settings` struct (camelCase on the wire).
+ *  The backend owns the canonical copy; every window reads it via `get_settings`
+ *  and stays in sync through the `settings-update` event. */
+export interface AppSettings {
+  /** Hide SDK-hosted agent sessions (e.g. Rider's AI-Assistant ACP agent). */
+  hideSdkSessions: boolean;
+  /** Master switch for native "needs input" toasts. */
+  notificationsEnabled: boolean;
+  /** Dock window pinning. */
+  pinMode: "always" | "smart" | "off";
+  /** Embedded-terminal font size (px). */
+  terminalFontSize: number;
+  /** Auto-run `claude` in newly created dock terminals. */
+  autoRunClaude: boolean;
+  /** Launch ClaudeDock at login (reflected from the OS). */
+  autostart: boolean;
+}

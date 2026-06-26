@@ -13,6 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { SessionRow } from "./SessionRow";
 import { useSessions } from "@/store/sessions";
+import { useSettings } from "@/store/settings";
 import type { Activity, Session } from "@/types";
 
 const PRIORITY: Record<Activity, number> = {
@@ -45,17 +46,25 @@ function sortSessions(sessions: Session[]): Session[] {
 export function SessionList() {
   const sessions = useSessions((s) => s.sessions);
   const ready = useSessions((s) => s.ready);
+  // Hide SDK-hosted agent sessions (Rider's AI Assistant, SDK scripts) when the
+  // setting is on. `host === "SDK"` is what `host_from_entrypoint` derives for
+  // `entrypoint:"sdk-ts"`. Default to hiding until settings load.
+  const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
   const [showEnded, setShowEnded] = useState(false);
+  const visible = useMemo(
+    () => (hideSdk ? sessions.filter((s) => s.host !== "SDK") : sessions),
+    [sessions, hideSdk],
+  );
   const live = useMemo(
-    () => sortSessions(sessions.filter((s) => s.ended_at == null)),
-    [sessions],
+    () => sortSessions(visible.filter((s) => s.ended_at == null)),
+    [visible],
   );
   const ended = useMemo(
     () =>
-      sessions
+      visible
         .filter((s) => s.ended_at != null)
         .sort((a, b) => (b.ended_at ?? 0) - (a.ended_at ?? 0)),
-    [sessions],
+    [visible],
   );
   // Recomputed each render; the list re-renders on every backend emit (~2.5s),
   // which is frequent enough to keep relative timestamps fresh without a ticker.

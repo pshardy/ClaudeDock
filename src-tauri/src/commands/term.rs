@@ -20,11 +20,14 @@ pub fn term_create(
     run_claude: Option<bool>,
     resume_session_id: Option<String>,
 ) -> Result<TermInfo, String> {
+    // The caller may force it (e.g. a resume always runs claude); otherwise the
+    // user's "auto-run claude in new terminals" setting decides.
+    let run_claude = run_claude.unwrap_or_else(|| crate::settings::read(&app).auto_run_claude);
     mgr.create(
         &app,
         pids.inner(),
         &cwd,
-        run_claude.unwrap_or(true),
+        run_claude,
         resume_session_id.as_deref(),
     )
 }
@@ -157,7 +160,9 @@ pub async fn term_drag_create(
     match outcome {
         crate::win::DropResult::Folder(path) => {
             crate::logging::log(&format!("TERM drag-create -> {path}"));
-            mgr.create(&app, pids.inner(), &path, true, None).map(|_| ())
+            let run_claude = crate::settings::read(&app).auto_run_claude;
+            mgr.create(&app, pids.inner(), &path, run_claude, None)
+                .map(|_| ())
         }
         crate::win::DropResult::OurWindow => Ok(()),
         crate::win::DropResult::Cancelled => {

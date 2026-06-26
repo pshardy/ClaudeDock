@@ -1,0 +1,40 @@
+// Settings RPC: read the current app settings and apply a new set. The frontend
+// holds the whole `Settings` object and sends it back wholesale; `update` diffs
+// it against the store to run only the side effects that changed (see
+// `settings::update`), so a no-op save never re-toggles the OS autostart.
+
+use crate::settings::{self, Settings, SettingsPatch};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_autostart::ManagerExt;
+
+/// Toggle the standalone Settings window — the panel's gear button. Hides it if
+/// it's already open, otherwise shows and focuses it (it's a static, hidden-at-
+/// startup window). Closing it just hides, matching the tray-lives-on pattern.
+#[tauri::command]
+pub fn toggle_settings(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
+        if window.is_visible().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+/// Current settings, with `autostart` reflecting the live OS state (it can be
+/// changed outside the app, so don't trust the persisted copy on read).
+#[tauri::command]
+pub fn get_settings(app: AppHandle) -> Settings {
+    let mut s = settings::read(&app);
+    s.autostart = app.autolaunch().is_enabled().unwrap_or(s.autostart);
+    s
+}
+
+/// Apply a partial settings change (only the fields the user touched); returns
+/// the reconciled result (autostart may differ from the request if the registry
+/// write failed). Broadcasts `settings-update` to every window.
+#[tauri::command]
+pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> Settings {
+    settings::update(&app, patch)
+}

@@ -1,0 +1,191 @@
+// User settings: the app's own preferences, persisted to
+// `app_config_dir/settings.json` and shared with every webview (main / terminal
+// / settings) via a `settings-update` event so all windows stay in lockstep.
+//
+// This is the single source of truth for app prefs. Two values keep an external
+// authoritative source and are reflected, not duplicated:
+//   - `autostart` lives in the OS (registry Run entry via tauri-plugin-autostart);
+//     we read it live and toggle it, never trusting the persisted copy.
+//   - pin mode's runtime effect lives in `win::topmost` (global z-order state);
+//     we drive it from here so the header dropdown and the Settings window agree.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Mutex, RwLock};
+use tauri::menu::CheckMenuItem;
+use tauri::{AppHandle, Emitter, Manager, Runtime, Wry};
+use tauri_plugin_autostart::ManagerExt;
+
+/// The persisted + broadcast settings. `camelCase` on the wire to match the
+/// frontend's invoke convention (and so the TS `AppSettings` type maps 1:1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// Hide SDK-hosted agent sessions (e.g. Rider's AI-Assistant ACP agent),
+    /// which are headless and not terminals the user opened. Default on.
+    pub hide_sdk_sessions: bool,
+    /// Master switch for native "needs input" toasts.
+    pub notifications_enabled: bool,
+    /// Dock window pinning: "always" | "smart" | "off" (see `win::topmost`).
+    pub pin_mode: String,
+    /// Embedded-terminal font size (px), shared by all panes.
+    pub terminal_font_size: u32,
+    /// Auto-run `claude` in newly created dock terminals.
+    pub auto_run_claude: bool,
+    /// Launch ClaudeDock at login. Reflected from the OS at read time — the
+    /// persisted value is advisory and always re-reconciled against the registry.
+    pub autostart: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            hide_sdk_sessions: true,
+            notifications_enabled: true,
+            pin_mode: "always".to_string(),
+            terminal_font_size: 14,
+            auto_run_claude: true,
+            autostart: false,
+        }
+    }
+}
+
+/// A partial update from a window: only the fields the user actually touched are
+/// `Some`. Sending a patch (rather than a full `Settings`) is what makes
+/// concurrent edits from different surfaces safe — a font-size change can never
+/// carry a stale `autostart`/`pinMode` and revert what another window just set.
+/// All-`None` (e.g. `..Default::default()`) is a valid no-op patch.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub hide_sdk_sessions: Option<bool>,
+    pub notifications_enabled: Option<bool>,
+    pub pin_mode: Option<String>,
+    pub terminal_font_size: Option<u32>,
+    pub auto_run_claude: Option<bool>,
+    pub autostart: Option<bool>,
+}
+
+/// In-memory canonical settings, written by `update` and read by commands and
+/// backend gates. `RwLock` because reads (the notify gate, terminal spawn) far
+/// outnumber writes (a user toggling a switch).
+pub type SettingsStore = RwLock<Settings>;
+
+/// The tray's "Start at login" checkbox, parked in managed state so both the
+/// tray menu handler and the Settings window (via `update`) can keep its
+/// checkmark in sync. Mutex-wrapped to be `Sync` for `manage`.
+pub struct AutostartItem(pub Mutex<CheckMenuItem<Wry>>);
+
+fn settings_path<R: Runtime>(app: &AppHandle<R>) -> PathBuf {
+    app.path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("settings.json")
+}
+
+/// Load settings from disk at startup, tolerating a missing or unparseable file
+/// (→ defaults), then overlay the live OS autostart state. Call once before
+/// `manage`-ing the store.
+pub fn load<R: Runtime>(app: &AppHandle<R>) -> Settings {
+    let mut settings = std::fs::read_to_string(settings_path(app))
+        .ok()
+        .and_then(|c| serde_json::from_str::<Settings>(&c).ok())
+        .unwrap_or_default();
+    settings.autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    settings
+}
+
+/// Persist settings to `settings.json` (best-effort; a write failure is logged
+/// by the caller path, never fatal).
+pub fn save<R: Runtime>(app: &AppHandle<R>, settings: &Settings) {
+    let path = settings_path(app);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Current settings from the managed store (defaults if not yet managed).
+pub fn read<R: Runtime>(app: &AppHandle<R>) -> Settings {
+    app.try_state::<SettingsStore>()
+        .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+/// Apply a partial update: merge the patch into the current settings, run side
+/// effects only for fields that actually changed, persist, and broadcast
+/// `settings-update` to all windows. Returns the reconciled settings (autostart
+/// reflects the real OS result, which can differ if the registry write failed).
+///
+/// This is the one mutation path — both the `set_settings` command and the tray
+/// autostart item go through it. The whole read-merge-write happens under the
+/// store's write lock so two concurrent updates (e.g. the tray and the settings
+/// window) serialize instead of clobbering each other, and a patch only ever
+/// touches the fields it names — so no surface can revert another's change.
+pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings {
+    let Some(store) = app.try_state::<SettingsStore>() else {
+        // Store not managed yet (pre-setup) — nothing to update.
+        return Settings::default();
+    };
+
+    let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+    let prev = guard.clone();
+    let mut next = prev.clone();
+    if let Some(v) = patch.hide_sdk_sessions {
+        next.hide_sdk_sessions = v;
+    }
+    if let Some(v) = patch.notifications_enabled {
+        next.notifications_enabled = v;
+    }
+    if let Some(v) = patch.pin_mode {
+        next.pin_mode = v;
+    }
+    if let Some(v) = patch.terminal_font_size {
+        next.terminal_font_size = v;
+    }
+    if let Some(v) = patch.auto_run_claude {
+        next.auto_run_claude = v;
+    }
+    if let Some(v) = patch.autostart {
+        next.autostart = v;
+    }
+
+    // Pin mode → dock z-order. Idempotent, but only touch it on change.
+    if next.pin_mode != prev.pin_mode {
+        #[cfg(windows)]
+        crate::win::topmost::set_mode(&next.pin_mode);
+    }
+
+    // Autostart → OS registry. The registry is the source of truth; reconcile
+    // `next.autostart` to whatever actually took effect, and sync the tray box.
+    if next.autostart != prev.autostart {
+        let mgr = app.autolaunch();
+        let res = if next.autostart { mgr.enable() } else { mgr.disable() };
+        if let Err(e) = res {
+            crate::logging::log(&format!("autostart toggle failed: {e}"));
+        }
+        next.autostart = mgr.is_enabled().unwrap_or(prev.autostart);
+        set_autostart_checked(app, next.autostart);
+        crate::logging::log(&format!(
+            "autostart {}",
+            if next.autostart { "enabled" } else { "disabled" }
+        ));
+    }
+
+    *guard = next.clone();
+    drop(guard); // release before the file write + emit (no I/O under the lock)
+
+    save(app, &next);
+    let _ = app.emit("settings-update", &next);
+    next
+}
+
+/// Reconcile the tray "Start at login" checkmark, if the item is managed.
+fn set_autostart_checked<R: Runtime>(app: &AppHandle<R>, checked: bool) {
+    if let Some(item) = app.try_state::<AutostartItem>() {
+        let guard = item.0.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = guard.set_checked(checked);
+    }
+}

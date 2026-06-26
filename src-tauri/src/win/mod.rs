@@ -50,8 +50,8 @@ pub fn wait_for_drop_folder(
 ) -> DropResult {
     DropResult::NotAFolder
 }
-// Smart-pin z-order watcher. `pub` so the `set_pin_mode` command and startup wiring
-// in lib.rs can reach it. Windows-only (no-op elsewhere; the command guards it).
+// Smart-pin z-order watcher. `pub` so the settings update path and startup
+// wiring in lib.rs can reach it. Windows-only (no-op elsewhere; callers guard it).
 #[cfg(windows)]
 pub mod topmost;
 

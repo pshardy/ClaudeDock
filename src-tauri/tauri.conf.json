@@ -39,6 +39,19 @@
         "resizable": true
       },
       {
+        "label": "settings",
+        "title": "ClaudeDock Settings",
+        "url": "settings.html",
+        "width": 480,
+        "height": 600,
+        "minWidth": 380,
+        "minHeight": 360,
+        "visible": false,
+        "decorations": true,
+        "resizable": true,
+        "skipTaskbar": false
+      },
+      {
         "label": "dragbadge",
         "title": "",
         "url": "badge.html",

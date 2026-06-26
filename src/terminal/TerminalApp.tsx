@@ -16,23 +16,18 @@
 // page zoom would blur the canvas renderer, while a font-size change reflows
 // the PTY properly. The size is shared by all panes and persisted.
 
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { XtermPane } from "./XtermPane";
 import { useTerminals } from "@/store/terminals";
+import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { shortPath } from "@/lib/format";
 import type { TerminalsPayload } from "@/types";
 
-const FONT_KEY = "claudedock.term.fontsize";
 const FONT_DEFAULT = 14;
 const FONT_MIN = 9;
 const FONT_MAX = 28;
-
-function readFontSize(): number {
-  const v = Number(localStorage.getItem(FONT_KEY));
-  return Number.isFinite(v) && v >= FONT_MIN && v <= FONT_MAX ? v : FONT_DEFAULT;
-}
 
 /** Browser shortcuts WebView2 would act on before the terminal can. Kept as
  *  one predicate so a newly discovered accelerator has exactly one home. */
@@ -50,7 +45,9 @@ export default function TerminalApp() {
   const terminals = useTerminals((s) => s.terminals);
   const selected = useTerminals((s) => s.selected);
   const setPayload = useTerminals((s) => s.setPayload);
-  const [fontSize, setFontSize] = useState<number>(readFontSize);
+  // Font size is a shared setting (so the Settings window can change it too).
+  useSettingsSync();
+  const fontSize = useSettings((s) => s.settings?.terminalFontSize ?? FONT_DEFAULT);
 
   useEffect(() => {
     // Subscribe first, then seed — same ordering discipline as the panel.
@@ -66,14 +63,13 @@ export default function TerminalApp() {
   }, [setPayload]);
 
   useEffect(() => {
-    localStorage.setItem(FONT_KEY, String(fontSize));
-  }, [fontSize]);
-
-  useEffect(() => {
     const zoom = (delta: number) => {
-      setFontSize((s) =>
-        delta === 0 ? FONT_DEFAULT : Math.min(FONT_MAX, Math.max(FONT_MIN, s + delta)),
-      );
+      // Read the freshest value from the store (this effect runs once, so a
+      // captured `fontSize` would go stale) and persist the change for all panes.
+      const cur = useSettings.getState().settings?.terminalFontSize ?? FONT_DEFAULT;
+      const next =
+        delta === 0 ? FONT_DEFAULT : Math.min(FONT_MAX, Math.max(FONT_MIN, cur + delta));
+      if (next !== cur) void updateSettings({ terminalFontSize: next });
     };
     // Capture phase: beat WebView2 to the key. Zoom chords are consumed here
     // (preventDefault + stopPropagation — the PTY must not see them); the rest

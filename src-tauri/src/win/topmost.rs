@@ -42,12 +42,19 @@ static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// dock → viewport → everything else), and focusing the viewport counts as
 /// "ours" so typing in an embedded terminal never makes the dock yield.
 static VIEWPORT_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Raw handle of the Settings window. Unlike the viewport, this one must sit
+/// *above* the dock when it's in front — it's the app's own config surface and
+/// has to be usable even when the dock is pinned `Always`. So while it's the
+/// foreground window the dock yields below it in every mode; the pin is restored
+/// the moment focus moves elsewhere. 0 = not yet known / no settings window.
+static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Our view of the viewport's topmost flag (see `DOCK_TOPMOST`).
 static VIEWPORT_TOPMOST: AtomicBool = AtomicBool::new(true);
 /// Current pin mode, as a `PinMode` u8. Default `Always` matches the window's
-/// `alwaysOnTop: true` config until the frontend sends the persisted choice. Only
-/// `Smart` makes the foreground hook re-stack the dock; `Always`/`Off` set the
-/// topmost flag once and the callback no-ops.
+/// `alwaysOnTop: true` config until the persisted choice is applied. `Smart`
+/// makes the foreground hook re-stack the dock on every change; `Always` is
+/// set-once except that it still yields below the Settings window while that's
+/// in front; `Off` leaves the dock a normal window and the callback no-ops.
 static MODE: AtomicU8 = AtomicU8::new(2); // 2 == PinMode::Always
 /// Our view of the dock's current topmost flag — matches the `alwaysOnTop: true`
 /// window config at startup. Lets `place_below` skip the topmost-clearing call in
@@ -133,7 +140,7 @@ impl Fg {
 }
 
 /// Store the dock handle and spawn the foreground-watcher thread. Call once at
-/// startup, before any `set_pin_mode`. The thread lives for the process lifetime.
+/// startup, before any `set_mode`. The thread lives for the process lifetime.
 pub fn init(dock_hwnd: isize) {
     DOCK_HWND.store(dock_hwnd, Ordering::SeqCst);
     std::thread::spawn(|| unsafe { run_hook_thread() });
@@ -143,6 +150,17 @@ pub fn init(dock_hwnd: isize) {
 /// Call once at startup, after `init`. Safe if never called (no viewport).
 pub fn init_viewport(viewport_hwnd: isize) {
     VIEWPORT_HWND.store(viewport_hwnd, Ordering::SeqCst);
+}
+
+/// Register the Settings window so the dock yields below it while it's in front.
+/// Call once at startup, after `init`. Safe if never called.
+pub fn init_settings(settings_hwnd: isize) {
+    SETTINGS_HWND.store(settings_hwnd, Ordering::SeqCst);
+}
+
+fn is_settings_window(hwnd: HWND) -> bool {
+    let s = SETTINGS_HWND.load(Ordering::SeqCst);
+    s != 0 && hwnd.0 as isize == s
 }
 
 /// Set the pin mode (applies to the dock and, when registered, the viewport).
@@ -201,12 +219,33 @@ unsafe extern "system" fn win_event_proc(
     _dwms: u32,
 ) {
     // EVENT_SYSTEM_FOREGROUND is always OBJID_WINDOW (0); ignore stray object ids.
-    // Only Smart mode re-stacks on focus changes — Always/Off are set once.
-    if id_object != 0 || current_mode() != PinMode::Smart {
+    if id_object != 0 {
         return;
     }
-    if let Some(dock) = dock_hwnd() {
-        apply(dock, hwnd);
+    let Some(dock) = dock_hwnd() else { return };
+    match current_mode() {
+        // Smart re-stacks on every change; this already keeps the Settings window
+        // above the dock (it classifies as a normal foreground window → yield).
+        PinMode::Smart => apply(dock, hwnd),
+        // Always is otherwise set-once, but the Settings window must still be
+        // usable over the pin: yield below it while it's in front, then restore
+        // the pin the instant focus leaves it (skip the re-top when already up,
+        // so app-to-app switches don't churn the z-order).
+        PinMode::Always => {
+            if is_settings_window(hwnd) {
+                place_below(dock, hwnd, &DOCK_TOPMOST);
+                if let Some(vp) = viewport_hwnd() {
+                    place_below(vp, dock, &VIEWPORT_TOPMOST);
+                }
+            } else if !DOCK_TOPMOST.load(Ordering::SeqCst) {
+                set_topmost(dock, &DOCK_TOPMOST, true);
+                if let Some(vp) = viewport_hwnd() {
+                    set_topmost(vp, &VIEWPORT_TOPMOST, true);
+                }
+            }
+        }
+        // Off: the dock is a normal window; nothing to enforce.
+        PinMode::Off => {}
     }
 }
 
