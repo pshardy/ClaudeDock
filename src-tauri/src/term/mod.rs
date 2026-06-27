@@ -332,6 +332,65 @@ impl TermManager {
         Ok(())
     }
 
+    /// "Promote to full terminal": hand the session off to a standalone OS
+    /// terminal that outlives ClaudeDock, then drop the dock's copy of it.
+    ///
+    /// A live ConPTY can't be migrated between processes (the pseudoconsole is
+    /// owned by whoever created it — us), so this is a *resume hand-off*: the
+    /// standalone terminal re-attaches to the conversation via
+    /// `claude --resume <id>`. The whole transcript is preserved on disk; the
+    /// only thing a restart loses is an in-flight turn. `resume_session_id` is
+    /// the live session the panel sees inside this terminal, if any; it's gated
+    /// by the same transcript check as `create`, so a bare shell or a
+    /// vanished conversation degrades to a plain terminal opened in the folder.
+    ///
+    /// The standalone terminal is launched FIRST: only once it has actually
+    /// started do we close the managed terminal, so a launch failure can never
+    /// kill the user's running session.
+    pub fn promote<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        pids: &ShellPids,
+        id: &str,
+        resume_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let cwd = {
+            let st = self.lock();
+            st.terms
+                .get(id)
+                .ok_or_else(|| "That terminal is no longer open.".to_string())?
+                .info
+                .cwd
+                .clone()
+        };
+        // Same guard as `create`'s resume path: well-formed id (Claude's
+        // session_ids are UUIDs, so the char allowlist closes off injection
+        // into the launched command) AND its conversation still exists on disk.
+        let resume = resume_session_id.filter(|&sid| {
+            !sid.is_empty()
+                && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && resume_transcript_exists(app, &cwd, sid)
+        });
+
+        #[cfg(windows)]
+        spawn_standalone_terminal(&cwd, resume)?;
+        #[cfg(not(windows))]
+        {
+            let _ = resume;
+            return Err("Promote to full terminal is only supported on Windows.".to_string());
+        }
+
+        logging::log(&format!(
+            "TERM promote id={id} resume={} cwd={cwd}",
+            resume.unwrap_or("-")
+        ));
+        // The standalone terminal has been launched (it resumes the session
+        // from the transcript): drop the dock's copy now — graceful ConPTY
+        // teardown kills the old shell/claude, which also stops it writing the
+        // transcript the new one is about to read.
+        self.close(app, pids, id)
+    }
+
     /// Keystrokes from xterm.js, verbatim. Never translate `\r` → `\r\n`:
     /// ConPTY cooks input itself and a doubled newline double-executes.
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
@@ -529,18 +588,33 @@ fn show_viewport<R: Runtime>(app: &AppHandle<R>, focus: bool) {
             let hwnd = panel.hwnd().ok()?.0 as isize;
             let (wx, wy, ww, wh) = crate::win::monitor::work_area_of(hwnd)?;
             // Keep the user's last viewport width (the window-state plugin
-            // persists it); only the position is always recomputed.
-            let desired_w = vp.outer_size().map(|s| s.width as i32).unwrap_or(720);
-            Some(placement::place_viewport(
+            // persists it); only the position is always recomputed. Read the
+            // INNER size to match `set_size` below, which writes the inner
+            // (client) size: measuring with `outer_size` and writing it back
+            // through `set_size` re-applies the window frame each select on a
+            // resizable window, so the viewport crept wider every switch. The
+            // skip-when-unchanged guard below also stops any redundant resize.
+            let cur = vp.inner_size().ok();
+            let desired_w = cur.map(|s| s.width as i32).unwrap_or(720);
+            let rect = placement::place_viewport(
                 placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 },
                 placement::Rect { x: wx, y: wy, w: ww, h: wh },
                 desired_w,
                 GAP,
-            ))
+            );
+            Some((rect, cur))
         })();
-        if let Some(r) = placed {
+        if let Some((r, cur)) = placed {
             let _ = vp.set_position(tauri::PhysicalPosition::new(r.x, r.y));
-            let _ = vp.set_size(tauri::PhysicalSize::new(r.w as u32, r.h as u32));
+            // Only resize when the size actually changes — a redundant set_size
+            // fires a resize event → xterm fit() → term_resize reflow for no
+            // reason on a plain switch.
+            let unchanged = cur
+                .map(|s| s.width == r.w as u32 && s.height == r.h as u32)
+                .unwrap_or(false);
+            if !unchanged {
+                let _ = vp.set_size(tauri::PhysicalSize::new(r.w as u32, r.h as u32));
+            }
         }
     }
     let _ = vp.show();
@@ -640,6 +714,50 @@ fn find_in_path(path_var: &str, exe: &str) -> Option<PathBuf> {
         .filter(|p| !p.trim().is_empty())
         .map(|p| Path::new(p.trim()).join(exe))
         .find(|c| c.is_file())
+}
+
+/// Launch a standalone OS terminal in `cwd`, optionally auto-running
+/// `claude --resume <id>` — the survivor end of a "promote to full terminal".
+///
+/// Prefers Windows Terminal (`wt.exe`); falls back to the detected shell in its
+/// own new console window. `-NoExit` keeps the shell open after `claude` exits,
+/// matching a dock terminal (where the shell outlives the session). The spawned
+/// process is deliberately NOT tracked or reaped: it must outlive ClaudeDock,
+/// which is the whole point — Windows doesn't kill children on parent exit, and
+/// we never put it in a kill-on-close job, so it persists on its own.
+#[cfg(windows)]
+fn spawn_standalone_terminal(cwd: &str, resume: Option<&str>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    /// Give the fallback shell its own console window (and detach it from our
+    /// GUI process, which has no console of its own to share).
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let shell = detect_shell();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let command = resume.map(|id| format!("claude --resume {id}"));
+
+    let mut cmd = if let Some(wt) = find_in_path(&path, "wt.exe") {
+        // wt.exe -d <cwd> <shell> -NoLogo -NoExit [-Command "claude --resume <id>"]
+        let mut c = Command::new(wt);
+        c.arg("-d").arg(cwd).arg(&shell).arg("-NoLogo").arg("-NoExit");
+        c
+    } else {
+        // Fallback: the shell in its own console window, started in `cwd`.
+        let mut c = Command::new(&shell);
+        c.current_dir(cwd)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .arg("-NoLogo")
+            .arg("-NoExit");
+        c
+    };
+    if let Some(command) = command {
+        cmd.arg("-Command").arg(command);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't open a standalone terminal: {e}"))
 }
 
 /// Normalize a folder path for ConPTY/CommandBuilder: backslashes, no trailing

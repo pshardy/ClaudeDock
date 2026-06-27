@@ -90,6 +90,23 @@ pub fn term_rename(
     mgr.rename(&app, &id, &title)
 }
 
+/// Promote a terminal to a standalone OS terminal that outlives ClaudeDock,
+/// then drop it from the dock. A live ConPTY can't be migrated between
+/// processes, so this is a resume hand-off: the standalone terminal re-attaches
+/// to the conversation via `claude --resume <id>`. `resume_session_id` is the
+/// live session the panel sees inside this terminal, if any (null/absent → a
+/// plain terminal opens in the folder).
+#[tauri::command]
+pub fn term_promote(
+    app: AppHandle,
+    mgr: State<'_, TermManager>,
+    pids: State<'_, ShellPids>,
+    id: String,
+    resume_session_id: Option<String>,
+) -> Result<(), String> {
+    mgr.promote(&app, pids.inner(), &id, resume_session_id.as_deref())
+}
+
 /// Seed both webviews on mount — same payload shape as `terminals-update`.
 #[tauri::command]
 pub fn term_list(mgr: State<'_, TermManager>) -> TerminalsPayload {

@@ -9,9 +9,9 @@
 // same colors as the session rows — so the terminal list alone answers "which
 // of my quick sessions needs me".
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SquareTerminal, X } from "lucide-react";
+import { SquareArrowOutUpRight, SquareTerminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { sessionName, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
@@ -73,6 +73,33 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
   const close = (e: React.MouseEvent) => {
     e.stopPropagation();
     void invoke("term_close", { id: term.id }).catch(() => {});
+  };
+
+  // "Promote to full terminal": hand the terminal off to a standalone window
+  // that keeps running after ClaudeDock closes, then drop this row. A live
+  // ConPTY can't be migrated between processes, so the backend resumes the
+  // running session (claude --resume) in the new window; a bare shell just
+  // reopens in its folder.
+  //
+  // A ref (not state) guards against a double-click firing two promotes — that
+  // would spawn two windows and resume the same session twice (two writers on
+  // one transcript). The row unmounts on success so the guard resets itself;
+  // on failure we clear it so a retry is possible.
+  const promoting = useRef(false);
+  const promote = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (promoting.current) return;
+    promoting.current = true;
+    void invoke("term_promote", { id: term.id, resumeSessionId: sessionId }).catch(
+      (err: unknown) => {
+        promoting.current = false;
+        useSessions
+          .getState()
+          .setFocusError(
+            typeof err === "string" ? err : "Couldn't promote that terminal.",
+          );
+      },
+    );
   };
 
   return (
@@ -149,6 +176,17 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
             className={cn("relative inline-flex h-2 w-2 rounded-full", DOT[activity].dot)}
           />
         </span>
+      )}
+      {term.alive && (
+        <button
+          type="button"
+          onClick={promote}
+          title="Promote to full terminal — reopens it in a standalone window that keeps running after ClaudeDock closes (a running Claude session is resumed)"
+          aria-label="Promote to full terminal"
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+        >
+          <SquareArrowOutUpRight className="h-3 w-3" />
+        </button>
       )}
       <button
         type="button"
