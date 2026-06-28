@@ -354,6 +354,16 @@ pub fn start<R: Runtime>(
         let mut inferencer = jsonl_infer::Inferencer::new(claude_dir.join("projects"));
         // Duplicate-id sets from the previous cycle, to log only on change.
         let mut last_dupes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Usage re-poll: the helper overwrites this snapshot on every Status
+        // report from any session — even when that session's live pipe write
+        // timed out, or when an IDE-hosted session reports too rarely to keep
+        // the live feed warm. Account usage is the same global quota regardless
+        // of which session reported it, so re-feeding the freshest snapshot when
+        // it changes on disk keeps the strip current instead of frozen on the
+        // last report that happened to reach the live pipe. Tracked by mtime so
+        // an unchanged snapshot isn't re-fed every cycle.
+        let usage_snapshot = claude_dir.join("claude-dock-usage.json");
+        let mut last_usage_mtime: Option<std::time::SystemTime> = None;
         logging::log(&format!("watching: {}", sessions_dir.display()));
 
         loop {
@@ -426,6 +436,23 @@ pub fn start<R: Runtime>(
             if poll_tx.send(WatcherMsg::Poll(alive)).is_err() {
                 break; // actor gone → app shutting down
             }
+
+            // Re-feed the usage snapshot when it changed since the last cycle.
+            // Routed through the normal handler so it's parsed/reconciled/gated
+            // exactly like a live Status event (its original `ts` rides along —
+            // a stale report shows as stale, never as freshly current).
+            if let Ok(mtime) = std::fs::metadata(&usage_snapshot).and_then(|m| m.modified()) {
+                if last_usage_mtime != Some(mtime) {
+                    last_usage_mtime = Some(mtime);
+                    if let Ok(content) = std::fs::read_to_string(&usage_snapshot) {
+                        let line = content.trim();
+                        if !line.is_empty() {
+                            crate::ipc::process_event_line(&app, "USAGE-REPOLL", line, &poll_tx);
+                        }
+                    }
+                }
+            }
+
             std::thread::sleep(POLL_INTERVAL);
         }
     });
