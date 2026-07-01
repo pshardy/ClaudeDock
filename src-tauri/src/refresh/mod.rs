@@ -21,11 +21,13 @@
 //
 // Lifecycle: nothing runs until the first refresh. The first press cold-starts
 // the session (which does one turn immediately via the prompt argument, so no
-// "is the TUI up yet" typing race); later presses reuse it, typing a
-// one-character ping to trigger another turn. It stays alive until the app exits
-// (dropping the managed state kills the shell). A press while a ping is still in
-// flight is debounced. The singleton is enforced by the state lock: a second
-// refresh can't spawn while one is live.
+// "is the TUI up yet" typing race); the refresh dir is a fresh, untrusted folder,
+// so claude shows its one-time "trust this folder?" prompt first — the drain
+// thread accepts it automatically (see `drain`). Later presses reuse the session,
+// typing a one-character ping to trigger another turn. It stays alive until the
+// app exits (dropping the managed state kills the shell). A press while a ping is
+// still in flight is debounced. The singleton is enforced by the state lock: a
+// second refresh can't spawn while one is live.
 
 use crate::logging;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -56,12 +58,18 @@ const PING: &str = "k";
 const SYSTEM_PROMPT: &str = "You are a usage probe. Reply to every message with \
      exactly the single character: k. Never use tools, never ask questions.";
 
+/// The PTY input handle, shared between the warm-ping writer (`refresh`) and the
+/// drain thread (which presses Enter to accept the one-time folder-trust prompt).
+/// A mutex so those two writers can never interleave a partial line.
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
 /// A live refresh session. Dropping it tears down the shell (and the `claude`
 /// inside), so replacing this on respawn — or clearing it at app exit — is the
 /// shutdown.
 struct Live {
-    /// The PTY input handle — where a warm ping is typed.
-    writer: Box<dyn Write + Send>,
+    /// The PTY input handle — where a warm ping is typed. Shared with the drain
+    /// thread so it can accept the folder-trust prompt (see `drain`).
+    writer: SharedWriter,
     /// Kept so the pseudo-console stays open for the session's life.
     _master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -141,11 +149,13 @@ impl RefreshManager {
         match plan(has_live, now, st.last_action_ms, DEBOUNCE_MS) {
             Action::Debounced => Ok(()),
             Action::Ping => {
-                let live = st.live.as_mut().expect("has_live implies Some");
-                live.writer
-                    .write_all(warm_ping().as_bytes())
-                    .and_then(|()| live.writer.flush())
-                    .map_err(|e| format!("Couldn't ping the refresh session: {e}"))?;
+                let live = st.live.as_ref().expect("has_live implies Some");
+                {
+                    let mut w = live.writer.lock().unwrap_or_else(|p| p.into_inner());
+                    w.write_all(warm_ping().as_bytes())
+                        .and_then(|()| w.flush())
+                        .map_err(|e| format!("Couldn't ping the refresh session: {e}"))?;
+                }
                 st.last_action_ms = now;
                 logging::log("REFRESH ping (warm)");
                 Ok(())
@@ -192,26 +202,33 @@ impl RefreshManager {
             .master
             .try_clone_reader()
             .map_err(|e| format!("Couldn't read from the refresh terminal: {e}"))?;
-        let mut writer = pair
+        let writer = pair
             .master
             .take_writer()
             .map_err(|e| format!("Couldn't write to the refresh terminal: {e}"))?;
+        // Shared so the drain thread can also write (to accept the folder-trust
+        // prompt) without racing this thread's warm pings.
+        let writer: SharedWriter = Arc::new(Mutex::new(writer));
 
         // Launch claude. The console input buffer holds the line until the shell
         // reads it, so writing right after spawn is race-free (same as dock
         // terminals). The trailing prompt arg makes it run one turn on its own.
-        writer
-            .write_all(launch_line(&uuid).as_bytes())
-            .and_then(|()| writer.flush())
-            .map_err(|e| format!("Couldn't launch the refresh session: {e}"))?;
+        {
+            let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
+            w.write_all(launch_line(&uuid).as_bytes())
+                .and_then(|()| w.flush())
+                .map_err(|e| format!("Couldn't launch the refresh session: {e}"))?;
+        }
 
         let alive = Arc::new(AtomicBool::new(true));
         // Drain thread: a TUI emits a lot; if we never read, the PTY buffer fills
         // and the child blocks. We discard everything — usage flows out of band
-        // via the status-line hook, not this pipe.
+        // via the status-line hook, not this pipe — while watching for the
+        // one-time folder-trust prompt and accepting it (see `drain`).
         {
             let uuid = uuid.clone();
-            std::thread::spawn(move || drain(reader, uuid));
+            let writer = writer.clone();
+            std::thread::spawn(move || drain(reader, uuid, writer));
         }
         // Waiter thread: mark the session dead on exit so the next refresh
         // respawns instead of typing into a closed pipe.
@@ -246,16 +263,58 @@ fn refresh_dir<R: Runtime>(app: &AppHandle<R>) -> Result<std::path::PathBuf, Str
     Ok(dir)
 }
 
-/// Discard PTY output until EOF (see `spawn` for why it must be read at all).
-fn drain(mut reader: Box<dyn Read + Send>, uuid: String) {
+/// Discard PTY output until EOF (see `spawn` for why it must be read at all),
+/// while accepting claude's one-time folder-trust prompt on cold start.
+///
+/// An untrusted cwd shows "Is this a project you trust?" *before* the session
+/// starts — no session, no turn, no status-line report, forever (this was the
+/// bug: the refresh dir is a fresh, untrusted folder). Its default option is
+/// "Yes, I trust this folder", so a single Enter accepts it. We press it once,
+/// the instant the prompt text appears in the stream, then keep draining. If the
+/// dir is already trusted no prompt shows and we simply never press anything;
+/// after a startup-sized window with no prompt we stop scanning and free the
+/// buffer. (Pre-seeding trust in ~/.claude.json was tried and does NOT work —
+/// claude ignores an externally-written `hasTrustDialogAccepted`.)
+fn drain(mut reader: Box<dyn Read + Send>, uuid: String, writer: SharedWriter) {
+    /// The trust prompt always renders within the first moments of startup; if it
+    /// hasn't appeared within this much output, the dir was already trusted.
+    const TRUST_WATCH_BYTES: usize = 256 * 1024;
     let mut buf = [0u8; 8 * 1024];
+    // Rolling accumulation of early output, so the prompt is still detected when
+    // it lands split across reads. Dropped once we stop watching.
+    let mut tail = String::new();
+    let mut watching = true;
     loop {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(_) => {}
+            Ok(n) => {
+                if watching {
+                    tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if is_trust_prompt(&tail) {
+                        let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = w.write_all(b"\r").and_then(|()| w.flush());
+                        logging::log(&format!("REFRESH trust-accept session={uuid}"));
+                        watching = false;
+                        tail = String::new();
+                    } else if tail.len() > TRUST_WATCH_BYTES {
+                        // Already-trusted dir: no prompt is coming — stop scanning.
+                        watching = false;
+                        tail = String::new();
+                    }
+                }
+            }
         }
     }
     logging::log(&format!("REFRESH drain-eof session={uuid}"));
+}
+
+/// Whether `s` (raw PTY bytes, ANSI escapes and all) contains claude's folder-
+/// trust prompt. The prompt renders each word separated by cursor-move escapes,
+/// so a contiguous phrase never matches — but its distinctive tokens each arrive
+/// intact, and their co-occurrence is unique to the prompt (a forced one-char
+/// reply never emits either). Kept pure for tests.
+fn is_trust_prompt(s: &str) -> bool {
+    s.contains("trust") && s.contains("folder")
 }
 
 fn now_ms() -> i64 {
@@ -272,17 +331,29 @@ fn now_ms() -> i64 {
 ///   --session-id <uuid>              known id so the watcher can hide it
 ///   --append-system-prompt <p>       force a one-character reply (no tools)
 ///   --strict-mcp-config              load no MCP servers (skip their tool defs)
-///   --no-session-persistence         leave no transcript behind
-///   --dangerously-skip-permissions   no trust / permission prompt can wedge it —
-///                                     safe here because the forced reply never
-///                                     calls a tool
 /// The trailing arg is the initial prompt, so a cold start does one turn itself.
 /// All of these are per-session CLI overrides — none rewrite the user's global
 /// defaults, so other sessions are unaffected (verified: a `--model` flag leaves
 /// `~/.claude.json`'s persisted model untouched).
-/// NOTE: deliberately NOT `--bare` — that forces API-key auth (OAuth is never
-/// read) and skips hooks, which would break subscription auth AND the very
-/// status line we depend on.
+///
+/// Three flags are deliberately ABSENT — each was verified (claude 2.1.197) to
+/// break the *interactive* turn the status line needs, so none may sneak back in:
+///   --no-session-persistence        rejected outside --print ("can only be used
+///                                    with --print mode") — `claude` exits at once
+///                                    and no status line ever fires. This was the
+///                                    original bug. We accept a persisted
+///                                    transcript instead; the session is still
+///                                    hidden from the UI by its --session-id.
+///   --dangerously-skip-permissions  in interactive mode this pops a one-time
+///                                    "accept Bypass Permissions mode" prompt whose
+///                                    default is *No, exit* — it wedges the session.
+///                                    The forced reply never calls a tool, so no
+///                                    permission gate can fire; we don't need it.
+///   --bare                           forces API-key auth (OAuth is never read) and
+///                                    skips hooks — breaks subscription auth AND the
+///                                    very status line we depend on.
+/// (The remaining blocker, the folder-trust prompt on an untrusted cwd, can't be
+/// disabled by a flag and is accepted from the drain thread — see `drain`.)
 fn claude_args(uuid: &str) -> Vec<String> {
     vec![
         "--model".into(),
@@ -294,8 +365,6 @@ fn claude_args(uuid: &str) -> Vec<String> {
         "--append-system-prompt".into(),
         SYSTEM_PROMPT.into(),
         "--strict-mcp-config".into(),
-        "--no-session-persistence".into(),
-        "--dangerously-skip-permissions".into(),
         PING.into(),
     ]
 }
@@ -380,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_args_are_the_cheap_flags_and_not_bare() {
+    fn claude_args_are_the_cheap_flags_and_not_the_turn_breaking_ones() {
         let id = "11111111-2222-4333-8444-555555555555";
         let args = claude_args(id);
         assert!(args.windows(2).any(|w| w == ["--model", "haiku"]));
@@ -389,13 +458,34 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--effort", "low"]));
         assert!(args.windows(2).any(|w| w == ["--session-id", id]));
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
-        assert!(args.iter().any(|a| a == "--no-session-persistence"));
-        assert!(args.iter().any(|a| a == "--dangerously-skip-permissions"));
         // The initial prompt is the last arg, so a cold start turns on its own.
         assert_eq!(args.last().unwrap(), PING);
-        // --bare would force API-key auth and skip the status-line hook, so it
-        // must never sneak in.
-        assert!(!args.iter().any(|a| a == "--bare"));
+        // Each of these breaks the *interactive* turn the status line needs
+        // (verified against claude 2.1.197), so none may ever sneak back in:
+        //   --no-session-persistence       errors outside --print → instant exit
+        //   --dangerously-skip-permissions pops an exit-defaulting bypass prompt
+        //   --bare                         forces API-key auth and skips hooks
+        for banned in [
+            "--no-session-persistence",
+            "--dangerously-skip-permissions",
+            "--bare",
+        ] {
+            assert!(!args.iter().any(|a| a == banned), "must not pass {banned}");
+        }
+    }
+
+    #[test]
+    fn trust_prompt_is_detected_in_raw_ansi_output() {
+        // The real prompt renders each word separated by cursor-move escapes
+        // (\x1b[1C); the distinctive tokens still arrive intact, so co-occurrence
+        // of "trust" and "folder" identifies it.
+        let raw = "\x1b[1mQuick\x1b[1Csafety\x1b[1Ccheck:\x1b[1CIs\x1b[1Cthis\x1b[1Ca\x1b[1C\
+                   project\x1b[1Cyou\x1b[1Ctrust?\x1b[23;7HYes,\x1b[1CI\x1b[1Ctrust\x1b[1C\
+                   this\x1b[1Cfolder";
+        assert!(is_trust_prompt(raw));
+        // A normal probe turn (forced one-char reply + status line) never trips it.
+        assert!(!is_trust_prompt("\x1b[?25l\u{25cf} k\x1b[0m  ctx 15% \u{b7} 5h 32% \u{b7} wk 6%"));
+        assert!(!is_trust_prompt(""));
     }
 
     #[test]
