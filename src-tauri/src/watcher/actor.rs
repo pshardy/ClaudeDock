@@ -427,6 +427,7 @@ pub fn run<R: Runtime>(
     rx: Receiver<WatcherMsg>,
     registry: SessionRegistry,
     usage_registry: UsageRegistry,
+    refresh_registry: crate::refresh::RefreshRegistry,
     shell_pids: crate::term::ShellPids,
 ) {
     let mut st = ActorState {
@@ -441,10 +442,20 @@ pub fn run<R: Runtime>(
 
     while let Ok(msg) = rx.recv() {
         match msg {
+            // The hidden usage-refresh session (see `crate::refresh`) is dropped
+            // from every session-bearing stream so it never shows up in the UI —
+            // but NOT from `Usage` below, which is the whole reason it exists (and
+            // account usage is global anyway).
             WatcherMsg::Poll(snapshots) => {
+                let snapshots = hide_refresh(snapshots, &refresh_registry);
                 apply_poll(&app, &mut st, snapshots, &registry, &shell_pids)
             }
-            WatcherMsg::Hook(sig) => apply_hook(&app, &mut st, sig, &registry),
+            WatcherMsg::Hook(sig) => {
+                if is_refresh(&refresh_registry, &sig.session_id) {
+                    continue;
+                }
+                apply_hook(&app, &mut st, sig, &registry)
+            }
             WatcherMsg::SetMuted { session_id, muted } => {
                 apply_set_muted(&app, &mut st, session_id, muted, &registry)
             }
@@ -454,13 +465,41 @@ pub fn run<R: Runtime>(
             WatcherMsg::DismissEnded { session_id } => {
                 apply_dismiss_ended(&app, &mut st, session_id, &registry)
             }
+            // Usage is account-global — deliberately never filtered by the refresh
+            // registry; harvesting it is the point of the hidden session.
             WatcherMsg::Usage(new) => {
                 apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry)
             }
-            WatcherMsg::SessionStatus(stat) => apply_session_status(&app, &mut st, stat, &registry),
+            WatcherMsg::SessionStatus(stat) => {
+                if is_refresh(&refresh_registry, &stat.session_id) {
+                    continue;
+                }
+                apply_session_status(&app, &mut st, stat, &registry)
+            }
         }
     }
     logging::log("watcher actor stopped (all producers dropped)");
+}
+
+/// True when `id` is one of the hidden usage-refresh sessions. Those are filtered
+/// out of the session map (poll / hook / status) so they never surface in the UI
+/// — but never out of `Usage`, which is the whole reason they exist. See
+/// `crate::refresh`.
+fn is_refresh(reg: &crate::refresh::RefreshRegistry, id: &str) -> bool {
+    reg.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+}
+
+/// Drop the hidden refresh sessions from a poll batch before the actor tracks
+/// them, so they neither appear in the list nor fire notifications.
+fn hide_refresh(
+    snaps: Vec<SessionSnapshot>,
+    reg: &crate::refresh::RefreshRegistry,
+) -> Vec<SessionSnapshot> {
+    let hidden = reg.lock().unwrap_or_else(|p| p.into_inner());
+    snaps
+        .into_iter()
+        .filter(|s| !hidden.contains(&s.session_id))
+        .collect()
 }
 
 /// A proposed window transition (a percentage drop, or a reset boundary that
@@ -1883,5 +1922,38 @@ mod tests {
         assert_eq!(f.snap.status_ts, Some(43));
         assert_eq!(f.snap.agents, 1);
         assert!(f.snap.muted);
+    }
+
+    // The hidden usage-refresh session (crate::refresh) must be invisible: dropped
+    // from the poll/hook/status streams by id, but — crucially — its account usage
+    // still flows (the `Usage` arm never calls `is_refresh`; that's the point).
+    #[test]
+    fn refresh_sessions_are_hidden_from_the_list() {
+        let reg = crate::refresh::new_refresh_registry();
+        reg.lock().unwrap().insert("refresh-id".to_string());
+
+        // is_refresh flags exactly the registered id.
+        assert!(is_refresh(&reg, "refresh-id"));
+        assert!(!is_refresh(&reg, "real-session"));
+
+        // hide_refresh removes the refresh session, keeps a real one.
+        let mut refresh_snap = test_fused().snap;
+        refresh_snap.session_id = "refresh-id".into();
+        let mut real_snap = test_fused().snap;
+        real_snap.session_id = "real-session".into();
+        let out = hide_refresh(vec![refresh_snap, real_snap], &reg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].session_id, "real-session");
+    }
+
+    #[test]
+    fn hide_refresh_is_a_noop_with_an_empty_registry() {
+        // No refresh session spawned yet (the common case) → nothing is filtered.
+        let reg = crate::refresh::new_refresh_registry();
+        let mut s = test_fused().snap;
+        s.session_id = "real".into();
+        let out = hide_refresh(vec![s], &reg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].session_id, "real");
     }
 }

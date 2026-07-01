@@ -14,12 +14,17 @@
 // long-form reset datetime and the unrounded percentage.
 //
 // Data only flows while some session is mid-turn (the status line ticks on
-// assistant messages), so the strip dims with an "as of" tooltip once the last
-// report is old, rather than pretending a frozen number is current. Countdowns
+// assistant messages), and only CLI/terminal sessions tick it — the VS Code
+// extension never does. So the strip dims with an "as of" tooltip once the last
+// report is old, rather than pretending a frozen number is current, and a
+// refresh button forces an update by driving a hidden one-turn `claude` session
+// (see src-tauri/src/refresh) when you can't spare a terminal for it. Countdowns
 // and staleness re-derive from a 30s ticker; everything else re-renders only
 // when the backend emits (readings changed, or its 60s heartbeat).
 
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { countdown, relativeTime, resetDayTime } from "@/lib/format";
 import { useUsage } from "@/store/usage";
@@ -91,35 +96,77 @@ export function UsageStrip() {
   const usage = useUsage((s) => s.usage);
   // Reset countdowns and staleness drift even when no new report arrives.
   const [now, setNow] = useState(() => Date.now());
+  // Non-null while a manual refresh is in flight: the usage `ts` at click time.
+  // Cleared when a newer report lands (usage.ts advances past it) or a cap
+  // elapses — the reading arrives async via `usage-update` a few seconds after
+  // the turn we kick off. Also serves as the re-press guard (ignored while set).
+  const [pendingSince, setPendingSince] = useState<number | null>(null);
+  const refreshing = pendingSince !== null;
+
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
 
+  useEffect(() => {
+    if (pendingSince === null) return;
+    // A newer report than when we clicked → the refresh landed; stop spinning.
+    if (usage && usage.ts > pendingSince) {
+      setPendingSince(null);
+      return;
+    }
+    // Fallback: stop after a cap even if nothing arrived — usage may already be
+    // current, so the backend's same-readings emit gate suppresses a new report.
+    const cap = window.setTimeout(() => setPendingSince(null), 12_000);
+    return () => window.clearTimeout(cap);
+  }, [pendingSince, usage]);
+
+  const handleRefresh = () => {
+    if (refreshing) return;
+    setPendingSince(usage?.ts ?? 0);
+    // The backend cold-starts / reuses the hidden session; the numbers arrive on
+    // the usual usage-update event. A failed invoke just clears the spinner.
+    void invoke("refresh_usage").catch(() => setPendingSince(null));
+  };
+
   if (!usage || (!usage.five_hour && !usage.seven_day)) return null;
 
   const stale = now - usage.ts > STALE_MS;
   const title = `Plan usage (as shown by /usage) — reported ${relativeTime(usage.ts, now)}${
-    stale ? ". Updates while a session is active." : ""
+    stale ? ". Only CLI/terminal sessions report it — press refresh to force an update." : ""
   }`;
 
   return (
-    <div
-      title={title}
-      className={cn(
-        // Tracks: label | bar (all spare width, never below 1rem) | pct |
-        // day+time | countdown. Rows are subgrids over these.
-        "grid grid-cols-[auto_minmax(1rem,1fr)_auto_auto_auto] items-center gap-x-2 gap-y-1",
-        "border-b border-border px-4 py-2 transition-opacity",
-        stale && "opacity-60",
-      )}
-    >
-      {usage.five_hour && (
-        <WindowRow label="5h" name="5-hour" window={usage.five_hour} now={now} />
-      )}
-      {usage.seven_day && (
-        <WindowRow label="Week" name="Weekly" window={usage.seven_day} now={now} />
-      )}
+    <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+      <div
+        title={title}
+        className={cn(
+          // Tracks: label | bar (all spare width, never below 1rem) | pct |
+          // day+time | countdown. Rows are subgrids over these.
+          "grid flex-1 grid-cols-[auto_minmax(1rem,1fr)_auto_auto_auto] items-center gap-x-2 gap-y-1",
+          "transition-opacity",
+          stale && "opacity-60",
+        )}
+      >
+        {usage.five_hour && (
+          <WindowRow label="5h" name="5-hour" window={usage.five_hour} now={now} />
+        )}
+        {usage.seven_day && (
+          <WindowRow label="Week" name="Weekly" window={usage.seven_day} now={now} />
+        )}
+      </div>
+      {/* Stays full-opacity even when the strip is dimmed — the refresh button is
+          most wanted exactly when the reading is stale. */}
+      <button
+        type="button"
+        onClick={handleRefresh}
+        disabled={refreshing}
+        title="Refresh plan usage now — spends a tiny amount of quota (VS Code extension sessions can't report it on their own)"
+        aria-label="Refresh plan usage"
+        className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+      >
+        <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
+      </button>
     </div>
   );
 }

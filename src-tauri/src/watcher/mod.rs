@@ -324,16 +324,20 @@ pub fn start<R: Runtime>(
     app: AppHandle<R>,
     registry: crate::state::SessionRegistry,
     usage_registry: crate::state::UsageRegistry,
+    refresh_registry: crate::refresh::RefreshRegistry,
     shell_pids: crate::term::ShellPids,
 ) -> WatcherTx {
     let (tx, rx) = std::sync::mpsc::channel::<WatcherMsg>();
 
     // Actor: the single owner of the canonical session map. All transition
     // logging + frontend emits happen here, fed by both producers below.
-    // `shell_pids` is the dock-terminal association surface, read at discovery.
+    // `shell_pids` is the dock-terminal association surface, read at discovery;
+    // `refresh_registry` is the hidden usage-refresh session ids it filters out.
     {
         let app = app.clone();
-        std::thread::spawn(move || actor::run(app, rx, registry, usage_registry, shell_pids));
+        std::thread::spawn(move || {
+            actor::run(app, rx, registry, usage_registry, refresh_registry, shell_pids)
+        });
     }
 
     // Poll thread: scan + liveness every cycle, then hand the alive set to the

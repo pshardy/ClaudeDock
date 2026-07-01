@@ -9,6 +9,7 @@ mod hooks;
 mod ipc;
 mod logging;
 mod notify;
+mod refresh;
 mod settings;
 mod state;
 mod term;
@@ -151,6 +152,7 @@ pub fn run() {
             commands::focus_window::focus_window,
             commands::get_sessions::get_sessions,
             commands::get_usage::get_usage,
+            commands::refresh::refresh_usage,
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
@@ -249,6 +251,12 @@ pub fn run() {
             app.manage(term::TermManager::new());
             app.manage(shell_pids.clone());
 
+            // Hidden usage-refresh session: the manager the `refresh_usage`
+            // command drives, plus the registry of its session ids the watcher
+            // actor filters out of the UI (both share one registry Arc).
+            let refresh_registry = refresh::new_refresh_registry();
+            app.manage(refresh::RefreshManager::new(refresh_registry.clone()));
+
             // Shared read-only mirrors of the canonical state: the session list
             // and the latest account-usage report. The actor refreshes both on
             // emit; commands (`get_sessions`/`get_usage`/`focus_window`) read them.
@@ -258,8 +266,13 @@ pub fn run() {
             app.manage(usage_registry.clone());
             // The watcher returns the sender the hook layer pushes events into,
             // so both feed one actor that fuses poll + hook state per session.
-            let watcher_tx =
-                watcher::start(app.handle().clone(), registry, usage_registry, shell_pids);
+            let watcher_tx = watcher::start(
+                app.handle().clone(),
+                registry,
+                usage_registry,
+                refresh_registry,
+                shell_pids,
+            );
             // The mute command (Phase 4) also reaches the actor through this
             // sender, so expose a clone as managed state for it to resolve.
             app.manage(watcher_tx.clone());

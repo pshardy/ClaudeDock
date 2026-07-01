@@ -698,8 +698,9 @@ fn resume_transcript_exists<R: Runtime>(app: &AppHandle<R>, cwd: &str, session_i
 }
 
 /// PowerShell 7 if it's on PATH, else Windows PowerShell — the shells this
-/// user's sessions already run under.
-fn detect_shell() -> String {
+/// user's sessions already run under. Shared with the hidden usage-refresh
+/// session (`crate::refresh`), which spawns the same shell.
+pub(crate) fn detect_shell() -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     if find_in_path(&path, "pwsh.exe").is_some() {
         "pwsh.exe".to_string()
