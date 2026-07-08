@@ -9,7 +9,9 @@ mod hooks;
 mod ipc;
 mod logging;
 mod notify;
-mod refresh;
+// Public so `examples/usage_probe.rs` can drive the production refresh path
+// end-to-end (a costly-to-fake ConPTY + real-claude flow; see that file).
+pub mod refresh;
 mod settings;
 mod state;
 mod term;

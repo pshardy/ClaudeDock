@@ -466,8 +466,10 @@ pub fn run<R: Runtime>(
                 apply_dismiss_ended(&app, &mut st, session_id, &registry)
             }
             // Usage is account-global — deliberately never filtered by the refresh
-            // registry; harvesting it is the point of the hidden session.
+            // registry; harvesting it is the point of the hidden session. A report
+            // FROM one of those sessions is its proof of life (see `confirm_usage`).
             WatcherMsg::Usage(new) => {
+                crate::refresh::confirm_usage(&refresh_registry, new.session_id.as_deref());
                 apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry)
             }
             WatcherMsg::SessionStatus(stat) => {
@@ -486,7 +488,7 @@ pub fn run<R: Runtime>(
 /// — but never out of `Usage`, which is the whole reason they exist. See
 /// `crate::refresh`.
 fn is_refresh(reg: &crate::refresh::RefreshRegistry, id: &str) -> bool {
-    reg.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+    reg.lock().unwrap_or_else(|p| p.into_inner()).contains_key(id)
 }
 
 /// Drop the hidden refresh sessions from a poll batch before the actor tracks
@@ -498,7 +500,7 @@ fn hide_refresh(
     let hidden = reg.lock().unwrap_or_else(|p| p.into_inner());
     snaps
         .into_iter()
-        .filter(|s| !hidden.contains(&s.session_id))
+        .filter(|s| !hidden.contains_key(&s.session_id))
         .collect()
 }
 
@@ -1930,7 +1932,7 @@ mod tests {
     #[test]
     fn refresh_sessions_are_hidden_from_the_list() {
         let reg = crate::refresh::new_refresh_registry();
-        reg.lock().unwrap().insert("refresh-id".to_string());
+        reg.lock().unwrap().insert("refresh-id".to_string(), 0);
 
         // is_refresh flags exactly the registered id.
         assert!(is_refresh(&reg, "refresh-id"));
