@@ -17,8 +17,9 @@
 // assistant messages), and only CLI/terminal sessions tick it — the VS Code
 // extension never does. So the strip dims with an "as of" tooltip once the last
 // report is old, rather than pretending a frozen number is current, and a
-// refresh button forces an update by driving a hidden one-turn `claude` session
-// (see src-tauri/src/refresh) when you can't spare a terminal for it. Countdowns
+// refresh button forces an update by driving a hidden `claude` session that runs
+// the `/usage` slash command (see src-tauri/src/refresh) when you can't spare a
+// terminal for it. That costs no quota — no turn is ever requested. Countdowns
 // and staleness re-derive from a 30s ticker; everything else re-renders only
 // when the backend emits (readings changed, or its 60s heartbeat).
 
@@ -99,7 +100,7 @@ export function UsageStrip() {
   // Non-null while a manual refresh is in flight: the usage `ts` at click time.
   // Cleared when a newer report lands (usage.ts advances past it) or a cap
   // elapses — the reading arrives async via `usage-update` a few seconds after
-  // the turn we kick off. Also serves as the re-press guard (ignored while set).
+  // the `/usage` cycle we kick off. Also the re-press guard (ignored while set).
   const [pendingSince, setPendingSince] = useState<number | null>(null);
   const refreshing = pendingSince !== null;
 
@@ -117,15 +118,18 @@ export function UsageStrip() {
     }
     // Fallback: stop after a cap even if nothing arrived — usage may already be
     // current, so the backend's same-readings emit gate suppresses a new report.
-    const cap = window.setTimeout(() => setPendingSince(null), 12_000);
+    // Sized for a cold start (boot the hidden session, open /usage, close it,
+    // let the reading travel), which is far slower than reusing a warm one.
+    const cap = window.setTimeout(() => setPendingSince(null), 40_000);
     return () => window.clearTimeout(cap);
   }, [pendingSince, usage]);
 
   const handleRefresh = () => {
     if (refreshing) return;
     setPendingSince(usage?.ts ?? 0);
-    // The backend cold-starts / reuses the hidden session; the numbers arrive on
-    // the usual usage-update event. A failed invoke just clears the spinner.
+    // The backend cold-starts / reuses the hidden session and runs `/usage` on
+    // it; the numbers arrive on the usual usage-update event. A failed invoke
+    // just clears the spinner.
     void invoke("refresh_usage").catch(() => setPendingSince(null));
   };
 
@@ -161,7 +165,7 @@ export function UsageStrip() {
         type="button"
         onClick={handleRefresh}
         disabled={refreshing}
-        title="Refresh plan usage now — spends a tiny amount of quota (VS Code extension sessions can't report it on their own)"
+        title="Refresh plan usage now — costs no quota (VS Code extension sessions can't report it on their own)"
         aria-label="Refresh plan usage"
         className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
       >
