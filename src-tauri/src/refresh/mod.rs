@@ -29,7 +29,11 @@
 //   - it never appears in the Terminals list (it's never registered with
 //     `TermManager` — this is its own minimal PTY), and
 //   - it never appears in the active-sessions list (the watcher actor drops its
-//     poll / hook / status by that id — see `actor::run`).
+//     poll / hook / status by that id — see `actor::run`), and
+//   - it never appears among your Remote Control sessions: `--settings` points at
+//     our own file, which sets `disableRemoteControl` for THIS session only (see
+//     `REFRESH_SETTINGS_JSON`). Every other session keeps Remote Control exactly
+//     as the user configured it.
 // The one thing NOT filtered is its account usage — that's the whole point, and
 // usage is account-global regardless of which session reported it.
 //
@@ -421,6 +425,10 @@ impl RefreshManager {
 
         std::fs::create_dir_all(cwd)
             .map_err(|e| format!("Couldn't create {}: {e}", cwd.display()))?;
+        // Rewritten on every spawn, so an edited or deleted file heals itself.
+        let settings = settings_path(cwd);
+        std::fs::write(&settings, REFRESH_SETTINGS_JSON)
+            .map_err(|e| format!("Couldn't write {}: {e}", settings.display()))?;
         let shell = crate::term::detect_shell();
         let pair = native_pty_system()
             .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
@@ -453,7 +461,7 @@ impl RefreshManager {
         // terminals).
         {
             let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
-            w.write_all(launch_line(&uuid).as_bytes())
+            w.write_all(launch_line(&uuid, &settings).as_bytes())
                 .and_then(|()| w.flush())
                 .map_err(|e| format!("Couldn't launch the refresh session: {e}"))?;
         }
@@ -810,6 +818,8 @@ fn now_ms() -> i64 {
 ///   --session-id <uuid>              known id so the watcher can hide it, and so
 ///                                     `confirm_usage` can recognise its reports
 ///   --strict-mcp-config              load no MCP servers (skip their tool defs)
+///   --settings <file>                our own settings file, which turns Remote
+///                                     Control off — see `REFRESH_SETTINGS_JSON`
 /// There is deliberately NO trailing prompt argument: a cold start must not ask
 /// the model anything. The `/usage` cycle does all the work (see
 /// `run_usage_cycle`). All of these are per-session CLI overrides — none rewrite
@@ -834,7 +844,7 @@ fn now_ms() -> i64 {
 ///                                    very status line we depend on.
 /// (The remaining blocker, the folder-trust prompt on an untrusted cwd, can't be
 /// disabled by a flag and is accepted from the drain thread — see `drain`.)
-fn claude_args(uuid: &str) -> Vec<String> {
+fn claude_args(uuid: &str, settings: &Path) -> Vec<String> {
     vec![
         "--model".into(),
         "haiku".into(),
@@ -843,14 +853,47 @@ fn claude_args(uuid: &str) -> Vec<String> {
         "--session-id".into(),
         uuid.into(),
         "--strict-mcp-config".into(),
+        "--settings".into(),
+        settings.display().to_string(),
     ]
+}
+
+/// The settings file `--settings` points at, written into the refresh dir on
+/// every spawn.
+///
+/// `disableRemoteControl` turns Remote Control off for this session only:
+/// claude.ai/code, `claude remote-control`, `--remote-control`/`--rc`,
+/// auto-start, and the in-session toggle. Without it the hidden session connects
+/// to Remote Control on boot and shows up among your remote sessions, which is
+/// noise — it exists to press `/usage`, and nothing should ever drive it from a
+/// phone.
+///
+/// `--settings` loads this *in addition to* the user's own settings rather than
+/// replacing them, so the statusLine we depend on still runs (verified: with this
+/// file in place the session still reported `5h NN%`, and with it removed the
+/// boot output carried `/rc` and "connecting"). Nothing is written to
+/// `~/.claude/settings.json`, so every other session keeps Remote Control exactly
+/// as the user configured it.
+///
+/// Nothing else belongs in here. `disableAllHooks` in particular is a sibling key
+/// in the same schema, and it disables statusLine execution — the one channel
+/// this whole module exists to use.
+const REFRESH_SETTINGS_JSON: &str = "{\"disableRemoteControl\": true}\n";
+
+/// Where that file lives — inside the refresh dir, which the app owns.
+fn settings_path(cwd: &Path) -> PathBuf {
+    cwd.join("claudedock-refresh-settings.json")
 }
 
 /// The command line typed into the shell to launch the session (trailing CR
 /// submits it). Built from `claude_args` so the flags have one source of truth;
-/// args containing spaces would be double-quoted.
-fn launch_line(uuid: &str) -> String {
-    let quoted: Vec<String> = claude_args(uuid).into_iter().map(shell_quote).collect();
+/// args containing spaces (a settings path under a username with a space) are
+/// double-quoted.
+fn launch_line(uuid: &str, settings: &Path) -> String {
+    let quoted: Vec<String> = claude_args(uuid, settings)
+        .into_iter()
+        .map(shell_quote)
+        .collect();
     format!("claude {}\r", quoted.join(" "))
 }
 
@@ -1144,14 +1187,18 @@ mod tests {
     #[test]
     fn claude_args_ask_the_model_for_nothing() {
         let id = "11111111-2222-4333-8444-555555555555";
-        let args = claude_args(id);
+        let settings = PathBuf::from("C:/app/refresh/claudedock-refresh-settings.json");
+        let args = claude_args(id, &settings);
         assert!(args.windows(2).any(|w| w == ["--session-id", id]));
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--settings" && w[1] == settings.display().to_string()));
         // THE point of the new design: no trailing prompt argument, so a cold
         // start never runs a turn. Walk the list — every arg must be a flag, or
         // the value of the flag in front of it. A prompt would be a bare word
         // with no flag in front of it.
-        const TAKES_VALUE: [&str; 3] = ["--model", "--effort", "--session-id"];
+        const TAKES_VALUE: [&str; 4] = ["--model", "--effort", "--session-id", "--settings"];
         let mut expect_value = false;
         for a in &args {
             if expect_value {
@@ -1179,14 +1226,42 @@ mod tests {
     }
 
     #[test]
+    fn refresh_settings_turn_off_remote_control_and_nothing_else() {
+        let v: serde_json::Value = serde_json::from_str(REFRESH_SETTINGS_JSON)
+            .expect("the settings file we write must be valid JSON");
+        assert_eq!(v["disableRemoteControl"], serde_json::Value::Bool(true));
+        // Exactly one key. `disableAllHooks` is a sibling in the same schema and
+        // would disable statusLine execution — the one channel this module needs
+        // — so an accidental extra key here would silently break the feature.
+        assert_eq!(
+            v.as_object().map(|o| o.len()),
+            Some(1),
+            "only disableRemoteControl belongs in the refresh session's settings"
+        );
+    }
+
+    #[test]
+    fn settings_file_lives_in_the_refresh_dir_we_own() {
+        let cwd = PathBuf::from("C:/app/refresh");
+        let p = settings_path(&cwd);
+        assert!(p.starts_with(&cwd), "must never write outside the refresh dir");
+        // Never the user's own settings: those belong to every other session.
+        assert_ne!(p.file_name().unwrap(), "settings.json");
+    }
+
+    #[test]
     fn launch_line_submits_and_carries_no_prompt() {
-        let line = launch_line("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        let settings = PathBuf::from("C:/app/refresh/claudedock-refresh-settings.json");
+        let line = launch_line("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", &settings);
         assert!(line.starts_with("claude "));
         assert!(line.ends_with('\r'), "the trailing CR submits the line");
         assert!(line.contains("--session-id aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"));
-        // No quoting is needed because no arg has a space any more; if one ever
-        // gains one, `shell_quote` handles it and this assert catches the change.
-        assert!(!line.contains('"'));
+        assert!(line.contains("--settings C:/app/refresh/claudedock-refresh-settings.json"));
+        // A settings path under a username with a space must be quoted, or the
+        // shell would split it into two arguments.
+        let spaced = PathBuf::from("C:/Users/Ada Lovelace/refresh/s.json");
+        let line = launch_line("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", &spaced);
+        assert!(line.contains("--settings \"C:/Users/Ada Lovelace/refresh/s.json\""));
     }
 
     #[test]

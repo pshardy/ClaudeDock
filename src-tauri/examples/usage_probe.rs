@@ -84,6 +84,18 @@ fn main() {
     println!("[probe] press 2 reported {} at byte {}", warm.segment, warm.at);
     claudedock_lib::refresh::confirm_usage(&registry, Some(&first_id));
 
+    // The session must not have joined Remote Control. `--settings` turns it off
+    // for this session alone; without that the boot output carries `/rc` and
+    // "connecting", and the session shows up among the user's remote sessions.
+    if let Some(marker) = remote_control_marker(&tee) {
+        finish(
+            &mgr,
+            &cwd,
+            &tee,
+            Err(format!("the hidden session joined Remote Control (saw {marker:?})")),
+        );
+    }
+
     let second_id = mgr.live_session_id();
     if second_id.as_deref() != Some(first_id.as_str()) {
         finish(
@@ -101,6 +113,18 @@ fn main() {
         &tee,
         Ok(format!("cold {} then warm {}", cold.segment, warm.segment)),
     )
+}
+
+/// The first Remote Control marker in the tee, if the session joined it. Both
+/// tokens are rendered by the TUI's own remote-control line, and neither appears
+/// in a session that has it disabled.
+fn remote_control_marker(tee: &std::path::Path) -> Option<&'static str> {
+    let mut raw = Vec::new();
+    std::fs::File::open(tee).ok()?.read_to_end(&mut raw).ok()?;
+    let text = strip_ansi(&raw);
+    ["/rc", "Remote Control"]
+        .into_iter()
+        .find(|n| text.contains(n))
 }
 
 /// A rendered plan-usage segment and where it starts in the ANSI-stripped tee.
