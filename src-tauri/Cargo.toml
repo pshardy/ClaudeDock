@@ -77,5 +77,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Variant",
     "Win32_UI_Shell_Common",
     "Win32_UI_Input_KeyboardAndMouse",
+    # Clipboard image probe (win::clipboard): IsClipboardFormatAvailable, so the
+    # terminal's Ctrl+V can tell an image from text without copying the bitmap
+    # out. CF_DIB/CF_BITMAP come from Win32_System_Ole, already enabled above.
+    "Win32_System_DataExchange",
 ] }
 

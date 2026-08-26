@@ -63,13 +63,24 @@ const THEME = {
 
 const RESIZE_DEBOUNCE_MS = 50;
 
-/** Paste clipboard text through xterm so bracketed-paste mode (which Claude Code
- *  enables) wraps it — a multi-line paste arrives as one editable prompt rather
- *  than being submitted line-by-line. */
-function pasteFromClipboard(term: Terminal) {
-  void readText()
-    .then((text) => {
-      if (text) term.paste(text);
+/** Paste the clipboard into a pane.
+ *
+ *  Text goes through xterm so bracketed-paste mode (which Claude Code enables)
+ *  wraps it — a multi-line paste arrives as one editable prompt rather than
+ *  being submitted line-by-line.
+ *
+ *  An image is delivered as Alt+V (ESC v), Claude Code's own image-paste chord
+ *  on Windows. Claude reads the Windows clipboard itself (it shells out to
+ *  PowerShell), so no image bytes ever cross the PTY and we only have to send
+ *  the keystroke. Written straight to the PTY rather than via term.paste, which
+ *  would wrap the escape sequence in bracketed-paste markers. */
+function pasteFromClipboard(term: Terminal, id: string) {
+  void invoke<boolean>("clipboard_has_image")
+    .then((hasImage) => {
+      if (hasImage) return invoke("term_write", { id, data: "\x1bv" });
+      return readText().then((text) => {
+        if (text) term.paste(text);
+      });
     })
     .catch(() => {});
 }
@@ -140,12 +151,15 @@ export function XtermPane({
           return false;
         };
 
-        // Paste — Ctrl+V / Ctrl+Shift+V / Shift+Insert.
+        // Paste — Ctrl+V / Ctrl+Shift+V / Shift+Insert. Text or an image; the
+        // helper decides which. Alt+V is deliberately NOT caught here: xterm
+        // already forwards it as ESC v, and that is Claude Code's own
+        // image-paste chord, so it works whether or not we intervene.
         if (
           (e.ctrlKey && !e.altKey && k === "v") ||
           (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Insert")
         ) {
-          pasteFromClipboard(term);
+          pasteFromClipboard(term, info.id);
           return handled();
         }
 
@@ -185,7 +199,7 @@ export function XtermPane({
           copySelection(term);
           term.clearSelection();
         } else {
-          pasteFromClipboard(term);
+          pasteFromClipboard(term, info.id);
         }
       });
 

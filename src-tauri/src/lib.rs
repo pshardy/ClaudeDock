@@ -149,6 +149,7 @@ pub fn run() {
         // Frontend → backend intents: focus a session's IDE window by id, and
         // pull the current session list to seed the panel on open.
         .invoke_handler(tauri::generate_handler![
+            commands::clipboard::clipboard_has_image,
             commands::dev::dev_heartbeat,
             commands::dismiss_ended::dismiss_ended,
             commands::focus_window::focus_window,

@@ -15,6 +15,9 @@
 // is IDE-agnostic and simply finds no host if the chain doesn't reach a known
 // IDE — those sessions degrade to discovery-only, never a wrong window.
 
+// Clipboard image probe behind the terminal's Ctrl+V.
+#[cfg(windows)]
+mod clipboard;
 #[cfg(windows)]
 mod focus;
 #[cfg(windows)]
@@ -32,7 +35,15 @@ mod process_tree;
 mod shell_drop;
 
 #[cfg(windows)]
+pub use clipboard::has_image as clipboard_has_image;
+#[cfg(windows)]
 pub use shell_drop::{wait_for_drop_folder, DropResult};
+
+/// Off-Windows stand-in: nothing to paste, so nothing is ever an image.
+#[cfg(not(windows))]
+pub fn clipboard_has_image() -> bool {
+    false
+}
 
 /// Off-Windows stand-ins so the command compiles everywhere.
 #[cfg(not(windows))]
