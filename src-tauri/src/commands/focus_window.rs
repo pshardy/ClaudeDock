@@ -83,7 +83,7 @@ pub fn focus_window(
         FocusOutcome::Recycled => Err("That window no longer belongs to the session.".into()),
         FocusOutcome::DeniedElevated => Err(
             "Can't focus this window — the IDE is running as administrator. \
-             Restart ClaudeDock as administrator to focus it."
+             Restart Claude Dock as administrator to focus it."
                 .into(),
         ),
         FocusOutcome::Denied => Err("Windows wouldn't bring that window forward.".into()),

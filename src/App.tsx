@@ -179,7 +179,7 @@ function App() {
         className="flex select-none items-center justify-between border-b border-border px-4 py-3"
       >
         <div data-tauri-drag-region className="flex items-baseline gap-2">
-          <h1 className="text-sm font-semibold tracking-tight">ClaudeDock</h1>
+          <h1 className="text-sm font-semibold tracking-tight">Claude Dock</h1>
         </div>
         <div className="flex items-center gap-1">
           <button

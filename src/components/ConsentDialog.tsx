@@ -59,13 +59,13 @@ export function ConsentDialog({
         <div className="flex items-center gap-2">
           <ShieldCheck className="h-5 w-5 shrink-0 text-primary" />
           <h2 className="text-sm font-semibold tracking-tight">
-            Let ClaudeDock watch your sessions
+            Let Claude Dock watch your sessions
           </h2>
         </div>
 
         <p className="text-xs leading-relaxed text-muted-foreground">
           To know the moment a Claude session needs you — and how much of your plan
-          it&rsquo;s using — ClaudeDock adds hooks and a status line entry to your
+          it&rsquo;s using — Claude Dock adds hooks and a status line entry to your
           Claude settings. They run a small bundled helper that reports session
           events and plan usage locally — no network, no AI calls. Remove them any
           time by editing <code className={code}>settings.json</code>.

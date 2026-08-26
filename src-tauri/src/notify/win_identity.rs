@@ -85,7 +85,7 @@ fn spill_icon<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 /// Create HKCU\Software\Classes\AppUserModelId\<aumid> with DisplayName (+IconUri).
 fn register_aumid(aumid: &str, icon: Option<&Path>) -> Result<(), String> {
     with_key(&format!("Software\\Classes\\AppUserModelId\\{aumid}"), |k| {
-        set_sz(k, w!("DisplayName"), "ClaudeDock")?;
+        set_sz(k, w!("DisplayName"), "Claude Dock")?;
         if let Some(p) = icon {
             set_sz(k, w!("IconUri"), &p.to_string_lossy())?;
         }

@@ -150,7 +150,7 @@ export default function SettingsApp() {
           </Row>
           <Row
             title="Launch at startup"
-            description="Start ClaudeDock automatically when you log in."
+            description="Start Claude Dock automatically when you log in."
           >
             <Toggle
               label="Launch at startup"

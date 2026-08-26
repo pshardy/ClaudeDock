@@ -74,9 +74,9 @@ pub fn set_attention<R: Runtime>(app: &AppHandle<R>, waiting: usize) {
         let img = tauri::image::Image::new(buf, icons.width, icons.height);
         let _ = tray.set_icon(Some(img));
         let tooltip = match waiting {
-            0 => "ClaudeDock".to_string(),
-            1 => "ClaudeDock — 1 session needs you".to_string(),
-            n => format!("ClaudeDock — {n} sessions need you"),
+            0 => "Claude Dock".to_string(),
+            1 => "Claude Dock — 1 session needs you".to_string(),
+            n => format!("Claude Dock — {n} sessions need you"),
         };
         let _ = tray.set_tooltip(Some(tooltip));
     });

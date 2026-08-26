@@ -193,8 +193,8 @@ pub fn run() {
                 let _ = notify::toast(
                     app.handle(),
                     "test-session",
-                    "ClaudeDock",
-                    "Test notification — this should be attributed to ClaudeDock.",
+                    "Claude Dock",
+                    "Test notification — this should be attributed to Claude Dock.",
                 );
             }
             // Capture the dock window's handle and start the smart-pin z-order
@@ -339,7 +339,7 @@ pub fn run() {
                 None::<&str>,
             )?;
             let quit_item =
-                MenuItem::with_id(app, "quit", "Quit ClaudeDock", true, None::<&str>)?;
+                MenuItem::with_id(app, "quit", "Quit Claude Dock", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[&show_item, &settings_item, &install_item, &autostart_item, &quit_item],
@@ -352,7 +352,7 @@ pub fn run() {
                 autostart_item.clone(),
             )));
             let mut tray_builder = TrayIconBuilder::with_id(tray::TRAY_ID)
-                .tooltip("ClaudeDock")
+                .tooltip("Claude Dock")
                 .menu(&menu)
                 // Left-click should toggle the panel, not open the menu.
                 .show_menu_on_left_click(false)
@@ -397,7 +397,7 @@ pub fn run() {
                                      `claude --resume`.",
                                     if live == 1 { " is" } else { "s are" },
                                 ))
-                                .title("Quit ClaudeDock?")
+                                .title("Quit Claude Dock?")
                                 .buttons(MessageDialogButtons::OkCancelCustom(
                                     "Quit".into(),
                                     "Cancel".into(),

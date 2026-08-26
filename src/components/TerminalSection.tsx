@@ -4,7 +4,7 @@
 // the first terminal does; rows appear under it as terminals are created.
 //
 // Three ways in, all spawning a terminal that auto-runs `claude` (the locked
-// default — the dock types the command into the user's own shell; ClaudeDock
+// default — the dock types the command into the user's own shell; Claude Dock
 // itself makes no AI calls):
 //   - clicking [+] opens a native folder picker;
 //   - press-and-DRAG from [+], releasing over a folder in Explorer (an open

@@ -76,7 +76,7 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
   };
 
   // "Promote to full terminal": hand the terminal off to a standalone window
-  // that keeps running after ClaudeDock closes, then drop this row. A live
+  // that keeps running after Claude Dock closes, then drop this row. A live
   // ConPTY can't be migrated between processes, so the backend resumes the
   // running session (claude --resume) in the new window; a bare shell just
   // reopens in its folder.
@@ -181,7 +181,7 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
         <button
           type="button"
           onClick={promote}
-          title="Promote to full terminal — reopens it in a standalone window that keeps running after ClaudeDock closes (a running Claude session is resumed)"
+          title="Promote to full terminal — reopens it in a standalone window that keeps running after Claude Dock closes (a running Claude session is resumed)"
           aria-label="Promote to full terminal"
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
         >

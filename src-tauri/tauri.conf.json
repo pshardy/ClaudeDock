@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "ClaudeDock",
+        "title": "Claude Dock",
         "width": 380,
         "height": 540,
         "minWidth": 320,
@@ -26,7 +26,7 @@
       },
       {
         "label": "terminal",
-        "title": "ClaudeDock Terminal",
+        "title": "Claude Dock Terminal",
         "url": "terminal.html",
         "width": 720,
         "height": 540,
@@ -40,7 +40,7 @@
       },
       {
         "label": "settings",
-        "title": "ClaudeDock Settings",
+        "title": "Claude Dock Settings",
         "url": "settings.html",
         "width": 480,
         "height": 600,

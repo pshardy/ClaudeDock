@@ -142,6 +142,6 @@ export interface AppSettings {
   terminalFontSize: number;
   /** Auto-run `claude` in newly created dock terminals. */
   autoRunClaude: boolean;
-  /** Launch ClaudeDock at login (reflected from the OS). */
+  /** Launch Claude Dock at login (reflected from the OS). */
   autostart: boolean;
 }
