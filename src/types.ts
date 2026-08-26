@@ -80,6 +80,17 @@ export interface TerminalsPayload {
   selected: string | null;
 }
 
+/** One folder Claude Code has run in, offered by the panel's [+] menu.
+ *  Mirrors `projects::RecentProject`. */
+export interface RecentProject {
+  /** The real working directory, backslash-normalized. */
+  path: string;
+  /** Last path segment — the menu's label. */
+  name: string;
+  /** Newest transcript mtime in this folder, epoch ms. */
+  last_used: number;
+}
+
 /** One running Claude Code session, as the watcher actor sees it. */
 export interface Session {
   pid: number;

@@ -3,7 +3,7 @@
 // billing). The header is always visible so the [+] affordance exists before
 // the first terminal does; rows appear under it as terminals are created.
 //
-// Three ways in, all spawning a terminal that auto-runs `claude` (the locked
+// Four ways in, all spawning a terminal that auto-runs `claude` (the locked
 // default — the dock types the command into the user's own shell; Claude Dock
 // itself makes no AI calls):
 //   - clicking [+] opens a native folder picker;
@@ -11,6 +11,9 @@
 //     window, a folder icon, or the desktop) — the backend waits for the
 //     release and resolves what's under the cursor (a real OLE drag can't
 //     work: Windows never tells a drag source which folder took the drop);
+//   - the chevron beside [+] lists the folders Claude Code has already run in,
+//     newest first, so a repo you work in daily is two clicks and never a
+//     folder picker (the list is built on demand in Rust — see `projects`);
 //   - dragging a folder from Explorer anywhere onto the panel (the section
 //     highlights while a drag hovers; a dropped *file* opens at its parent —
 //     the backend resolves that). First dropped path wins; a multi-select drop
@@ -26,11 +29,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Plus } from "lucide-react";
+import { ChevronDown, Plus } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { cn } from "@/lib/utils";
+import { parentPath, relativeTime } from "@/lib/format";
 import { TerminalRow } from "./TerminalRow";
 import { useSessions } from "@/store/sessions";
 import { useTerminals } from "@/store/terminals";
+import type { RecentProject } from "@/types";
 
 function surfaceError(err: unknown) {
   useSessions
@@ -38,6 +44,13 @@ function surfaceError(err: unknown) {
     .setFocusError(
       typeof err === "string" ? err : "Couldn't open a terminal there.",
     );
+}
+
+/** Spawn a dock terminal in `dir`, auto-running `claude` per the user's
+ *  setting. Module-level (not a closure) so the drop handler's one-shot effect
+ *  and the menu can share it without capturing stale state. */
+function createIn(dir: string) {
+  void invoke("term_create", { cwd: dir }).catch(surfaceError);
 }
 
 /** How far (px) the pointer must travel with the button held before a press
@@ -49,6 +62,9 @@ export function TerminalSection() {
   const terminals = useTerminals((s) => s.terminals);
   const selected = useTerminals((s) => s.selected);
   const [dragOver, setDragOver] = useState(false);
+  // The recent-folders menu. `recents` is null until the first read returns.
+  const [recentsOpen, setRecentsOpen] = useState(false);
+  const [recents, setRecents] = useState<RecentProject[] | null>(null);
   // Drag-out state: where the press started, whether it became a drag (which
   // suppresses the synthesized click), and the header hint while one runs.
   const pressRef = useRef<{ x: number; y: number } | null>(null);
@@ -158,17 +174,29 @@ export function TerminalSection() {
     return next;
   }, [terminals, rowDrag]);
 
+  // Recomputed each render, the same way the session list does it. The menu is
+  // short-lived, so a captured instant would never visibly drift anyway.
+  const now = Date.now();
+
   const createInFolder = async () => {
     const dir = await open({
       directory: true,
       title: "New Claude terminal in folder…",
     });
     if (typeof dir !== "string" || !dir) return; // picker cancelled
-    try {
-      await invoke("term_create", { cwd: dir });
-    } catch (err: unknown) {
-      surfaceError(err);
-    }
+    createIn(dir);
+  };
+
+  // Read the list when the menu opens rather than on a timer: it is a
+  // directory walk in Rust, and it only has to be right at the moment it is
+  // shown. The previous list stays up while the new one loads, so re-opening
+  // the menu never flashes empty.
+  const onRecentsOpenChange = (next: boolean) => {
+    setRecentsOpen(next);
+    if (!next) return;
+    void invoke<RecentProject[]>("recent_projects")
+      .then(setRecents)
+      .catch(() => setRecents([]));
   };
 
   const onPlusPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -225,7 +253,7 @@ export function TerminalSection() {
         setDragOver(false);
         const first = event.payload.paths[0];
         if (first) {
-          void invoke("term_create", { cwd: first }).catch(surfaceError);
+          createIn(first);
         }
       }
     });
@@ -254,18 +282,73 @@ export function TerminalSection() {
               ? "Release over a folder in Explorer…"
               : `Terminals${terminals.length > 0 ? ` (${terminals.length})` : ""}`}
         </span>
-        <button
-          type="button"
-          onClick={onPlusClick}
-          onPointerDown={onPlusPointerDown}
-          onPointerMove={onPlusPointerMove}
-          onPointerUp={onPlusPointerUp}
-          title="New Claude terminal — click to pick a folder, or drag onto a folder in Explorer"
-          aria-label="New terminal"
-          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <Plus className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onPlusClick}
+            onPointerDown={onPlusPointerDown}
+            onPointerMove={onPlusPointerMove}
+            onPointerUp={onPlusPointerUp}
+            title="New Claude terminal — click to pick a folder, or drag onto a folder in Explorer"
+            aria-label="New terminal"
+            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          {/* Split-button companion to [+]. It carries no drag gesture, so it
+              can own pointerdown the way Radix wants, leaving the [+] drag-out
+              above untouched. */}
+          <DropdownMenu.Root open={recentsOpen} onOpenChange={onRecentsOpenChange}>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                title="Recent folders — open a Claude terminal in a folder you have used before"
+                aria-label="Recent folders"
+                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-accent aria-expanded:text-foreground"
+              >
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                align="end"
+                sideOffset={6}
+                className="z-50 max-h-[60vh] min-w-[15rem] max-w-[24rem] overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
+              >
+                {recents === null ? (
+                  <div className="px-2 py-1.5 text-xs text-muted-foreground">Reading…</div>
+                ) : recents.length === 0 ? (
+                  <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                    No folders yet — Claude Code has not run anywhere.
+                  </div>
+                ) : (
+                  recents.map((r) => (
+                    <DropdownMenu.Item
+                      key={r.path}
+                      onSelect={() => createIn(r.path)}
+                      title={`${r.path}\nOpen a new Claude terminal here`}
+                      className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent"
+                    >
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-medium text-foreground">{r.name}</span>
+                        {/* The folder name alone is often ambiguous — sibling
+                            checkouts differ only by a version suffix, and a
+                            worktree leaf is often just "project". The parent
+                            path rides along so the rows are tellable apart. */}
+                        <span className="truncate text-muted-foreground">
+                          {parentPath(r.path) || r.path}
+                        </span>
+                      </span>
+                      <span className="shrink-0 whitespace-nowrap text-muted-foreground">
+                        {relativeTime(r.last_used, now)}
+                      </span>
+                    </DropdownMenu.Item>
+                  ))
+                )}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
       </div>
       {terminals.length > 0 && (
         <div

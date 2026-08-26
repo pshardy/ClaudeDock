@@ -24,6 +24,16 @@ export function sessionName(
   );
 }
 
+/** Everything above the last segment — "D:\Dev" for "D:\Dev\ClaudeDock".
+ *  Empty when the path has no parent. A bare drive keeps its separator, so it
+ *  reads "D:\" rather than "D:". */
+export function parentPath(path: string): string {
+  const cut = path.search(/[\\/][^\\/]*$/);
+  if (cut <= 0) return "";
+  const parent = path.slice(0, cut);
+  return /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
 /** "parent/leaf" — a compact two-segment tail for secondary text. */
 export function shortPath(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);

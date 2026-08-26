@@ -14,6 +14,7 @@ pub mod focus_window;
 pub mod get_sessions;
 pub mod get_usage;
 pub mod hooks;
+pub mod recent_projects;
 pub mod refresh;
 pub mod set_muted;
 pub mod set_session_name;

@@ -9,6 +9,7 @@ mod hooks;
 mod ipc;
 mod logging;
 mod notify;
+mod projects;
 // Public so `examples/usage_probe.rs` can drive the production refresh path
 // end-to-end (a costly-to-fake ConPTY + real-claude flow; see that file).
 pub mod refresh;
@@ -155,6 +156,7 @@ pub fn run() {
             commands::focus_window::focus_window,
             commands::get_sessions::get_sessions,
             commands::get_usage::get_usage,
+            commands::recent_projects::recent_projects,
             commands::refresh::refresh_usage,
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,

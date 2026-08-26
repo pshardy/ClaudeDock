@@ -209,7 +209,7 @@ fn scan_for_file(projects_dir: &Path, file: &str) -> Option<PathBuf> {
 }
 
 /// File modification time as epoch milliseconds (same unit as hook timestamps).
-fn mtime_ms(path: &Path) -> Option<i64> {
+pub(crate) fn mtime_ms(path: &Path) -> Option<i64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let dur = modified.duration_since(UNIX_EPOCH).ok()?;
     Some(dur.as_millis() as i64)
