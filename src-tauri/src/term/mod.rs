@@ -45,8 +45,12 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 /// Visual gutter between the panel and the viewport, physical px.
 const GAP: i32 = 8;
 /// Replay ring capacity per terminal — enough to redraw a reloaded viewport's
-/// scrollback without holding unbounded history in Rust.
-const RING_CAP: usize = 256 * 1024;
+/// scrollback without holding unbounded history in Rust. This is also all the
+/// history a terminal has when it is FIRST looked at: the pane builds xterm
+/// lazily on first selection, so anything that ran before that exists only
+/// here. Real terminal output carries colour escapes, so 256 KB was only a few
+/// hundred lines — far short of the pane's own scrollback.
+const RING_CAP: usize = 4 * 1024 * 1024;
 /// How far into the ring to look for a `\n` after an overflow trim, so replay
 /// rarely starts mid-line / mid-escape-sequence.
 const TRIM_SCAN: usize = 4 * 1024;

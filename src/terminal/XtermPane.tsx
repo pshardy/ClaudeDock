@@ -63,6 +63,15 @@ const THEME = {
 
 const RESIZE_DEBOUNCE_MS = 50;
 
+/** How much history a pane keeps, in TERMINAL ROWS — not in lines of output.
+ *  A wrapped line costs one row per screen width it spans, so in a pane this
+ *  narrow a long block of prose burns rows several times faster than it reads.
+ *  The old 5000 ran out mid-block: 2000 wrapped lines of ~250 chars fill 6000
+ *  rows, so the top third was already evicted by the time you scrolled up to
+ *  it. A full 20000-row buffer measures ~18 MB, and a pane only pays for the
+ *  rows it has actually filled. */
+const SCROLLBACK_ROWS = 20000;
+
 /** Paste the clipboard into a pane.
  *
  *  Text goes through xterm so bracketed-paste mode (which Claude Code enables)
@@ -124,7 +133,7 @@ export function XtermPane({
       const term = new Terminal({
         fontFamily: FONT_STACK,
         fontSize,
-        scrollback: 5000,
+        scrollback: SCROLLBACK_ROWS,
         theme: THEME,
       });
       const fit = new FitAddon();
