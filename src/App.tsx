@@ -39,6 +39,7 @@ function App() {
   const setSessions = useSessions((s) => s.setSessions);
   const focusError = useSessions((s) => s.focusError);
   const setFocusError = useSessions((s) => s.setFocusError);
+  const requestRename = useSessions((s) => s.requestRename);
 
   const setUsage = useUsage((s) => s.setUsage);
   const setTerminals = useTerminals((s) => s.setPayload);
@@ -98,6 +99,18 @@ function App() {
       void pending.then((unlisten) => unlisten());
     };
   }, [setTerminals]);
+
+  useEffect(() => {
+    // "Rename" in a session's native context menu. Every other item in that menu
+    // acts in Rust, but this one has to put an input on the row, so the backend
+    // sends the session id here and the matching row opens its box.
+    const pending = listen<string>("session-rename", (e) => {
+      requestRename(e.payload);
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [requestRename]);
 
   useEffect(() => {
     // First-run hook consent. Only "needs_consent" prompts; "ok"/"skipped"/

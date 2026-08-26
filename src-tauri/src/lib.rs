@@ -8,6 +8,7 @@ mod commands;
 mod hooks;
 mod ipc;
 mod logging;
+mod menu;
 mod notify;
 mod plan;
 mod projects;
@@ -116,6 +117,10 @@ fn handle_focus_request<R: Runtime>(app: &AppHandle<R>, session_id: String) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Every menu event in the app lands here, the tray's included. Session
+        // context-menu ids carry a `sess:` prefix, and `menu::handle_event`
+        // ignores anything without it — the tray keeps its own handler.
+        .on_menu_event(|app, event| menu::handle_event(app, event.id.as_ref()))
         // Only one ClaudeDock should run. A normal second launch reveals the
         // panel; a launch carrying our claudedock://focus/<id> URI (a clicked
         // toast) focuses that session's window instead.
@@ -167,6 +172,7 @@ pub fn run() {
             commands::plan::plan_reject,
             commands::plan::plan_answer_in_terminal,
             commands::plan::plan_dismiss,
+            commands::session_menu::open_session_menu,
             commands::set_muted::set_session_muted,
             commands::set_plan_review::set_session_plan_review,
             commands::set_session_name::set_session_name,

@@ -19,30 +19,28 @@
 // "Recently ended" tombstones render dimmed with an "ended Xm ago" label in
 // place of the live badge; they stay clickable (the IDE window may still be
 // open) but lose the mute menu.
+//
+// Right-click opens a native Windows menu, built in `crate::menu` — an HTML menu
+// can only paint inside the panel window, which is too narrow to hold one. Every
+// item acts in Rust except Rename, which needs the inline input below: Rust
+// emits `session-rename`, App stores the id, and the matching row opens its box.
 
 import { invoke } from "@tauri-apps/api/core";
 import {
   AppWindow,
   BellOff,
   Code,
-  Check,
-  ChevronRight,
   ExternalLink,
   FileText,
   FileX,
-  Pencil,
-  RotateCcw,
   SquareTerminal,
   Terminal,
-  X,
 } from "lucide-react";
-import { ContextMenu } from "radix-ui";
-import { useState, type ComponentType } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
 import { duration, relativeTime, sessionName, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
-import { useSettings } from "@/store/settings";
 import type { Session } from "@/types";
 
 /** After this long without a status-line report, model/ctx read as stale and
@@ -66,68 +64,8 @@ function ctxColor(pct: number): string | null {
   return null;
 }
 
-/** Shared popup-surface classes for the context menu and its submenus.
- *
- *  The dock panel is a small window, so a menu opened near an edge used to lose
- *  its bottom items outright. `max-h` binds the surface to the height Radix
- *  measured and `overflow-y-auto` scrolls the rest, and every Content passes
- *  `collisionPadding` so it is never flush to the edge.
- *
- *  There is deliberately no `max-w`. Constraining the width made the widest item
- *  overflow sideways instead, and a box with `overflow-y` set gets `overflow-x:
- *  auto` for free — so it grew a horizontal scrollbar. Width is left to the
- *  content, which is short fixed strings, and Radix shifts the whole menu inward
- *  when it would not fit. `overflow-x-hidden` states the x-axis explicitly so
- *  the scrollbar cannot come back. */
-const MENU_CONTENT =
-  "z-50 max-h-[var(--radix-popper-available-height)] min-w-[11rem] " +
-  "overflow-y-auto overflow-x-hidden rounded-md border " +
-  "border-border bg-popover p-1 text-popover-foreground shadow-md";
-
-/** Submenus get a narrower floor than the root menu. The panel is about 360
- *  logical pixels wide; at the root menu's 11rem the two side by side no longer
- *  fit, so Radix flipped the submenu back over the left edge. Keeping this at
- *  9rem lets the submenu open to the right and stay inside the window. */
-const MENU_SUBCONTENT = MENU_CONTENT.replace("min-w-[11rem]", "min-w-[9rem]");
-
-/** One clickable line in that menu. */
-const MENU_ITEM =
-  "flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs " +
-  "outline-none transition-colors data-[highlighted]:bg-accent " +
-  "data-[highlighted]:text-accent-foreground";
-
-/** Keeps every menu clear of the window edge. */
-const MENU_COLLISION_PADDING = 8;
-
-/** The three answers to "where does this session's plan get reviewed?".
- *  `inherit` means "no override — follow the Plan review setting". */
-type PlanChoice = "inherit" | "window" | "terminal";
-
-/** One option in the plan-review submenu. Radix reserves the indicator slot for
- *  every item, so the labels line up whether or not they are the selected one. */
-function PlanRadio({
-  value,
-  current,
-  children,
-}: {
-  value: PlanChoice;
-  current: PlanChoice;
-  children: React.ReactNode;
-}) {
-  return (
-    <ContextMenu.RadioItem value={value} className={`${MENU_ITEM} pl-2`}>
-      <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-        {current === value && <Check className="h-3.5 w-3.5" />}
-      </span>
-      <span className="whitespace-nowrap">{children}</span>
-    </ContextMenu.RadioItem>
-  );
-}
-
 export function SessionRow({ session, now }: { session: Session; now: number }) {
   const ended = session.ended_at != null;
-  // The global plan-review default, which the per-session override can beat.
-  const scope = useSettings((st) => st.settings?.planReviewScope) ?? "dock";
   // Dock-hosted sessions are "focusable" too — the backend routes the same
   // focus_window command to showing their terminal in the viewport.
   const focusable = session.ide != null || session.dock_terminal_id != null;
@@ -237,17 +175,35 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
   // Ended dock rows reopen+resume; everything else focuses its live window.
   const activate = reopenable ? reopen : focus;
 
-  const dismiss = () => {
-    // Fire-and-forget: the actor drops the tombstone and re-emits, so the row
-    // disappears on the next sessions-update. The only failure is the actor
-    // being gone (app exiting), where there's nothing left to dismiss.
-    void invoke("dismiss_ended", { sessionId: session.session_id }).catch(() => {});
-  };
-
   const startRename = () => {
     setDraft(displayName);
     setEditing(true);
   };
+
+  const openMenu = (e: React.MouseEvent) => {
+    // While the rename box is open, leave the event alone so the webview's own
+    // text menu (copy, paste) can appear instead of ours.
+    if (editing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // This does not resolve until the menu closes — Windows runs a popup menu
+    // in its own message loop. By then the chosen item has already acted, and
+    // the row catches up on the next `sessions-update`.
+    void invoke("open_session_menu", { sessionId: session.session_id }).catch(
+      () => {},
+    );
+  };
+
+  // "Rename" is the one menu item the backend can't finish on its own — it puts
+  // an input on this row. Rust emits `session-rename`, App parks the id here,
+  // and the row it names opens its box and clears the request.
+  const renameRequest = useSessions((st) => st.renameRequest);
+  useEffect(() => {
+    if (renameRequest !== session.session_id) return;
+    useSessions.getState().clearRename();
+    setDraft(sessionName(session));
+    setEditing(true);
+  }, [renameRequest, session]);
 
   const commitRename = () => {
     setEditing(false);
@@ -266,52 +222,12 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     }
   };
 
-  const resetName = () => {
-    // Clear the manual override on both sides — the name falls back to the
-    // conversation title (an empty term_rename resets the terminal to its folder).
-    void invoke("set_session_name", {
-      sessionId: session.session_id,
-      name: "",
-    }).catch(() => {});
-    if (session.dock_terminal_id) {
-      void invoke("term_rename", {
-        id: session.dock_terminal_id,
-        title: "",
-      }).catch(() => {});
-    }
-  };
-
-  // What the Plan review setting alone would say for this session. "dock" means
-  // only terminals the dock started. Mirrors `plan::decide_review` in Rust —
-  // keep the two in step.
-  const planReviewInherited =
-    scope === "all" ? true : scope === "off" ? false : session.dock_terminal_id != null;
-
-  const planChoice: PlanChoice =
-    session.plan_review == null ? "inherit" : session.plan_review ? "window" : "terminal";
-
-  const setPlanReview = (choice: string) => {
-    void invoke("set_session_plan_review", {
-      sessionId: session.session_id,
-      planReview: choice === "inherit" ? null : choice === "window",
-    }).catch(() => {});
-  };
-
-  const toggleMute = () => {
-    // Fire-and-forget: the actor flips the flag and re-emits, so the muted
-    // indicator follows from the next `sessions-update`. The only failure is the
-    // actor being gone (app exiting), where there's nothing left to mute.
-    void invoke("set_session_muted", {
-      sessionId: session.session_id,
-      muted: !session.muted,
-    }).catch(() => {});
-  };
-
   const row = (
     <div
       role={clickable ? "button" : undefined}
       tabIndex={clickable ? 0 : undefined}
       onClick={clickable ? activate : undefined}
+      onContextMenu={openMenu}
       onKeyDown={
         clickable
           ? (e) => {
@@ -463,92 +379,7 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     </div>
   );
 
-  // Tombstones can't be muted, but they can be dismissed from the list.
-  if (ended) {
-    return (
-      <ContextMenu.Root>
-        <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
-        <ContextMenu.Portal>
-          <ContextMenu.Content
-            collisionPadding={MENU_COLLISION_PADDING}
-            className={MENU_CONTENT}
-          >
-            <ContextMenu.Item onSelect={dismiss} className={MENU_ITEM}>
-              <X className="h-3.5 w-3.5" />
-              Remove from recently ended
-            </ContextMenu.Item>
-          </ContextMenu.Content>
-        </ContextMenu.Portal>
-      </ContextMenu.Root>
-    );
-  }
-
-  return (
-    <ContextMenu.Root>
-      <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
-      <ContextMenu.Portal>
-        <ContextMenu.Content
-          // Don't return focus to the row on close — it would blur (and instantly
-          // commit) the rename input the "Rename" item just opened.
-          onCloseAutoFocus={(e) => e.preventDefault()}
-          collisionPadding={MENU_COLLISION_PADDING}
-          className={MENU_CONTENT}
-        >
-          <ContextMenu.Item onSelect={startRename} className={MENU_ITEM}>
-            <Pencil className="h-3.5 w-3.5" />
-            Rename
-          </ContextMenu.Item>
-          {/* Only when there's a manual name to clear — otherwise it's already auto. */}
-          {session.custom_name?.trim() && (
-            <ContextMenu.Item onSelect={resetName} className={MENU_ITEM}>
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset to auto title
-            </ContextMenu.Item>
-          )}
-          <ContextMenu.Item onSelect={toggleMute} className={MENU_ITEM}>
-            <BellOff className="h-3.5 w-3.5" />
-            {session.muted ? "Unmute notifications" : "Mute notifications"}
-          </ContextMenu.Item>
-          {/* The trigger states where plans go today; the submenu changes it.
-              Three related answers on one line beat two top-level items whose
-              wording had to flip depending on the current state. */}
-          <ContextMenu.Sub>
-            <ContextMenu.SubTrigger className={MENU_ITEM}>
-              <FileText className="h-3.5 w-3.5 shrink-0" />
-              <span className="flex-1 whitespace-nowrap">
-                {planChoice === "window"
-                  ? "Plans: a window"
-                  : planChoice === "terminal"
-                    ? "Plans: its terminal"
-                    : "Plans: follow setting"}
-              </span>
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-            </ContextMenu.SubTrigger>
-            <ContextMenu.Portal>
-              <ContextMenu.SubContent
-                sideOffset={2}
-                collisionPadding={MENU_COLLISION_PADDING}
-                className={MENU_SUBCONTENT}
-              >
-                <ContextMenu.RadioGroup value={planChoice} onValueChange={setPlanReview}>
-                  <PlanRadio value="inherit" current={planChoice}>
-                    Follow setting
-                    <span className="text-muted-foreground">
-                      {planReviewInherited ? " (window)" : " (terminal)"}
-                    </span>
-                  </PlanRadio>
-                  <PlanRadio value="window" current={planChoice}>
-                    A window
-                  </PlanRadio>
-                  <PlanRadio value="terminal" current={planChoice}>
-                    Its terminal
-                  </PlanRadio>
-                </ContextMenu.RadioGroup>
-              </ContextMenu.SubContent>
-            </ContextMenu.Portal>
-          </ContextMenu.Sub>
-        </ContextMenu.Content>
-      </ContextMenu.Portal>
-    </ContextMenu.Root>
-  );
+  // The menu itself is native and lives in `crate::menu`: which items a
+  // tombstone gets, and which a live row gets, is decided there.
+  return row;
 }

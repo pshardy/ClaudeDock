@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod plan;
 pub mod recent_projects;
 pub mod refresh;
+pub mod session_menu;
 pub mod set_muted;
 pub mod set_plan_review;
 pub mod set_session_name;

@@ -416,8 +416,7 @@ pub enum ReviewDecision {
 }
 
 impl ReviewDecision {
-    #[cfg(test)]
-    fn is_yes(&self) -> bool {
+    pub fn is_yes(&self) -> bool {
         matches!(self, ReviewDecision::Yes)
     }
 }
