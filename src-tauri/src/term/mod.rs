@@ -159,6 +159,10 @@ struct Term {
 
 struct TermState {
     terms: HashMap<String, Term>,
+    /// Display order of the keys in `terms`, newest appended. `HashMap` has no
+    /// order of its own, so this is where the panel's row order lives; the user
+    /// rewrites it by dragging rows. `payload()` is the only reader.
+    order: Vec<String>,
     selected: Option<String>,
 }
 
@@ -166,7 +170,11 @@ pub struct TermManager(Mutex<TermState>);
 
 impl TermManager {
     pub fn new() -> Self {
-        TermManager(Mutex::new(TermState { terms: HashMap::new(), selected: None }))
+        TermManager(Mutex::new(TermState {
+            terms: HashMap::new(),
+            order: Vec::new(),
+            selected: None,
+        }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TermState> {
@@ -276,6 +284,7 @@ impl TermManager {
                 id.clone(),
                 Term { info: info.clone(), master: pair.master, writer, killer, io },
             );
+            st.order.push(id.clone());
         }
         pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
 
@@ -306,6 +315,7 @@ impl TermManager {
                 .terms
                 .remove(id)
                 .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            st.order.retain(|x| x != id);
             let was_selected = st.selected.as_deref() == Some(id);
             if was_selected {
                 st.selected = None;
@@ -511,10 +521,52 @@ impl TermManager {
         Ok(())
     }
 
+    /// Move `id` to `to_index` in the panel's row order. Out-of-range indices
+    /// clamp to the ends, so a drag that overshoots still lands somewhere sane.
+    pub fn reorder<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        id: &str,
+        to_index: usize,
+    ) -> Result<(), String> {
+        {
+            let mut st = self.lock();
+            let from = st
+                .order
+                .iter()
+                .position(|x| x == id)
+                .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            let to = to_index.min(st.order.len() - 1);
+            if from == to {
+                return Ok(());
+            }
+            let moved = st.order.remove(from);
+            st.order.insert(to, moved);
+        }
+        self.emit(app);
+        Ok(())
+    }
+
     pub fn payload(&self) -> TerminalsPayload {
         let st = self.lock();
-        let mut terminals: Vec<TermInfo> = st.terms.values().map(|t| t.info.clone()).collect();
-        terminals.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let mut terminals: Vec<TermInfo> = st
+            .order
+            .iter()
+            .filter_map(|id| st.terms.get(id).map(|t| t.info.clone()))
+            .collect();
+        // Defensive: a terminal missing from `order` would otherwise vanish from
+        // the panel while its shell kept running. Append any such terminal in
+        // creation order rather than hiding it.
+        if terminals.len() != st.terms.len() {
+            let mut missing: Vec<TermInfo> = st
+                .terms
+                .values()
+                .filter(|t| !st.order.contains(&t.info.id))
+                .map(|t| t.info.clone())
+                .collect();
+            missing.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            terminals.extend(missing);
+        }
         TerminalsPayload { terminals, selected: st.selected.clone() }
     }
 

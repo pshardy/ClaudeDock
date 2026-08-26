@@ -90,7 +90,19 @@ pub fn term_rename(
     mgr.rename(&app, &id, &title)
 }
 
-/// Promote a terminal to a standalone OS terminal that outlives ClaudeDock,
+/// Move a terminal to `to_index` in the panel's row order — the drop half of
+/// the panel's drag-to-rearrange gesture.
+#[tauri::command]
+pub fn term_reorder(
+    app: AppHandle,
+    mgr: State<'_, TermManager>,
+    id: String,
+    to_index: usize,
+) -> Result<(), String> {
+    mgr.reorder(&app, &id, to_index)
+}
+
+/// Promote a terminal to a standalone OS terminal that outlives Claude Dock,
 /// then drop it from the dock. A live ConPTY can't be migrated between
 /// processes, so this is a resume hand-off: the standalone terminal re-attaches
 /// to the conversation via `claude --resume <id>`. `resume_session_id` is the

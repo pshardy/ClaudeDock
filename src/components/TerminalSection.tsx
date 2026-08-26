@@ -16,8 +16,13 @@
 //     the backend resolves that). First dropped path wins; a multi-select drop
 //     deliberately doesn't mass-spawn terminals.
 // Errors surface through the same transient banner slot focus errors use.
+//
+// Rows can also be dragged up and down to rearrange them. The gesture is built
+// from pointer events, not HTML5 drag events: Tauri's native file-drop channel
+// (above) is on, and WebView2 swallows dragstart/dragover/drop while it is. The
+// order itself lives in Rust — see `term::TermState::order`.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -35,8 +40,9 @@ function surfaceError(err: unknown) {
     );
 }
 
-/** How far (px, Manhattan) the pointer must travel with the button held before
- *  a press on [+] becomes a drag-out instead of a click. */
+/** How far (px) the pointer must travel with the button held before a press
+ *  becomes a drag instead of a click. Used by both gestures here: the [+]
+ *  drag-out (Manhattan distance) and a row reorder (vertical only). */
 const DRAG_THRESHOLD = 8;
 
 export function TerminalSection() {
@@ -48,6 +54,109 @@ export function TerminalSection() {
   const pressRef = useRef<{ x: number; y: number } | null>(null);
   const draggedRef = useRef(false);
   const [dragOut, setDragOut] = useState(false);
+
+  // Row reordering. The rows are measured from this container, so the section
+  // owns the gesture and TerminalRow only forwards its pointer events.
+  const listRef = useRef<HTMLDivElement>(null);
+  // The press that may become a reorder drag: which row, where it started, and
+  // where that row sat when it did.
+  const rowPressRef = useRef<{ id: string; y: number; index: number } | null>(null);
+  const rowDraggedRef = useRef(false);
+  // Live drop target while a drag runs; drives the preview order below.
+  const [rowDrag, setRowDrag] = useState<{ id: string; to: number } | null>(null);
+
+  /** Which slot the pointer is over, by row midpoint. Read off the rendered
+   *  (preview) rows, which is stable here because every row is one height. */
+  const indexAt = (y: number) => {
+    const rows = Array.from(listRef.current?.children ?? []) as HTMLElement[];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i].getBoundingClientRect();
+      if (y < r.top + r.height / 2) return i;
+    }
+    return Math.max(0, rows.length - 1);
+  };
+
+  // All three handlers live on the list container, not on the rows. Pointer
+  // capture has to be taken on an element that stays put: reshuffling the
+  // preview moves the dragged row's DOM node, and moving a node releases its
+  // capture, which would strand the drag after the first swap.
+  const onListPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Clear first, unconditionally: a drag that ended away from its row gets no
+    // click to consume the flag, and a stale one would eat the next real click.
+    rowDraggedRef.current = false;
+    if (e.button !== 0) return;
+    const row = (e.target as HTMLElement).closest<HTMLElement>("[data-term-id]");
+    if (!row) return;
+    // The ✕, the ↗ and the rename input own their own gestures.
+    if ((e.target as HTMLElement).closest("button, input")) return;
+    const id = row.dataset.termId!;
+    rowPressRef.current = {
+      id,
+      y: e.clientY,
+      index: terminals.findIndex((t) => t.id === id),
+    };
+  };
+
+  const onListPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const press = rowPressRef.current;
+    if (!press) return;
+    // A press released outside the list (before the threshold, so we never
+    // captured) leaves the press behind. Drop it rather than letting the next
+    // button-up hover start a phantom drag.
+    if (e.buttons === 0) {
+      rowPressRef.current = null;
+      return;
+    }
+    if (!rowDraggedRef.current) {
+      if (Math.abs(e.clientY - press.y) < DRAG_THRESHOLD) return;
+      rowDraggedRef.current = true;
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    setRowDrag({ id: press.id, to: indexAt(e.clientY) });
+  };
+
+  const onListPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const press = rowPressRef.current;
+    const drop = rowDrag;
+    rowPressRef.current = null;
+    setRowDrag(null);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // capture may already be gone; nothing to release
+    }
+    if (!rowDraggedRef.current || !press || !drop) return;
+    if (drop.to !== press.index) {
+      void invoke("term_reorder", { id: drop.id, toIndex: drop.to }).catch(surfaceError);
+    }
+  };
+
+  /** The gesture was taken away (a system gesture, the window losing the
+   *  pointer). Abandon the drag; the rows snap back to the mirrored order. */
+  const onListPointerCancel = () => {
+    rowPressRef.current = null;
+    rowDraggedRef.current = false;
+    setRowDrag(null);
+  };
+
+  /** The browser synthesizes a click after pointerup; a completed reorder drag
+   *  must not also toggle the viewport. Reading it clears it, same as [+]. */
+  const consumeRowDrag = () => {
+    const was = rowDraggedRef.current;
+    rowDraggedRef.current = false;
+    return was;
+  };
+
+  // What the list shows: the mirrored order normally, the in-progress drop
+  // position while dragging. Rows keep `key={t.id}`, so nothing remounts.
+  const view = useMemo(() => {
+    if (!rowDrag) return terminals;
+    const from = terminals.findIndex((t) => t.id === rowDrag.id);
+    if (from < 0 || from === rowDrag.to) return terminals;
+    const next = terminals.slice();
+    next.splice(rowDrag.to, 0, next.splice(from, 1)[0]);
+    return next;
+  }, [terminals, rowDrag]);
 
   const createInFolder = async () => {
     const dir = await open({
@@ -159,9 +268,22 @@ export function TerminalSection() {
         </button>
       </div>
       {terminals.length > 0 && (
-        <div className="flex flex-col gap-1">
-          {terminals.map((t) => (
-            <TerminalRow key={t.id} term={t} selected={t.id === selected} />
+        <div
+          ref={listRef}
+          onPointerDown={onListPointerDown}
+          onPointerMove={onListPointerMove}
+          onPointerUp={onListPointerUp}
+          onPointerCancel={onListPointerCancel}
+          className="flex flex-col gap-1"
+        >
+          {view.map((t) => (
+            <TerminalRow
+              key={t.id}
+              term={t}
+              selected={t.id === selected}
+              dragging={rowDrag?.id === t.id}
+              consumeDrag={consumeRowDrag}
+            />
           ))}
         </div>
       )}

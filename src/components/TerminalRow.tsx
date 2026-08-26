@@ -8,6 +8,10 @@
 // `dock_terminal_id`), the row carries that session's live status dot — the
 // same colors as the session rows — so the terminal list alone answers "which
 // of my quick sessions needs me".
+//
+// Rows can be dragged to rearrange them, or moved with Alt+Up/Down. The drag
+// itself is driven by TerminalSection, which owns the list and measures the
+// rows; a row only marks itself with `data-term-id` so the drag can name it.
 
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -15,6 +19,7 @@ import { SquareArrowOutUpRight, SquareTerminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { sessionName, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
+import { useTerminals } from "@/store/terminals";
 import type { Activity, Session, TermInfo } from "@/types";
 
 /** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
@@ -26,7 +31,20 @@ const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
   unknown: { dot: "bg-slate-600", pulse: false, label: "state unknown" },
 };
 
-export function TerminalRow({ term, selected }: { term: TermInfo; selected: boolean }) {
+export function TerminalRow({
+  term,
+  selected,
+  dragging,
+  consumeDrag,
+}: {
+  term: TermInfo;
+  selected: boolean;
+  /** True while this row is the one being dragged to a new position. */
+  dragging: boolean;
+  /** Whether the click now arriving is the tail of a completed reorder drag.
+   *  Reading it clears the flag, so call it exactly once per click. */
+  consumeDrag: () => boolean;
+}) {
   // The live Claude session running inside this terminal, if any (ended ones
   // drop their dot — the shell may outlive the session). Selected as primitives
   // (not the session object) so the row only re-renders when one of these
@@ -47,6 +65,7 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
   const [draft, setDraft] = useState("");
 
   const toggle = () => {
+    if (consumeDrag()) return; // that click was the end of a reorder drag
     if (editing) return; // a rename in progress shouldn't flip the viewport
     // Selecting an already-selected row hides the viewport — same affordance
     // as its own ✕, reachable without leaving the panel.
@@ -57,6 +76,17 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
           .setFocusError(typeof err === "string" ? err : "Couldn't show that terminal.");
       },
     );
+  };
+
+  /** Keyboard reorder: shift this row `delta` places, clamped to the list. The
+   *  order lives in Rust, so read the current index straight from the mirror
+   *  rather than subscribing to it — this row doesn't re-render on order. */
+  const move = (delta: number) => {
+    const list = useTerminals.getState().terminals;
+    const from = list.findIndex((t) => t.id === term.id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= list.length) return;
+    void invoke("term_reorder", { id: term.id, toIndex: to }).catch(() => {});
   };
 
   const commitRename = () => {
@@ -106,18 +136,26 @@ export function TerminalRow({ term, selected }: { term: TermInfo; selected: bool
     <div
       role="button"
       tabIndex={0}
+      data-term-id={term.id}
       onClick={toggle}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           toggle();
+          return;
+        }
+        // Alt+Up/Down moves the row — the keyboard route to what dragging does.
+        if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+          e.preventDefault();
+          move(e.key === "ArrowUp" ? -1 : 1);
         }
       }}
-      title={`${term.cwd}\n${selected ? "Click to hide the terminal window" : "Click to show this terminal"}`}
+      title={`${term.cwd}\n${selected ? "Click to hide the terminal window" : "Click to show this terminal"}\nDrag to reorder (or Alt+↑/↓)`}
       className={cn(
-        "group flex cursor-pointer items-center gap-2 rounded-md border border-border/60 px-2.5 py-1.5 transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex cursor-pointer touch-none select-none items-center gap-2 rounded-md border border-border/60 px-2.5 py-1.5 transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         selected && "border-border bg-accent",
         !term.alive && "opacity-60",
+        dragging && "border-ring bg-accent opacity-80 shadow-lg",
       )}
     >
       <SquareTerminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

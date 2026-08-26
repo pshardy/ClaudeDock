@@ -172,6 +172,7 @@ pub fn run() {
             commands::term::term_attach,
             commands::term::term_select,
             commands::term::term_rename,
+            commands::term::term_reorder,
             commands::term::term_promote,
             commands::term::term_list
         ])
