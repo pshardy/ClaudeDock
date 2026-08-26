@@ -16,9 +16,9 @@ export default defineConfig(async () => ({
     },
   },
 
-  // Two webviews, two entry pages: the tray panel (index.html) and the embedded
-  // terminal viewport (terminal.html). The dev server serves both from the same
-  // port; the production build emits both into dist/.
+  // One entry page per webview. The dev server serves them all from the same
+  // port; the production build emits them all into dist/. A window declared in
+  // tauri.conf.json but missing here works in dev and 404s in the bundle.
   build: {
     rollupOptions: {
       input: {
@@ -26,6 +26,7 @@ export default defineConfig(async () => ({
         terminal: fileURLToPath(new URL("./terminal.html", import.meta.url)),
         badge: fileURLToPath(new URL("./badge.html", import.meta.url)),
         settings: fileURLToPath(new URL("./settings.html", import.meta.url)),
+        plan: fileURLToPath(new URL("./plan.html", import.meta.url)),
       },
     },
   },

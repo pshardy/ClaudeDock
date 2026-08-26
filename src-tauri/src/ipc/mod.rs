@@ -134,6 +134,17 @@ pub(crate) fn process_event_line<R: Runtime>(
             // Phase 3 consumes this; harmless now.
             let _ = app.emit("hook-event", &event);
 
+            // A plan on screen is only valid until the session moves past it.
+            // The rejection path in particular produces no `PostToolUse`, so the
+            // turn ending is what tells us to take the card down.
+            if let Some(session_id) = event.session_id.as_deref() {
+                if plan_is_settled_by(&event) {
+                    if let Some(manager) = app.try_state::<crate::plan::PlanManager>() {
+                        manager.clear_session(app, session_id);
+                    }
+                }
+            }
+
             // Feed the watcher actor so IDE-hosted sessions (which never write
             // `status`) get real activity. Needs a session_id to join on; an
             // event without one can't be fused, only logged above.
@@ -212,10 +223,31 @@ fn signal_detail(event: &event_schema::HookEvent, tool_name: Option<&str>) -> Op
                 .and_then(|v| v.as_str())
                 .and_then(|s| summarize(s, 160))
                 .or(Some("Asking you a question".into())),
-            Some("ExitPlanMode") => Some("Plan ready for review".into()),
+            // The whole plan rides along in `tool_input.plan`; its first
+            // heading says far more on a one-line row than a fixed label.
+            Some("ExitPlanMode") => p
+                .pointer("/tool_input/plan")
+                .and_then(|v| v.as_str())
+                .map(crate::plan::plan_title)
+                .and_then(|s| summarize(&s, 160))
+                .or(Some("Plan ready for review".into())),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Has the session moved past whatever plan we were holding? Approval produces
+/// a `PostToolUse` for `ExitPlanMode`; rejection produces none at all, so the
+/// end of the turn (`Stop`), the next prompt, or the session ending each also
+/// count. Any of them means the card on screen is stale.
+fn plan_is_settled_by(event: &event_schema::HookEvent) -> bool {
+    match event.event.as_str() {
+        "Stop" | "UserPromptSubmit" | "SessionEnd" => true,
+        "PostToolUse" => {
+            event.payload.get("tool_name").and_then(|v| v.as_str()) == Some("ExitPlanMode")
+        }
+        _ => false,
     }
 }
 
@@ -284,6 +316,8 @@ mod tests {
             transcript_path: None,
             cwd: None,
             payload,
+            expects_reply: false,
+            request_id: None,
         }
     }
 
@@ -355,6 +389,8 @@ mod tests {
             transcript_path: None,
             cwd: None,
             payload,
+            expects_reply: false,
+            request_id: None,
         }
     }
 

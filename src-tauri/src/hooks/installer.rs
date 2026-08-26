@@ -6,7 +6,10 @@
 // first mutation; write to settings.json.new + fsync + atomic rename so a crash
 // mid-write can't truncate the live file.
 
-use super::{command_for, statusline_command, HOOK_EVENTS, MARKER, STATUSLINE_EVENT};
+use super::{
+    command_for, matcher_for, statusline_command, timeout_for, HOOK_EVENTS, MARKER,
+    STATUSLINE_EVENT,
+};
 use serde_json::{json, Value};
 use std::fmt;
 use std::fs;
@@ -52,17 +55,26 @@ pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, Str
 
     for event in HOOK_EVENTS {
         let desired = command_for(event, helper);
+        let desired_timeout = timeout_for(event);
+        let desired_matcher = matcher_for(event);
         let groups_val = hooks.entry(*event).or_insert_with(|| json!([]));
         let groups = groups_val
             .as_array_mut()
             .ok_or_else(|| format!("hooks.{event} is not an array; refusing to modify"))?;
 
         // Find an existing entry of ours (by marker) anywhere under this event.
+        // The group carries the matcher; the hook object carries the command and
+        // timeout, so a drift in any of the three has to rewrite both levels.
         let mut found = false;
         for group in groups.iter_mut() {
+            let group_matcher = group
+                .get("matcher")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string());
             let Some(hook_list) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
                 continue;
             };
+            let mut rewrite_group_matcher = false;
             for hook in hook_list.iter_mut() {
                 let is_ours = hook
                     .get("command")
@@ -76,21 +88,51 @@ pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, Str
                     .get("command")
                     .and_then(|c| c.as_str())
                     .unwrap_or_default();
-                if current == desired {
+                let current_timeout = hook.get("timeout").and_then(|t| t.as_u64());
+                let matcher_ok = group_matcher.as_deref() == desired_matcher;
+                if current == desired && current_timeout == desired_timeout && matcher_ok {
                     unchanged.push(event.to_string());
                 } else if let Some(o) = hook.as_object_mut() {
-                    // Path moved (e.g. dev → installed). Rewrite in place.
+                    // The helper moved (dev → installed), or this entry predates
+                    // the matcher/timeout. Rewrite it in place either way.
                     o.insert("type".to_string(), json!("command"));
                     o.insert("command".to_string(), json!(desired));
+                    match desired_timeout {
+                        Some(t) => {
+                            o.insert("timeout".to_string(), json!(t));
+                        }
+                        None => {
+                            o.remove("timeout");
+                        }
+                    }
+                    rewrite_group_matcher = !matcher_ok;
                     updated.push(event.to_string());
+                }
+            }
+            if rewrite_group_matcher {
+                if let Some(g) = group.as_object_mut() {
+                    match desired_matcher {
+                        Some(m) => {
+                            g.insert("matcher".to_string(), json!(m));
+                        }
+                        None => {
+                            g.remove("matcher");
+                        }
+                    }
                 }
             }
         }
 
         if !found {
-            groups.push(json!({
-                "hooks": [ { "type": "command", "command": desired } ]
-            }));
+            let mut hook = json!({ "type": "command", "command": desired });
+            if let (Some(o), Some(t)) = (hook.as_object_mut(), desired_timeout) {
+                o.insert("timeout".to_string(), json!(t));
+            }
+            let mut group = json!({ "hooks": [hook] });
+            if let (Some(g), Some(m)) = (group.as_object_mut(), desired_matcher) {
+                g.insert("matcher".to_string(), json!(m));
+            }
+            groups.push(group);
             added.push(event.to_string());
         }
     }

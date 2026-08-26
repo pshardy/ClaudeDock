@@ -1,9 +1,14 @@
 // Phase 1c: install / verify the Claude Code hooks that feed our IPC server.
 //
-// We register seven hooks in ~/.claude/settings.json, each invoking the bundled
+// We register eight hooks in ~/.claude/settings.json, each invoking the bundled
 // claude-dock-hook.exe with the hook name as an argument:
 //   - lifecycle: Notification, Stop, SessionStart, SessionEnd
 //   - activity:  UserPromptSubmit, PreToolUse, PostToolUse
+//   - approval:  PermissionRequest (matcher ExitPlanMode)
+// The last one is different in kind from the other seven: it can *answer* a
+// permission prompt rather than just observe one. It is installed with a tool
+// matcher so it only runs on plan approvals, and the consent dialog says
+// plainly what it does before the user agrees to it.
 // The activity set gives IDE-hosted sessions (VS Code writes no `status` and the
 // extension suppresses the Notification hook) crisp push-based Busy/Waiting
 // instead of leaning on the 2.5s transcript poll. Install is idempotent: entries
@@ -34,7 +39,35 @@ pub const HOOK_EVENTS: &[&str] = &[
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
+    "PermissionRequest",
 ];
+
+/// The one hook we install with a matcher. `PermissionRequest` fires for every
+/// permission prompt, and we only care about plan approvals — the matcher keeps
+/// the helper from running on all the rest.
+pub fn matcher_for(event: &str) -> Option<&'static str> {
+    match event {
+        "PermissionRequest" => Some("ExitPlanMode"),
+        _ => None,
+    }
+}
+
+/// Per-hook timeout in seconds, when the default does not suit. The plan hook
+/// blocks while the user reads, so it needs room; every other hook returns in
+/// milliseconds and takes the default.
+pub fn timeout_for(event: &str) -> Option<u64> {
+    match event {
+        "PermissionRequest" => Some(600),
+        _ => None,
+    }
+}
+
+/// Does this hook get to answer a permission prompt on the user's behalf? Only
+/// `PermissionRequest` does, and the consent dialog must say so out loud before
+/// installing it.
+pub fn decides_permissions(event: &str) -> bool {
+    event == "PermissionRequest"
+}
 
 /// Bundled helper filename, expected next to the running tray exe.
 pub const HELPER_EXE: &str = "claude-dock-hook.exe";

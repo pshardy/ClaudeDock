@@ -2,7 +2,12 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the panel and terminal-viewport windows",
-  "windows": ["main", "terminal", "settings"],
+  "windows": [
+    "main",
+    "terminal",
+    "settings",
+    "plan"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

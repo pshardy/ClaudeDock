@@ -3,7 +3,10 @@
 // whether the hooks are present and still point at the current exe (they go
 // stale if the app is moved/reinstalled to a new path).
 
-use super::{command_for, statusline_command, HOOK_EVENTS, MARKER, STATUSLINE_EVENT};
+use super::{
+    command_for, matcher_for, statusline_command, timeout_for, HOOK_EVENTS, MARKER,
+    STATUSLINE_EVENT,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -73,11 +76,16 @@ pub fn verify(settings_path: &Path, helper: &Path) -> Result<HookStatus, String>
 
     for event in HOOK_EVENTS {
         let desired = command_for(event, helper);
-        let our_command = hooks
+        // An entry installed by an older build has the right command but no
+        // matcher and no timeout. That is stale, not present: without the
+        // matcher the helper runs on every permission prompt, and without the
+        // timeout a plan the user reads slowly gets cut off.
+        let ours = hooks
             .and_then(|h| h.get(event))
             .and_then(|groups| groups.as_array())
             .and_then(|groups| {
                 groups.iter().find_map(|group| {
+                    let matcher = group.get("matcher").and_then(|m| m.as_str());
                     group
                         .get("hooks")
                         .and_then(|h| h.as_array())
@@ -86,14 +94,26 @@ pub fn verify(settings_path: &Path, helper: &Path) -> Result<HookStatus, String>
                                 hook.get("command")
                                     .and_then(|c| c.as_str())
                                     .filter(|c| c.contains(MARKER))
-                                    .map(|c| c.to_string())
+                                    .map(|c| {
+                                        (
+                                            c.to_string(),
+                                            hook.get("timeout").and_then(|t| t.as_u64()),
+                                            matcher.map(|m| m.to_string()),
+                                        )
+                                    })
                             })
                         })
                 })
             });
 
-        match our_command {
-            Some(cmd) if cmd == desired => present.push(event.to_string()),
+        match ours {
+            Some((cmd, timeout, matcher))
+                if cmd == desired
+                    && timeout == timeout_for(event)
+                    && matcher.as_deref() == matcher_for(event) =>
+            {
+                present.push(event.to_string())
+            }
             Some(_) => stale.push(event.to_string()),
             None => missing.push(event.to_string()),
         }

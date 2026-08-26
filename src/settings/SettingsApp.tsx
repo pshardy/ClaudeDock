@@ -17,7 +17,24 @@ const PIN_MODES: { value: AppSettings["pinMode"]; label: string }[] = [
   { value: "off", label: "Unpinned" },
 ];
 
-/** A labeled row: title + description on the left, a control on the right. */
+const PLAN_REVIEW_SCOPES: { value: AppSettings["planReviewScope"]; label: string }[] = [
+  { value: "dock", label: "Dock terminals" },
+  { value: "all", label: "Every session" },
+  { value: "off", label: "Never" },
+];
+
+/** What the chosen option actually means, spelled out under the picker. The
+ *  labels have to be short to fit; these carry the part that matters. */
+const PLAN_REVIEW_HINTS: Record<AppSettings["planReviewScope"], string> = {
+  dock: "Only terminals Claude Dock started. A session in VS Code, or in a terminal you opened yourself, keeps asking where it is running. Right-click a session to change it for that one.",
+  all: "Every session, whatever is hosting it — including VS Code and terminals Claude Dock did not start. Right-click a session to change it for that one.",
+  off: "No session opens the plan window; every plan is answered in its own terminal. Per-session overrides still apply.",
+};
+
+/** A labeled row: title + description on the left, a control on the right.
+ *  Right for a small control (a toggle, a number box) that leaves the text
+ *  most of the width. A control with several labelled options crushes the
+ *  description into a narrow column instead — use `StackedRow` for those. */
 function Row({
   title,
   description,
@@ -34,6 +51,74 @@ function Row({
         <span className="text-xs text-muted-foreground">{description}</span>
       </div>
       <div className="shrink-0 pt-0.5">{children}</div>
+    </div>
+  );
+}
+
+/** A labeled row that gives the control its own line. The description then runs
+ *  the full width of the window instead of wrapping inside a narrow column, and
+ *  the control can spread to match. `hint` sits under the control, for the thing
+ *  you only need once you know what the setting does. */
+function StackedRow({
+  title,
+  description,
+  hint,
+  children,
+}: {
+  title: string;
+  description: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-2 py-3">
+      <div className="flex flex-col gap-0.5">
+        <span className="text-sm font-medium text-foreground">{title}</span>
+        <span className="text-xs leading-relaxed text-muted-foreground">{description}</span>
+      </div>
+      {children}
+      {hint && <span className="text-xs leading-relaxed text-muted-foreground">{hint}</span>}
+    </div>
+  );
+}
+
+/** A full-width segmented picker: one button per option, sharing the width
+ *  evenly. Equal widths keep the option labels readable at this window size —
+ *  content-sized buttons made the longest label the widest target and left the
+ *  row ragged. */
+function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+  label,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  label: string;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      className="flex w-full overflow-hidden rounded-md border border-border"
+    >
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          role="radio"
+          aria-checked={value === o.value}
+          onClick={() => onChange(o.value)}
+          className={`flex-1 border-l border-border px-2 py-1.5 text-xs transition-colors first:border-l-0 ${
+            value === o.value
+              ? "bg-primary font-medium text-primary-foreground"
+              : "bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
+          }`}
+        >
+          {o.label}
+        </button>
+      ))}
     </div>
   );
 }
@@ -113,6 +198,21 @@ export default function SettingsApp() {
           </Row>
         </Section>
 
+        <Section title="Plan review">
+          <StackedRow
+            title="Open plans in a window"
+            description="Which sessions hand their plan to the plan window, instead of asking in the terminal they are running in."
+            hint={PLAN_REVIEW_HINTS[s.planReviewScope]}
+          >
+            <Segmented
+              label="Which sessions open plans in a window"
+              options={PLAN_REVIEW_SCOPES}
+              value={s.planReviewScope}
+              onChange={(v) => void updateSettings({ planReviewScope: v })}
+            />
+          </StackedRow>
+        </Section>
+
         <Section title="Notifications">
           <Row
             title="Enable notifications"
@@ -127,27 +227,17 @@ export default function SettingsApp() {
         </Section>
 
         <Section title="Window">
-          <Row
+          <StackedRow
             title="Pin behavior"
             description="How the dock stacks against other windows."
           >
-            <div className="flex overflow-hidden rounded-md border border-border">
-              {PIN_MODES.map((m) => (
-                <button
-                  key={m.value}
-                  type="button"
-                  onClick={() => void updateSettings({ pinMode: m.value })}
-                  className={`px-2.5 py-1 text-xs transition-colors ${
-                    s.pinMode === m.value
-                      ? "bg-primary text-primary-foreground"
-                      : "bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-          </Row>
+            <Segmented
+              label="Pin behavior"
+              options={PIN_MODES}
+              value={s.pinMode}
+              onChange={(v) => void updateSettings({ pinMode: v })}
+            />
+          </StackedRow>
           <Row
             title="Launch at startup"
             description="Start Claude Dock automatically when you log in."

@@ -52,6 +52,19 @@
         "skipTaskbar": false
       },
       {
+        "label": "plan",
+        "title": "Claude Dock Plan",
+        "url": "plan.html",
+        "width": 900,
+        "height": 700,
+        "minWidth": 480,
+        "minHeight": 400,
+        "visible": false,
+        "decorations": true,
+        "resizable": true,
+        "skipTaskbar": false
+      },
+      {
         "label": "dragbadge",
         "title": "",
         "url": "badge.html",

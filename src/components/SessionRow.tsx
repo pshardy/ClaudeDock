@@ -25,7 +25,11 @@ import {
   AppWindow,
   BellOff,
   Code,
+  Check,
+  ChevronRight,
   ExternalLink,
+  FileText,
+  FileX,
   Pencil,
   RotateCcw,
   SquareTerminal,
@@ -38,6 +42,7 @@ import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
 import { duration, relativeTime, sessionName, shortPath } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
+import { useSettings } from "@/store/settings";
 import type { Session } from "@/types";
 
 /** After this long without a status-line report, model/ctx read as stale and
@@ -61,8 +66,68 @@ function ctxColor(pct: number): string | null {
   return null;
 }
 
+/** Shared popup-surface classes for the context menu and its submenus.
+ *
+ *  The dock panel is a small window, so a menu opened near an edge used to lose
+ *  its bottom items outright. `max-h` binds the surface to the height Radix
+ *  measured and `overflow-y-auto` scrolls the rest, and every Content passes
+ *  `collisionPadding` so it is never flush to the edge.
+ *
+ *  There is deliberately no `max-w`. Constraining the width made the widest item
+ *  overflow sideways instead, and a box with `overflow-y` set gets `overflow-x:
+ *  auto` for free — so it grew a horizontal scrollbar. Width is left to the
+ *  content, which is short fixed strings, and Radix shifts the whole menu inward
+ *  when it would not fit. `overflow-x-hidden` states the x-axis explicitly so
+ *  the scrollbar cannot come back. */
+const MENU_CONTENT =
+  "z-50 max-h-[var(--radix-popper-available-height)] min-w-[11rem] " +
+  "overflow-y-auto overflow-x-hidden rounded-md border " +
+  "border-border bg-popover p-1 text-popover-foreground shadow-md";
+
+/** Submenus get a narrower floor than the root menu. The panel is about 360
+ *  logical pixels wide; at the root menu's 11rem the two side by side no longer
+ *  fit, so Radix flipped the submenu back over the left edge. Keeping this at
+ *  9rem lets the submenu open to the right and stay inside the window. */
+const MENU_SUBCONTENT = MENU_CONTENT.replace("min-w-[11rem]", "min-w-[9rem]");
+
+/** One clickable line in that menu. */
+const MENU_ITEM =
+  "flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs " +
+  "outline-none transition-colors data-[highlighted]:bg-accent " +
+  "data-[highlighted]:text-accent-foreground";
+
+/** Keeps every menu clear of the window edge. */
+const MENU_COLLISION_PADDING = 8;
+
+/** The three answers to "where does this session's plan get reviewed?".
+ *  `inherit` means "no override — follow the Plan review setting". */
+type PlanChoice = "inherit" | "window" | "terminal";
+
+/** One option in the plan-review submenu. Radix reserves the indicator slot for
+ *  every item, so the labels line up whether or not they are the selected one. */
+function PlanRadio({
+  value,
+  current,
+  children,
+}: {
+  value: PlanChoice;
+  current: PlanChoice;
+  children: React.ReactNode;
+}) {
+  return (
+    <ContextMenu.RadioItem value={value} className={`${MENU_ITEM} pl-2`}>
+      <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+        {current === value && <Check className="h-3.5 w-3.5" />}
+      </span>
+      <span className="whitespace-nowrap">{children}</span>
+    </ContextMenu.RadioItem>
+  );
+}
+
 export function SessionRow({ session, now }: { session: Session; now: number }) {
   const ended = session.ended_at != null;
+  // The global plan-review default, which the per-session override can beat.
+  const scope = useSettings((st) => st.settings?.planReviewScope) ?? "dock";
   // Dock-hosted sessions are "focusable" too — the backend routes the same
   // focus_window command to showing their terminal in the viewport.
   const focusable = session.ide != null || session.dock_terminal_id != null;
@@ -216,6 +281,22 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
     }
   };
 
+  // What the Plan review setting alone would say for this session. "dock" means
+  // only terminals the dock started. Mirrors `plan::decide_review` in Rust —
+  // keep the two in step.
+  const planReviewInherited =
+    scope === "all" ? true : scope === "off" ? false : session.dock_terminal_id != null;
+
+  const planChoice: PlanChoice =
+    session.plan_review == null ? "inherit" : session.plan_review ? "window" : "terminal";
+
+  const setPlanReview = (choice: string) => {
+    void invoke("set_session_plan_review", {
+      sessionId: session.session_id,
+      planReview: choice === "inherit" ? null : choice === "window",
+    }).catch(() => {});
+  };
+
   const toggleMute = () => {
     // Fire-and-forget: the actor flips the flag and re-emits, so the muted
     // indicator follows from the next `sessions-update`. The only failure is the
@@ -251,7 +332,39 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
         (session.muted || ended) && "opacity-60",
       )}
     >
-      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+      {/* The row is `items-center`, which would float a lone icon between the
+          title and the lines under it. `self-start` pins this column to the top
+          instead, and `pt-0.5` centres the 16px icon on the 20px title line, so
+          the host icon reads as belonging to the name. Anything stacked below it
+          then lines up with the metadata line. */}
+      <div className="flex shrink-0 flex-col items-center gap-1 self-start pt-0.5">
+        <Icon className="h-4 w-4 text-muted-foreground" />
+        {/* Only when this session carries its OWN answer, not when it happens to
+            agree with the Plan review setting. The icon says which way it is set,
+            so an override that switches plan review off doesn't read as "on". */}
+        {session.plan_review != null && !ended && (
+          <span
+            title={
+              session.plan_review
+                ? "Plans open in a window for this session, overriding the Plan review setting — right-click to change"
+                : "Plans are answered in this session's terminal, overriding the Plan review setting — right-click to change"
+            }
+            className="text-muted-foreground"
+          >
+            {session.plan_review ? (
+              <FileText
+                className="h-3.5 w-3.5"
+                aria-label="Plan review overridden: opens in a window"
+              />
+            ) : (
+              <FileX
+                className="h-3.5 w-3.5"
+                aria-label="Plan review overridden: answered in its terminal"
+              />
+            )}
+          </span>
+        )}
+      </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           {editing ? (
@@ -356,11 +469,11 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
       <ContextMenu.Root>
         <ContextMenu.Trigger asChild>{row}</ContextMenu.Trigger>
         <ContextMenu.Portal>
-          <ContextMenu.Content className="z-50 min-w-[11rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md">
-            <ContextMenu.Item
-              onSelect={dismiss}
-              className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
-            >
+          <ContextMenu.Content
+            collisionPadding={MENU_COLLISION_PADDING}
+            className={MENU_CONTENT}
+          >
+            <ContextMenu.Item onSelect={dismiss} className={MENU_ITEM}>
               <X className="h-3.5 w-3.5" />
               Remove from recently ended
             </ContextMenu.Item>
@@ -378,32 +491,62 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
           // Don't return focus to the row on close — it would blur (and instantly
           // commit) the rename input the "Rename" item just opened.
           onCloseAutoFocus={(e) => e.preventDefault()}
-          className="z-50 min-w-[11rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
+          collisionPadding={MENU_COLLISION_PADDING}
+          className={MENU_CONTENT}
         >
-          <ContextMenu.Item
-            onSelect={startRename}
-            className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
-          >
+          <ContextMenu.Item onSelect={startRename} className={MENU_ITEM}>
             <Pencil className="h-3.5 w-3.5" />
             Rename
           </ContextMenu.Item>
           {/* Only when there's a manual name to clear — otherwise it's already auto. */}
           {session.custom_name?.trim() && (
-            <ContextMenu.Item
-              onSelect={resetName}
-              className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
-            >
+            <ContextMenu.Item onSelect={resetName} className={MENU_ITEM}>
               <RotateCcw className="h-3.5 w-3.5" />
               Reset to auto title
             </ContextMenu.Item>
           )}
-          <ContextMenu.Item
-            onSelect={toggleMute}
-            className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs outline-none transition-colors data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
-          >
+          <ContextMenu.Item onSelect={toggleMute} className={MENU_ITEM}>
             <BellOff className="h-3.5 w-3.5" />
             {session.muted ? "Unmute notifications" : "Mute notifications"}
           </ContextMenu.Item>
+          {/* The trigger states where plans go today; the submenu changes it.
+              Three related answers on one line beat two top-level items whose
+              wording had to flip depending on the current state. */}
+          <ContextMenu.Sub>
+            <ContextMenu.SubTrigger className={MENU_ITEM}>
+              <FileText className="h-3.5 w-3.5 shrink-0" />
+              <span className="flex-1 whitespace-nowrap">
+                {planChoice === "window"
+                  ? "Plans: a window"
+                  : planChoice === "terminal"
+                    ? "Plans: its terminal"
+                    : "Plans: follow setting"}
+              </span>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            </ContextMenu.SubTrigger>
+            <ContextMenu.Portal>
+              <ContextMenu.SubContent
+                sideOffset={2}
+                collisionPadding={MENU_COLLISION_PADDING}
+                className={MENU_SUBCONTENT}
+              >
+                <ContextMenu.RadioGroup value={planChoice} onValueChange={setPlanReview}>
+                  <PlanRadio value="inherit" current={planChoice}>
+                    Follow setting
+                    <span className="text-muted-foreground">
+                      {planReviewInherited ? " (window)" : " (terminal)"}
+                    </span>
+                  </PlanRadio>
+                  <PlanRadio value="window" current={planChoice}>
+                    A window
+                  </PlanRadio>
+                  <PlanRadio value="terminal" current={planChoice}>
+                    Its terminal
+                  </PlanRadio>
+                </ContextMenu.RadioGroup>
+              </ContextMenu.SubContent>
+            </ContextMenu.Portal>
+          </ContextMenu.Sub>
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>

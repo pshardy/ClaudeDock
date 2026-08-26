@@ -22,6 +22,11 @@ use tauri::{AppHandle, Manager};
 pub struct HookEntry {
     pub event: String,
     pub command: String,
+    /// This hook can *answer* a permission prompt, not just watch one. Only
+    /// `PermissionRequest` can, and the dialog calls it out separately —
+    /// agreeing to be observed is a smaller thing than agreeing to be answered
+    /// for, and the user should see the difference before installing.
+    pub decides_permissions: bool,
 }
 
 /// What the panel needs to decide whether (and what) to prompt.
@@ -67,6 +72,7 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
         .map(|event| HookEntry {
             event: (*event).to_string(),
             command: hooks::command_for(event, &helper),
+            decides_permissions: hooks::decides_permissions(event),
         })
         .collect();
 
@@ -83,6 +89,7 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
         entries.push(HookEntry {
             event: STATUSLINE_EVENT.to_string(),
             command: hooks::statusline_command(&helper),
+            decides_permissions: false,
         });
     }
 

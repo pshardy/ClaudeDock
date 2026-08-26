@@ -44,7 +44,9 @@ chrono = "0.4"
 # Named-pipe hook IPC server (Phase 1b). `net` enables the Windows named-pipe
 # types; `io-util` provides BufReader/read_line. Feature-unifies with Tauri's
 # own tokio so `tauri::async_runtime::spawn` runs these futures.
-tokio = { version = "1", features = ["net", "io-util"] }
+# `sync` + `time` were added for the plan-decision round trip: the pipe handler
+# parks on a `oneshot` until the plan window answers, bounded by `timeout`.
+tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

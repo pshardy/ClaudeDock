@@ -27,6 +27,9 @@ export interface HookEntry {
   event: string;
   /** The exact command string written to settings.json. */
   command: string;
+  /** This hook can answer a permission prompt, not just observe one. Today only
+   *  `PermissionRequest` can, and the consent dialog says so separately. */
+  decides_permissions: boolean;
 }
 
 /** First-run hook consent state. Mirrors `commands::hooks::ConsentState`.
@@ -118,6 +121,9 @@ export interface Session {
   /** User muted notifications for this session (right-click → Mute). In-memory
    *  on the backend; resets when the session ends or the app restarts. */
   muted: boolean;
+  /** Per-session override for "does this session's plan open the plan window?".
+   *  null follows the global `planReviewScope`. */
+  plan_review: boolean | null;
   /** Last submitted prompt, one bounded line — what the session is working on. */
   current_task: string | null;
   /** What it's blocked on while waiting (notification message / pending
@@ -153,6 +159,34 @@ export interface AppSettings {
   terminalFontSize: number;
   /** Auto-run `claude` in newly created dock terminals. */
   autoRunClaude: boolean;
+  /** Which sessions may hand their plan to the plan window, by default.
+   *  "dock" = only terminals Claude Dock started; "all" = every session;
+   *  "off" = none. A per-session override (`Session.plan_review`) beats it. */
+  planReviewScope: "dock" | "all" | "off";
   /** Launch Claude Dock at login (reflected from the OS). */
   autostart: boolean;
+}
+
+/** One plan waiting on the user — mirrors the Rust `PlanInfo`.
+ *  Sent whole on every change via the `plan-update` event; the plan window
+ *  never merges, it replaces. */
+export interface PlanInfo {
+  /** Claude Code's id for the `ExitPlanMode` call. The primary key. */
+  toolUseId: string;
+  sessionId: string;
+  sessionName: string | null;
+  cwd: string | null;
+  shortCwd: string | null;
+  /** First markdown heading in the plan. */
+  title: string;
+  /** The plan itself, full markdown. */
+  planMd: string;
+  receivedAt: number;
+  /** The user chose to answer in the terminal; this card is now read-only. */
+  answeredElsewhere: boolean;
+}
+
+/** Payload of `plan-update` and the `plan_get` command. Oldest first. */
+export interface PlanPayload {
+  plans: PlanInfo[];
 }

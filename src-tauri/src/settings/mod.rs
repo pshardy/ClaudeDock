@@ -32,10 +32,25 @@ pub struct Settings {
     pub terminal_font_size: u32,
     /// Auto-run `claude` in newly created dock terminals.
     pub auto_run_claude: bool,
+    /// Which sessions may hand their plan to the plan window, as a default that
+    /// a per-session override can beat. See `PLAN_REVIEW_*` below.
+    ///
+    /// Default is `dock`: a session running in someone else's terminal (VS Code,
+    /// a bare Windows Terminal) keeps asking in its own UI, where its user is
+    /// already looking. Answering another window's prompt from here would be
+    /// surprising, so the dock only speaks for terminals it owns.
+    pub plan_review_scope: String,
     /// Launch ClaudeDock at login. Reflected from the OS at read time — the
     /// persisted value is advisory and always re-reconciled against the registry.
     pub autostart: bool,
 }
+
+/// Only dock-managed terminals show their plan here. The default.
+pub const PLAN_REVIEW_DOCK: &str = "dock";
+/// Every session shows its plan here, whoever is hosting it.
+pub const PLAN_REVIEW_ALL: &str = "all";
+/// No session does; every plan is answered in its own terminal.
+pub const PLAN_REVIEW_OFF: &str = "off";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -45,6 +60,7 @@ impl Default for Settings {
             pin_mode: "always".to_string(),
             terminal_font_size: 14,
             auto_run_claude: true,
+            plan_review_scope: PLAN_REVIEW_DOCK.to_string(),
             autostart: false,
         }
     }
@@ -63,6 +79,7 @@ pub struct SettingsPatch {
     pub pin_mode: Option<String>,
     pub terminal_font_size: Option<u32>,
     pub auto_run_claude: Option<bool>,
+    pub plan_review_scope: Option<String>,
     pub autostart: Option<bool>,
 }
 
@@ -147,6 +164,15 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.auto_run_claude {
         next.auto_run_claude = v;
+    }
+    if let Some(v) = patch.plan_review_scope {
+        // Unknown values would silently disable plan review, so an unrecognized
+        // string falls back to the default rather than being stored.
+        next.plan_review_scope = match v.as_str() {
+            PLAN_REVIEW_ALL => PLAN_REVIEW_ALL.to_string(),
+            PLAN_REVIEW_OFF => PLAN_REVIEW_OFF.to_string(),
+            _ => PLAN_REVIEW_DOCK.to_string(),
+        };
     }
     if let Some(v) = patch.autostart {
         next.autostart = v;

@@ -9,7 +9,7 @@
 // All it does is present + emit intents; App owns the invoke calls and state.
 
 import { useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, ShieldCheck, KeyRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ConsentState } from "@/types";
 
@@ -71,6 +71,19 @@ export function ConsentDialog({
           time by editing <code className={code}>settings.json</code>.
         </p>
 
+        <div className="flex items-start gap-2 rounded-md border border-amber-400/30 bg-amber-400/10 p-2 text-xs leading-relaxed text-amber-200">
+          <KeyRound className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            One of these does more than watch. The{" "}
+            <code className={code}>PermissionRequest</code> hook lets Claude Dock
+            answer &ldquo;approve this plan?&rdquo; for you, so you can read the
+            plan in a proper window and accept or reject it there. It runs only on
+            plan approvals, never on any other permission prompt. If Claude Dock
+            isn&rsquo;t running, or you close the window, Claude asks you in the
+            terminal exactly as it does now.
+          </span>
+        </div>
+
         {!consent.helper_present && (
           <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -87,7 +100,15 @@ export function ConsentDialog({
               key={e.event}
               className="flex items-baseline gap-2 border-b border-border/50 px-2.5 py-1.5 text-xs last:border-b-0"
             >
-              <span className="w-24 shrink-0 font-medium text-foreground">{e.event}</span>
+              <span className="flex w-40 shrink-0 items-baseline gap-1 font-medium text-foreground">
+                {e.event}
+                {e.decides_permissions && (
+                  <KeyRound
+                    className="h-3 w-3 shrink-0 self-center text-amber-300"
+                    aria-label="can answer a permission prompt"
+                  />
+                )}
+              </span>
               <code className="truncate text-muted-foreground" title={e.command}>
                 {e.command}
               </code>

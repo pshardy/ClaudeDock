@@ -9,6 +9,7 @@ mod hooks;
 mod ipc;
 mod logging;
 mod notify;
+mod plan;
 mod projects;
 // Public so `examples/usage_probe.rs` can drive the production refresh path
 // end-to-end (a costly-to-fake ConPTY + real-claude flow; see that file).
@@ -161,7 +162,13 @@ pub fn run() {
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
+            commands::plan::plan_get,
+            commands::plan::plan_accept,
+            commands::plan::plan_reject,
+            commands::plan::plan_answer_in_terminal,
+            commands::plan::plan_dismiss,
             commands::set_muted::set_session_muted,
+            commands::set_plan_review::set_session_plan_review,
             commands::set_session_name::set_session_name,
             commands::settings::get_settings,
             commands::settings::set_settings,
@@ -230,6 +237,16 @@ pub fn run() {
                     Err(e) => logging::log(&format!("pin: could not resolve settings HWND: {e}")),
                 }
             }
+            // The plan window is an ordinary document window, but the dock is
+            // always-on-top and would otherwise cover it. Same treatment as
+            // Settings: the dock yields below it while it has focus.
+            #[cfg(windows)]
+            if let Some(pw) = app.get_webview_window(plan::WINDOW_LABEL) {
+                match pw.hwnd() {
+                    Ok(h) => win::topmost::init_settings(h.0 as isize),
+                    Err(e) => logging::log(&format!("pin: could not resolve plan HWND: {e}")),
+                }
+            }
             // The drag badge must be transparent to hit-testing: WindowFromPoint
             // at drag-release has to see the Explorer window underneath it, and
             // a click-through window can never steal focus mid-drag. It starts
@@ -282,6 +299,10 @@ pub fn run() {
             // The mute command (Phase 4) also reaches the actor through this
             // sender, so expose a clone as managed state for it to resolve.
             app.manage(watcher_tx.clone());
+            // Plan review. Registered before the pipe server starts: a
+            // `PermissionRequest` that arrives with no manager to hold it would
+            // be passed through, and the user would lose the window for that plan.
+            app.manage(plan::PlanManager::new());
             // Phase 1b: ingest hook events (replay buffered + listen on the pipe).
             ipc::start(app.handle().clone(), watcher_tx);
             // Phase 1c: read-only check that the hooks are installed + current.
@@ -456,6 +477,17 @@ pub fn run() {
                     // The Settings window hides (the app lives in the tray); its
                     // state is already persisted on every change.
                     "settings" => {
+                        let _ = window.hide();
+                        api.prevent_close();
+                    }
+                    // Closing the plan window answers nothing for the user, but
+                    // it must not leave a session blocked either: everything
+                    // still pending is handed back to the terminal prompt.
+                    "plan" => {
+                        let app = window.app_handle();
+                        if let Some(plans) = app.try_state::<plan::PlanManager>() {
+                            plans.passthrough_all(app);
+                        }
                         let _ = window.hide();
                         api.prevent_close();
                     }

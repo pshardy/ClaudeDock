@@ -133,6 +133,10 @@ pub struct SessionSnapshot {
     /// refreshed snapshot, exactly like the cached `ide` window above. In-memory
     /// only — mute lasts the session's lifetime, not across app restarts.
     pub muted: bool,
+    /// Per-session override for "does this session's plan open the plan window?".
+    /// `None` follows `Settings::plan_review_scope`. Actor-owned and in-memory
+    /// like `muted`: the poll layer always emits `None` and the actor re-stamps.
+    pub plan_review: Option<bool>,
     /// What the session is working on: the last submitted prompt, reduced to one
     /// bounded line. Hook-fed and actor-owned (re-stamped across poll refreshes).
     /// With several sessions in one folder this line is what tells them apart.
@@ -215,6 +219,9 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         pid: raw.pid,
         host,
         activity,
+        // Actor-owned; the poll layer always emits the neutral value and the
+        // actor re-stamps the real one (same contract as `muted`).
+        plan_review: None,
         name: raw.name,
         // Filled in by the poll loop (needs the transcript); the bare session
         // file never carries it. `custom_name` is actor-owned (re-stamped).
@@ -481,6 +488,7 @@ mod tests {
 
     fn snap(session_id: &str, pid: u32, updated_at: Option<i64>) -> SessionSnapshot {
         SessionSnapshot {
+            plan_review: None,
             pid,
             session_id: session_id.into(),
             cwd: "C:\\x".into(),

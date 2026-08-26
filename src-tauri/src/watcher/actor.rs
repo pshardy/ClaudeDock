@@ -55,6 +55,10 @@ pub enum WatcherMsg {
     /// User toggled notification muting for a session (Phase 4). Routed through
     /// the actor so it stays the single writer of the session map.
     SetMuted { session_id: String, muted: bool },
+    /// User set or cleared a session's plan-review override (right-click → Review
+    /// plans here). `None` restores "follow the global setting". Actor-owned and
+    /// in-memory, exactly like `muted`.
+    SetPlanReview { session_id: String, plan_review: Option<bool> },
     /// User set or cleared a session's name override (right-click → Rename).
     /// Routed through the actor so it stays the single writer of the session map;
     /// `None` clears the override (display reverts to the conversation title).
@@ -125,6 +129,9 @@ struct Fused {
     /// User mute flag (Phase 4). Like `ide`, this is actor-owned state stamped
     /// onto each refreshed snapshot so a poll cycle can't clobber it.
     muted: bool,
+    /// Per-session plan-review override. `None` follows the global setting.
+    /// Actor-owned and stamped like `muted`.
+    plan_review: Option<bool>,
     /// User name override (right-click → Rename). Actor-owned and stamped like
     /// `muted`; wins over the poll-derived `ai_title`/`name` in the display.
     custom_name: Option<String>,
@@ -175,6 +182,7 @@ impl Fused {
             self.snap.host = "Dock".to_string();
         }
         self.snap.muted = self.muted;
+        self.snap.plan_review = self.plan_review;
         self.snap.custom_name = self.custom_name.clone();
         self.snap.current_task = self.current_task.clone();
         self.snap.waiting_message = self.waiting_message.clone();
@@ -458,6 +466,9 @@ pub fn run<R: Runtime>(
             }
             WatcherMsg::SetMuted { session_id, muted } => {
                 apply_set_muted(&app, &mut st, session_id, muted, &registry)
+            }
+            WatcherMsg::SetPlanReview { session_id, plan_review } => {
+                apply_set_plan_review(&app, &mut st, session_id, plan_review, &registry)
             }
             WatcherMsg::SetName { session_id, custom_name } => {
                 apply_set_name(&app, &mut st, session_id, custom_name, &registry)
@@ -800,6 +811,7 @@ fn apply_poll<R: Runtime>(
                 };
                 let mut f = Fused {
                     snap,
+                    plan_review: None,
                     poll_activity,
                     poll_ts,
                     hook_activity: None,
@@ -1107,6 +1119,36 @@ fn apply_session_status<R: Runtime>(
 /// recalls a toast already shown, only suppresses future ones (the dispatcher
 /// reads `snap.muted`). Re-emits so the panel reflects the new flag at once.
 /// No-ops if the session is gone or already in the requested state.
+/// Set or clear one session's plan-review override. `None` restores "follow the
+/// global setting". Same actor-owned, re-emit-on-change shape as `apply_set_muted`.
+fn apply_set_plan_review<R: Runtime>(
+    app: &AppHandle<R>,
+    st: &mut ActorState,
+    session_id: String,
+    plan_review: Option<bool>,
+    registry: &SessionRegistry,
+) {
+    let mut changed = false;
+    match st.sessions.get_mut(&session_id) {
+        Some(f) if f.plan_review != plan_review => {
+            f.plan_review = plan_review;
+            f.snap.plan_review = plan_review;
+            logging::log(&format!(
+                "PLANREV session={session_id} override={plan_review:?} ({})",
+                short_cwd(&f.snap.cwd)
+            ));
+            changed = true;
+        }
+        Some(_) => {}
+        None => logging::log(&format!(
+            "PLANREV session={session_id} override={plan_review:?} (no such session)"
+        )),
+    }
+    if changed {
+        emit(app, st, registry);
+    }
+}
+
 fn apply_set_muted<R: Runtime>(
     app: &AppHandle<R>,
     st: &mut ActorState,
@@ -1748,7 +1790,9 @@ mod tests {
     // apply_hook_content: the per-session content rules.
     fn test_fused() -> Fused {
         Fused {
+            plan_review: None,
             snap: SessionSnapshot {
+                plan_review: None,
                 pid: 1,
                 session_id: "s".into(),
                 cwd: "C:\\x\\y".into(),

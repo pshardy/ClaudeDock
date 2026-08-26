@@ -2,6 +2,9 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+/* Prose styling for rendered plan markdown (the `plan` window). Tailwind v4
+   loads plugins from CSS, not a config file. */
+@plugin "@tailwindcss/typography";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -154,4 +157,105 @@
 }
 ::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+/* Rendered plan markdown. `prose` supplies the vertical rhythm; everything
+   below repoints its colors at the app's own tokens, because prose-invert ships
+   its own gray scale and the plan window would otherwise not match the dock.
+   Kept outside @layer base so these win over the plugin's own utilities. */
+.plan-prose {
+  --tw-prose-body: var(--foreground);
+  --tw-prose-headings: var(--foreground);
+  --tw-prose-lead: var(--muted-foreground);
+  --tw-prose-links: var(--primary);
+  --tw-prose-bold: var(--foreground);
+  --tw-prose-counters: var(--muted-foreground);
+  --tw-prose-bullets: var(--muted-foreground);
+  --tw-prose-hr: var(--border);
+  --tw-prose-quotes: var(--muted-foreground);
+  --tw-prose-quote-borders: var(--border);
+  --tw-prose-captions: var(--muted-foreground);
+  --tw-prose-code: var(--foreground);
+  --tw-prose-pre-code: var(--foreground);
+  --tw-prose-pre-bg: var(--card);
+  --tw-prose-th-borders: var(--border);
+  --tw-prose-td-borders: var(--border);
+}
+
+/* Inline code: `prose` renders it with quote marks by default. */
+.plan-prose :not(pre) > code::before,
+.plan-prose :not(pre) > code::after {
+  content: "";
+}
+.plan-prose :not(pre) > code {
+  background-color: var(--muted);
+  border-radius: 0.25rem;
+  padding: 0.125rem 0.3rem;
+  font-weight: 400;
+}
+
+/* Plans carry wide tables and long command lines. Neither may push the page
+   sideways, so each scrolls inside its own box. */
+.plan-prose pre {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+}
+.plan-prose table {
+  display: block;
+  overflow-x: auto;
+  width: max-content;
+  max-width: 100%;
+}
+.plan-prose th,
+.plan-prose td {
+  padding: 0.4rem 0.7rem;
+  vertical-align: top;
+}
+.plan-prose thead th {
+  background-color: var(--muted);
+}
+
+/* highlight.js, in the app's palette rather than its own stylesheet. Only the
+   token classes that actually appear in Rust/TS/JSON/shell plans are set; the
+   rest inherit the code color, which reads as plain text. */
+.plan-prose .hljs-comment,
+.plan-prose .hljs-quote {
+  color: var(--muted-foreground);
+  font-style: italic;
+}
+.plan-prose .hljs-keyword,
+.plan-prose .hljs-selector-tag,
+.plan-prose .hljs-literal,
+.plan-prose .hljs-type,
+.plan-prose .hljs-built_in {
+  color: oklch(0.75 0.13 300);
+}
+.plan-prose .hljs-string,
+.plan-prose .hljs-regexp,
+.plan-prose .hljs-addition {
+  color: oklch(0.8 0.14 145);
+}
+.plan-prose .hljs-number,
+.plan-prose .hljs-symbol {
+  color: oklch(0.82 0.11 75);
+}
+.plan-prose .hljs-title,
+.plan-prose .hljs-title.function_,
+.plan-prose .hljs-section {
+  color: oklch(0.82 0.12 235);
+}
+.plan-prose .hljs-attr,
+.plan-prose .hljs-attribute,
+.plan-prose .hljs-variable,
+.plan-prose .hljs-template-variable {
+  color: oklch(0.85 0.08 200);
+}
+.plan-prose .hljs-deletion {
+  color: oklch(0.72 0.16 25);
+}
+.plan-prose .hljs-emphasis {
+  font-style: italic;
+}
+.plan-prose .hljs-strong {
+  font-weight: 600;
 }
