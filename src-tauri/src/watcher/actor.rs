@@ -1796,6 +1796,7 @@ mod tests {
                 pid: 1,
                 session_id: "s".into(),
                 cwd: "C:\\x\\y".into(),
+                repo_root: None,
                 host: "CLI".into(),
                 name: None,
                 ai_title: None,

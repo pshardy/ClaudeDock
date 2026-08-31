@@ -42,6 +42,23 @@ export function shortPath(path: string): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
+/** The part of `cwd` that sits below `root` — "src-tauri" for
+ *  "D:\Dev\App\src-tauri" under "D:\Dev\App". Empty when the two name the same
+ *  folder, which is what a session started at the repo root gives. Falls back to
+ *  `shortPath` when `cwd` is not under `root` at all. Separators and case are
+ *  both ignored, the way Windows treats paths. */
+export function relativePath(cwd: string, root: string): string {
+  const tidy = (p: string) => p.replace(/\//g, "\\").replace(/\\+$/, "");
+  const a = tidy(cwd);
+  const b = tidy(root);
+  if (a.toLowerCase() === b.toLowerCase()) return "";
+  const prefix = `${b.toLowerCase()}\\`;
+  if (a.toLowerCase().startsWith(prefix)) {
+    return a.slice(prefix.length).replace(/\\/g, "/");
+  }
+  return shortPath(cwd);
+}
+
 /** "Wed 1:00 AM" — weekday + clock time of a reset instant (epoch SECONDS, as
  *  the backend relays it). Always both parts: a bare time can't say which day,
  *  and a bare weekday collides with itself when a weekly reset sits ~7 days out

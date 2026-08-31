@@ -99,6 +99,9 @@ export interface Session {
   pid: number;
   session_id: string;
   cwd: string;
+  /** The repo `cwd` sits in — the key the panel groups rows under. Null when no
+   *  `.git` exists above the folder; the list then groups by the folder itself. */
+  repo_root: string | null;
   host: string;
   name: string | null;
   /** Conversation's auto-generated title (Claude Code's latest `aiTitle`), or

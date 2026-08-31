@@ -93,6 +93,11 @@ pub struct SessionSnapshot {
     pub pid: u32,
     pub session_id: String,
     pub cwd: String,
+    /// The repo `cwd` sits in — the key the panel groups rows under. `None` when
+    /// no `.git` exists above the folder, and the panel then groups by the folder
+    /// itself. Poll-derived and refreshed each cycle like `cwd`, so the actor
+    /// doesn't re-stamp it. See `crate::repo`.
+    pub repo_root: Option<String>,
     pub host: String,
     pub name: Option<String>,
     /// The conversation's auto-generated title — the latest `aiTitle` from the
@@ -237,6 +242,8 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         started_at: raw.started_at,
         session_id: raw.session_id,
         cwd: raw.cwd,
+        // Filled in by the poll loop, which owns the resolver's cache.
+        repo_root: None,
         // Resolved by the actor at discovery (needs the PID + Win32); the poll
         // layer only knows the session file.
         ide: None,
@@ -363,6 +370,10 @@ pub fn start<R: Runtime>(
         // Tertiary channel: recovers Busy/Idle for sessions that don't write
         // `status` (VS Code / Desktop / SDK) by tailing their transcript.
         let mut inferencer = jsonl_infer::Inferencer::new(claude_dir.join("projects"));
+        // Which repo each session's folder belongs to — the panel's grouping key.
+        // Cached per cwd inside, so this is one directory walk per distinct folder
+        // for the life of the app, not one per session per cycle.
+        let mut repos = crate::repo::RepoResolver::new();
         // Duplicate-id sets from the previous cycle, to log only on change.
         let mut last_dupes: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Usage re-poll: the helper overwrites this snapshot on every Status
@@ -420,6 +431,7 @@ pub fn start<R: Runtime>(
                 // above skip busy CLI/dock ones). Throttled inside the inferencer,
                 // so this is ~one tail read per session per TITLE_REFRESH.
                 snap.ai_title = inferencer.title(&snap.session_id, &snap.cwd);
+                snap.repo_root = repos.root_of(&snap.cwd);
                 alive.push(snap);
             }
 
@@ -428,6 +440,9 @@ pub fn start<R: Runtime>(
             let live_ids: std::collections::HashSet<String> =
                 alive.iter().map(|s| s.session_id.clone()).collect();
             inferencer.retain_alive(&live_ids);
+            let live_cwds: std::collections::HashSet<String> =
+                alive.iter().map(|s| s.cwd.clone()).collect();
+            repos.retain_live(&live_cwds);
 
             // Collapse duplicate session ids to one record (see dedupe_by_session
             // for why duplicates exist at all). Log only when the duplicate set
@@ -492,6 +507,7 @@ mod tests {
             pid,
             session_id: session_id.into(),
             cwd: "C:\\x".into(),
+            repo_root: None,
             host: "CLI".into(),
             name: None,
             ai_title: None,

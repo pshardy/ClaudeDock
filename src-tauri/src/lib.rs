@@ -12,6 +12,7 @@ mod menu;
 mod notify;
 mod plan;
 mod projects;
+mod repo;
 // Public so `examples/usage_probe.rs` can drive the production refresh path
 // end-to-end (a costly-to-fake ConPTY + real-claude flow; see that file).
 pub mod refresh;

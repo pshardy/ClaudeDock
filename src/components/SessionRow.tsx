@@ -4,11 +4,16 @@
 // naturally — the list re-renders on every backend emit (~2.5s), so `now` is
 // recomputed by the parent each time.
 //
-// Beyond identity (title/path/host), a row answers three questions at a glance:
+// The repo is NOT on the row: the group heading above it says which repo this
+// is (see SessionList), and the row spends that width on what differs between
+// sessions in the same repo. It shows a path only when it runs in a subfolder
+// of the repo, or when it renders outside a group ("Recently ended").
+//
+// Beyond identity (title/host), a row answers three questions at a glance:
 //   - WHAT is it on? A one-line detail keyed to the state: the ask while
 //     waiting (the notification/question text), the submitted prompt while
-//     working, the last reply once finished. With several sessions in one
-//     folder this line is the only thing that tells them apart.
+//     working, the last reply once finished. With several sessions in one repo
+//     this line is the only thing that tells them apart.
 //   - HOW LONG? The status badge carries the time — "Waiting 14m" / "Working
 //     8m" from the backend's transition stamp, the triage signal for which row
 //     to attend first. The word rides the badge so the meta line below doesn't
@@ -39,7 +44,13 @@ import {
 import { useEffect, useState, type ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
-import { duration, relativeTime, sessionName, shortPath } from "@/lib/format";
+import {
+  duration,
+  relativePath,
+  relativeTime,
+  sessionName,
+  shortPath,
+} from "@/lib/format";
 import { useSessions } from "@/store/sessions";
 import type { Session } from "@/types";
 
@@ -64,7 +75,20 @@ function ctxColor(pct: number): string | null {
   return null;
 }
 
-export function SessionRow({ session, now }: { session: Session; now: number }) {
+export function SessionRow({
+  session,
+  now,
+  relativeTo,
+}: {
+  session: Session;
+  now: number;
+  /** The group's repo root, when the row renders under one. The meta line then
+   *  shows only the part of the cwd below it — usually nothing, since most
+   *  sessions start at the root — because the heading already names the repo.
+   *  Left out for the flat "Recently ended" list, which has no heading, so
+   *  those rows keep the two-segment path they always showed. */
+  relativeTo?: string;
+}) {
   const ended = session.ended_at != null;
   // Dock-hosted sessions are "focusable" too — the backend routes the same
   // focus_window command to showing their terminal in the viewport.
@@ -75,6 +99,9 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
   const reopenable = ended && session.host === "Dock";
   const clickable = focusable || reopenable;
   const Icon = hostIcon(session.host);
+  // Where this session sits, in as few characters as the context allows.
+  const where =
+    relativeTo != null ? relativePath(session.cwd, relativeTo) : shortPath(session.cwd);
   const stamp = session.updated_at ?? session.started_at ?? null;
   const displayName = sessionName(session);
   // Right-click → Rename, or double-click the name. Enter/blur commits, Esc cancels.
@@ -320,10 +347,17 @@ export function SessionRow({ session, now }: { session: Session; now: number }) 
             so it can shrink to ellipsis), and anything still over budget clips
             at this box rather than painting across the status badge. */}
         <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-xs text-muted-foreground">
-          <span className="min-w-0 truncate">{shortPath(session.cwd)}</span>
+          {/* Under a repo heading this is the subfolder the session runs in, and
+              empty for the common case of running at the root — the space then
+              goes to the model and the context reading instead. */}
+          {where && (
+            <>
+              <span className="min-w-0 truncate">{where}</span>
+              <span aria-hidden>·</span>
+            </>
+          )}
           {/* The host icon already names the host; once the status line tells
               us the model, that's the more useful token in this slot. */}
-          <span aria-hidden>·</span>
           <span className="shrink-0">{session.model ?? session.host}</span>
           {ctx != null && (
             <>

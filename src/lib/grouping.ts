@@ -1,0 +1,196 @@
+// How the session list is grouped and ordered. Pure functions, `now`-injected,
+// kept out of the component so the policy is readable on its own.
+//
+// GROUPING. Sessions group by the repo their folder is in — `repo_root`, which
+// the backend resolves by walking up for a `.git` entry (see `crate::repo`). A
+// folder with no repo above it forms a group of its own, so every session has a
+// heading and the row itself no longer has to spell out where it is.
+//
+// ORDERING. Two rules, and they pull against each other, which is the whole
+// design problem here:
+//
+//   1. The group that needs you must come first. A repo whose session starts
+//      waiting rises to the top the moment it does. That is what the panel is
+//      for, and delaying it would be worse than useless.
+//   2. Rows must not move under your cursor. The list re-renders every ~2.5s,
+//      and a whole group sliding away as you reach for a row is how you click
+//      the wrong session.
+//
+// Rule 1 wins on the way UP and rule 2 wins on the way DOWN. A group's rank
+// improves instantly; a rank that got worse is held at its old slot for
+// `DEMOTE_SETTLE_MS` first (`effectiveRanks`). So answering a session doesn't
+// yank its group out from under you, but a new one asking for you still jumps.
+//
+// On top of that, `applyFrozenOrder` pins the order outright while the pointer
+// is over the list. Nothing moves at all while you are aiming at it; the pending
+// order lands when the pointer leaves. The freeze covers position only — a
+// session that appears while you hover still appears, at the end of its group.
+
+import { basename, parentPath } from "@/lib/format";
+import type { Activity, Session } from "@/types";
+
+/** Sort weight per activity: what needs you first, what is done last. */
+export const PRIORITY: Record<Activity, number> = {
+  waiting: 0,
+  busy: 1,
+  // Still doing work (a background task), just not blocking on you — sorts below
+  // active work but above idle/done.
+  background: 2,
+  idle: 3,
+  unknown: 4,
+};
+
+/** How long a group holds its old slot after its rank gets worse. Long enough
+ *  to cover the click you were already making, short enough that a finished
+ *  repo doesn't squat at the top. */
+export const DEMOTE_SETTLE_MS = 8000;
+
+/** Row order inside a group: state first, then longest-waiting, then most
+ *  recent, then a stable id tiebreak so equal rows never swap on a re-render. */
+export function compareSessions(a: Session, b: Session): number {
+  const byState = PRIORITY[a.activity] - PRIORITY[b.activity];
+  if (byState !== 0) return byState;
+  if (a.activity === "waiting") {
+    // Longest-waiting first — triage order.
+    const as = a.activity_since ?? Number.MAX_SAFE_INTEGER;
+    const bs = b.activity_since ?? Number.MAX_SAFE_INTEGER;
+    if (as !== bs) return as - bs;
+  }
+  const at = a.updated_at ?? a.started_at ?? 0;
+  const bt = b.updated_at ?? b.started_at ?? 0;
+  if (bt !== at) return bt - at; // most-recent first
+  return a.session_id.localeCompare(b.session_id);
+}
+
+/** One repo's worth of sessions, as the list renders it. */
+export interface SessionGroup {
+  /** Lowercased path. The identity the fold state and the freeze both key on;
+   *  Windows spells the same path in several cases. */
+  key: string;
+  /** The repo root, or the session's own folder when it is not in a repo. */
+  path: string;
+  /** The heading: the folder's name. */
+  label: string;
+  /** Shown beside the label only when another group has the same name — sibling
+   *  checkouts and worktrees collide constantly ("app", "app-2", both "app"). */
+  qualifier: string;
+  /** False when this group is a loose folder, not a repo. */
+  isRepo: boolean;
+  /** Members, already in `compareSessions` order. */
+  sessions: Session[];
+  /** How many of them are blocked on you. */
+  waiting: number;
+  /** Best (lowest) member priority — the group's own rank before hysteresis. */
+  rank: number;
+}
+
+/** Build the groups for one render. Members are sorted; the groups are not
+ *  (see `effectiveRanks` and the caller's comparator). */
+export function buildGroups(sessions: Session[]): SessionGroup[] {
+  const by = new Map<string, SessionGroup>();
+  for (const s of sessions) {
+    const path = s.repo_root ?? s.cwd;
+    const key = path.toLowerCase();
+    let g = by.get(key);
+    if (!g) {
+      g = {
+        key,
+        path,
+        label: basename(path),
+        qualifier: "",
+        isRepo: s.repo_root != null,
+        sessions: [],
+        waiting: 0,
+        rank: PRIORITY.unknown,
+      };
+      by.set(key, g);
+    }
+    g.sessions.push(s);
+  }
+
+  const groups = [...by.values()];
+  for (const g of groups) {
+    g.sessions.sort(compareSessions);
+    g.waiting = g.sessions.filter((s) => s.activity === "waiting").length;
+    g.rank = Math.min(...g.sessions.map((s) => PRIORITY[s.activity]));
+  }
+
+  // Disambiguate colliding names with the parent path, the same way the recent-
+  // folders menu does. Only the ones that actually collide get the extra text.
+  const seen = new Map<string, number>();
+  for (const g of groups) {
+    const n = g.label.toLowerCase();
+    seen.set(n, (seen.get(n) ?? 0) + 1);
+  }
+  for (const g of groups) {
+    if ((seen.get(g.label.toLowerCase()) ?? 0) > 1) {
+      g.qualifier = parentPath(g.path) || g.path;
+    }
+  }
+  return groups;
+}
+
+/** One group's remembered rank. `shown` is what the list sorts on; `actual` is
+ *  what the sessions currently say; `changedAt` is when `actual` last moved. */
+interface RankSlot {
+  shown: number;
+  actual: number;
+  changedAt: number;
+}
+
+/** Per-group rank memory, owned by the component across renders. */
+export type RankStore = Map<string, RankSlot>;
+
+/** The rank each group sorts on: improvements land at once, a worse rank waits
+ *  out `DEMOTE_SETTLE_MS` first. Mutates `store` (the caller's ref) and prunes
+ *  groups that are gone. Calling it twice with the same input is a no-op the
+ *  second time, so React's double-render in StrictMode changes nothing. */
+export function effectiveRanks(
+  groups: SessionGroup[],
+  store: RankStore,
+  now: number,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const g of groups) {
+    const prev = store.get(g.key);
+    if (!prev) {
+      store.set(g.key, { shown: g.rank, actual: g.rank, changedAt: now });
+      out.set(g.key, g.rank);
+      continue;
+    }
+    // Note the reading before deciding, so the hold is measured from when this
+    // rank first appeared — not from the last time the group improved.
+    if (prev.actual !== g.rank) {
+      prev.actual = g.rank;
+      prev.changedAt = now;
+    }
+    if (g.rank <= prev.shown || now - prev.changedAt >= DEMOTE_SETTLE_MS) {
+      prev.shown = g.rank;
+    }
+    out.set(g.key, prev.shown);
+  }
+  for (const key of [...store.keys()]) {
+    if (!out.has(key)) store.delete(key);
+  }
+  return out;
+}
+
+/** Reorder `items` to match `frozen`, a list of keys captured earlier. Keys not
+ *  in `frozen` (things that appeared since) keep their computed order and go at
+ *  the end; keys in `frozen` that are gone are simply skipped. `null` means not
+ *  frozen — the items pass through untouched. */
+export function applyFrozenOrder<T>(
+  items: T[],
+  keyOf: (item: T) => string,
+  frozen: string[] | null,
+): T[] {
+  if (!frozen) return items;
+  const rank = new Map(frozen.map((k, i) => [k, i]));
+  const known: T[] = [];
+  const fresh: T[] = [];
+  for (const item of items) {
+    (rank.has(keyOf(item)) ? known : fresh).push(item);
+  }
+  known.sort((a, b) => rank.get(keyOf(a))! - rank.get(keyOf(b))!);
+  return [...known, ...fresh];
+}
