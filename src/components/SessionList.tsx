@@ -52,8 +52,10 @@ export function SessionList() {
   // `entrypoint:"sdk-ts"`. Default to hiding until settings load.
   const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
   const collapsed = useGroups((s) => s.collapsed);
+  const names = useGroups((s) => s.names);
   const toggleGroup = useGroups((s) => s.toggle);
   const renameRequest = useGroups((s) => s.renameRequest);
+  const sessionRenameRequest = useSessions((s) => s.renameRequest);
   const [showEnded, setShowEnded] = useState(false);
 
   const visible = useMemo(
@@ -84,7 +86,7 @@ export function SessionList() {
   const lastOrder = useRef<FrozenOrder>({ groups: [], rows: {} });
   const [, forceRender] = useState(0);
 
-  const groups = buildGroups(live);
+  const groups = buildGroups(live, names);
   const shown = effectiveRanks(groups, ranks, now);
   groups.sort((a, b) => {
     const byRank = shown.get(a.key)! - shown.get(b.key)!;
@@ -136,16 +138,31 @@ export function SessionList() {
     forceRender((n) => n + 1);
   }, []);
 
-  // A rename asked for a group that is no longer here. The native menu blocks
-  // for as long as the user leaves it open, so the last session under a heading
-  // can end in that window. Drop the request rather than let it sit: the same
-  // repo coming back later would otherwise open a rename box nobody asked for.
+  // A rename parked for something that is no longer here. Only the matching
+  // heading or row clears the request, and the native menu stays open for as
+  // long as the user leaves it there — so the last session under a heading, or
+  // the session itself, can end in that window. Drop the request rather than let
+  // it sit: the same repo or a resumed session would otherwise open a rename box
+  // nobody asked for, minutes later.
   const groupKeys = rendered.groups;
   useEffect(() => {
     if (renameRequest && !groupKeys.includes(renameRequest)) {
       useGroups.getState().clearRename();
     }
   }, [renameRequest, groupKeys]);
+
+  const liveIds = useMemo(
+    () => new Set(live.map((s) => s.session_id)),
+    [live],
+  );
+  useEffect(() => {
+    // Only live rows carry a rename gesture — a tombstone's menu has no Rename —
+    // so a request naming anything else can never be claimed. Read the store
+    // rather than the subscribed value: the matching row's own effect runs first
+    // and may already have taken this one.
+    const id = useSessions.getState().renameRequest;
+    if (id && !liveIds.has(id)) useSessions.getState().clearRename();
+  }, [sessionRenameRequest, liveIds]);
 
   useEffect(() => {
     // Two ways the pointer leaves without a `pointerleave`, both of which would
@@ -275,13 +292,14 @@ function GroupBlock({
   collapsed: boolean;
   onToggle: () => void;
 }) {
-  const name = useGroups((s) => s.names[group.key]);
   const rename = useGroups((s) => s.rename);
   const renameRequest = useGroups((s) => s.renameRequest);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
 
-  const label = name ?? group.label;
+  // `buildGroups` already resolved the user's name against the folder's, so the
+  // heading never has to decide that twice.
+  const label = group.label;
   const Chevron = collapsed ? ChevronRight : ChevronDown;
   // A repo and a loose folder are different things to be working in, and the
   // icon is the cheapest way to say which this is.
@@ -300,9 +318,9 @@ function GroupBlock({
   const commit = () => {
     setEditing(false);
     // Opening the box and clicking away must change nothing. Without this, a
-    // blur would store the folder's own name as a group name — which then hides
-    // the qualifier that tells two same-named repos apart, and offers a "Reset
-    // to folder name" item for a group nobody renamed.
+    // blur would store the name already on show — pinning a heading that was
+    // tracking its folder, and offering "Reset to folder name" for a group
+    // nobody renamed. Clearing the box still resets: "" never equals the label.
     if (draft.trim() === label) return;
     rename(group.key, draft);
   };
@@ -324,7 +342,7 @@ function GroupBlock({
     void invoke("open_group_menu", {
       groupKey: group.key,
       label,
-      renamed: name != null,
+      renamed: group.renamed,
       sessionIds: group.sessions.map((s) => s.session_id),
     }).catch((err: unknown) => {
       useSessions
@@ -352,7 +370,7 @@ function GroupBlock({
               if (e.key === "Escape") setEditing(false);
             }}
             aria-label="Group name"
-            placeholder={group.label}
+            placeholder={group.folderLabel}
             className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
           />
         </div>
@@ -367,7 +385,9 @@ function GroupBlock({
           onContextMenu={openMenu}
           title={`${group.path}\n${group.sessions.length} session${
             group.sessions.length === 1 ? "" : "s"
-          } — click to ${collapsed ? "expand" : "collapse"}, right-click for group actions`}
+          } — click to ${
+            collapsed ? "expand" : "collapse"
+          }, double-click to rename, right-click for group actions`}
           className={cn(
             HEADER_CLASS,
             "text-left text-muted-foreground transition-colors hover:text-foreground",
@@ -376,9 +396,8 @@ function GroupBlock({
           <Chevron className="h-3 w-3 shrink-0" />
           <Icon className="h-3 w-3 shrink-0" />
           <span className="truncate font-medium text-foreground">{label}</span>
-          {/* Only when another group has the same name, and never once the user
-              has given this one a name of its own. */}
-          {!name && group.qualifier && (
+          {/* Only when another heading shows the same name. */}
+          {group.qualifier && (
             <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
           )}
           <span className="shrink-0 tabular-nums">{group.sessions.length}</span>

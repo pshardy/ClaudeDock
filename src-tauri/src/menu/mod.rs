@@ -96,7 +96,7 @@ struct Row {
 
 fn read_row<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<Row> {
     let registry = app.try_state::<SessionRegistry>()?;
-    let list = registry.lock().ok()?;
+    let list = crate::state::read_registry(&registry);
     let s = list.iter().find(|s| s.session_id == session_id)?;
     Some(Row {
         ended: s.ended_at.is_some(),
@@ -305,7 +305,7 @@ struct GroupRows {
 fn read_group<R: Runtime>(app: &AppHandle<R>, session_ids: &[String]) -> Option<GroupRows> {
     let scope = plan_scope(app);
     let registry = app.try_state::<SessionRegistry>()?;
-    let list = registry.lock().ok()?;
+    let list = crate::state::read_registry(&registry);
     let rows: Vec<&crate::watcher::SessionSnapshot> = session_ids
         .iter()
         .filter_map(|id| list.iter().find(|s| &s.session_id == id))
@@ -655,7 +655,7 @@ pub fn handle_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 /// inside it share one name, so resetting one without the other splits them.
 fn reset_name<R: Runtime>(app: &AppHandle<R>, session_id: &str) {
     let term_id = app.try_state::<SessionRegistry>().and_then(|reg| {
-        let list = reg.lock().ok()?;
+        let list = crate::state::read_registry(&reg);
         list.iter()
             .find(|s| s.session_id == session_id)
             .and_then(|s| s.dock_terminal_id.clone())

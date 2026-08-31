@@ -379,7 +379,7 @@ pub fn should_review<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Review
         .unwrap_or_else(|| crate::settings::PLAN_REVIEW_DOCK.to_string());
 
     let session = app.try_state::<SessionRegistry>().and_then(|reg| {
-        let list = reg.lock().ok()?;
+        let list = crate::state::read_registry(&reg);
         list.iter()
             .find(|s| s.session_id == session_id)
             .map(|s| (s.plan_review, s.dock_terminal_id.is_some()))
@@ -426,7 +426,7 @@ impl ReviewDecision {
 /// conversation's auto title, then whatever Claude Code recorded.
 fn session_display_name<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Option<String> {
     let reg = app.try_state::<SessionRegistry>()?;
-    let list = reg.lock().ok()?;
+    let list = crate::state::read_registry(&reg);
     let s = list.iter().find(|s| s.session_id == session_id)?;
     s.custom_name
         .clone()

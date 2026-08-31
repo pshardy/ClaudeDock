@@ -69,10 +69,16 @@ export interface SessionGroup {
   key: string;
   /** The repo root, or the session's own folder when it is not in a repo. */
   path: string;
-  /** The heading: the folder's name. */
+  /** The heading: the user's name for this group, or the folder's name. */
   label: string;
-  /** Shown beside the label only when another group has the same name — sibling
-   *  checkouts and worktrees collide constantly ("app", "app-2", both "app"). */
+  /** The folder's own name, whatever the user called the group. The rename box
+   *  shows it as its placeholder. */
+  folderLabel: string;
+  /** The user gave this group a name. */
+  renamed: boolean;
+  /** Shown beside the label only when another group shows the same name —
+   *  sibling checkouts and worktrees collide constantly ("app", "app-2", both
+   *  "app"), and a rename can collide with a folder name too. */
   qualifier: string;
   /** False when this group is a loose folder, not a repo. */
   isRepo: boolean;
@@ -85,18 +91,29 @@ export interface SessionGroup {
 }
 
 /** Build the groups for one render. Members are sorted; the groups are not
- *  (see `effectiveRanks` and the caller's comparator). */
-export function buildGroups(sessions: Session[]): SessionGroup[] {
+ *  (see `effectiveRanks` and the caller's comparator).
+ *
+ *  `names` is the user's own name per group key (`@/store/groups`). It belongs
+ *  here rather than in the heading, because the name is what decides whether two
+ *  headings read alike, and that is what `qualifier` answers. */
+export function buildGroups(
+  sessions: Session[],
+  names: Record<string, string> = {},
+): SessionGroup[] {
   const by = new Map<string, SessionGroup>();
   for (const s of sessions) {
     const path = s.repo_root ?? s.cwd;
     const key = path.toLowerCase();
     let g = by.get(key);
     if (!g) {
+      const folderLabel = basename(path);
+      const name = names[key];
       g = {
         key,
         path,
-        label: basename(path),
+        label: name ?? folderLabel,
+        folderLabel,
+        renamed: name != null,
         qualifier: "",
         isRepo: s.repo_root != null,
         sessions: [],
@@ -115,8 +132,10 @@ export function buildGroups(sessions: Session[]): SessionGroup[] {
     g.rank = Math.min(...g.sessions.map((s) => PRIORITY[s.activity]));
   }
 
-  // Disambiguate colliding names with the parent path, the same way the recent-
-  // folders menu does. Only the ones that actually collide get the extra text.
+  // Disambiguate colliding headings with the parent path, the same way the
+  // recent-folders menu does. Counted on what the heading SHOWS, so a group the
+  // user renamed onto another group's folder name is caught too. Only the ones
+  // that actually collide get the extra text.
   const seen = new Map<string, number>();
   for (const g of groups) {
     const n = g.label.toLowerCase();
