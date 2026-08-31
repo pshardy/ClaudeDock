@@ -18,7 +18,7 @@ pub fn set_session_plan_review(
     tx: State<'_, WatcherTx>,
 ) -> Result<(), String> {
     tx.send(WatcherMsg::SetPlanReview {
-        session_id,
+        session_ids: vec![session_id],
         plan_review,
     })
     .map_err(|e| format!("watcher unavailable: {e}"))

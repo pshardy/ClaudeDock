@@ -18,6 +18,9 @@ pub fn set_session_muted(
     muted: bool,
     tx: State<'_, WatcherTx>,
 ) -> Result<(), String> {
-    tx.send(WatcherMsg::SetMuted { session_id, muted })
-        .map_err(|e| format!("watcher unavailable: {e}"))
+    tx.send(WatcherMsg::SetMuted {
+        session_ids: vec![session_id],
+        muted,
+    })
+    .map_err(|e| format!("watcher unavailable: {e}"))
 }

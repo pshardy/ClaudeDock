@@ -130,8 +130,15 @@ export function buildGroups(sessions: Session[]): SessionGroup[] {
   return groups;
 }
 
-/** One group's remembered rank. `shown` is what the list sorts on; `actual` is
- *  what the sessions currently say; `changedAt` is when `actual` last moved. */
+/** One group's remembered rank. `shown` is what the list sorts on, `actual` is
+ *  what the sessions currently say, and `changedAt` is when `actual` first
+ *  became worse than `shown`.
+ *
+ *  That last part is the whole point. Timing the hold from any rank change
+ *  instead would restart the clock on every step down, so a group that goes
+ *  waiting → busy → idle would hold its slot for 8s per step. Worse, a group
+ *  whose rank flaps faster than the hold — two sessions taking turns being busy
+ *  — would restart the clock forever and never leave the top. */
 interface RankSlot {
   shown: number;
   actual: number;
@@ -158,14 +165,21 @@ export function effectiveRanks(
       out.set(g.key, g.rank);
       continue;
     }
-    // Note the reading before deciding, so the hold is measured from when this
-    // rank first appeared — not from the last time the group improved.
-    if (prev.actual !== g.rank) {
+    if (g.rank <= prev.shown) {
+      // As good as the slot it holds, or better. Take it now, and put the slot
+      // back in sync so the next demotion starts a fresh clock.
+      prev.shown = g.rank;
       prev.actual = g.rank;
       prev.changedAt = now;
-    }
-    if (g.rank <= prev.shown || now - prev.changedAt >= DEMOTE_SETTLE_MS) {
-      prev.shown = g.rank;
+    } else {
+      // Worse than the slot it holds. Start the clock only on the way in — a
+      // second, even worse rank rides the clock that is already running.
+      if (prev.actual <= prev.shown) prev.changedAt = now;
+      prev.actual = g.rank;
+      if (now - prev.changedAt >= DEMOTE_SETTLE_MS) {
+        prev.shown = g.rank;
+        prev.changedAt = now;
+      }
     }
     out.set(g.key, prev.shown);
   }

@@ -54,11 +54,14 @@ pub enum WatcherMsg {
     Hook(HookSignal),
     /// User toggled notification muting for a session (Phase 4). Routed through
     /// the actor so it stays the single writer of the session map.
-    SetMuted { session_id: String, muted: bool },
+    /// Takes a list because the repo group's menu mutes every session under one
+    /// heading at once, and that has to be one change and one emit — not one per
+    /// session, which would flash the panel through intermediate states.
+    SetMuted { session_ids: Vec<String>, muted: bool },
     /// User set or cleared a session's plan-review override (right-click → Review
     /// plans here). `None` restores "follow the global setting". Actor-owned and
-    /// in-memory, exactly like `muted`.
-    SetPlanReview { session_id: String, plan_review: Option<bool> },
+    /// in-memory, exactly like `muted`. A list, for the same reason as `SetMuted`.
+    SetPlanReview { session_ids: Vec<String>, plan_review: Option<bool> },
     /// User set or cleared a session's name override (right-click → Rename).
     /// Routed through the actor so it stays the single writer of the session map;
     /// `None` clears the override (display reverts to the conversation title).
@@ -464,11 +467,11 @@ pub fn run<R: Runtime>(
                 }
                 apply_hook(&app, &mut st, sig, &registry)
             }
-            WatcherMsg::SetMuted { session_id, muted } => {
-                apply_set_muted(&app, &mut st, session_id, muted, &registry)
+            WatcherMsg::SetMuted { session_ids, muted } => {
+                apply_set_muted(&app, &mut st, session_ids, muted, &registry)
             }
-            WatcherMsg::SetPlanReview { session_id, plan_review } => {
-                apply_set_plan_review(&app, &mut st, session_id, plan_review, &registry)
+            WatcherMsg::SetPlanReview { session_ids, plan_review } => {
+                apply_set_plan_review(&app, &mut st, session_ids, plan_review, &registry)
             }
             WatcherMsg::SetName { session_id, custom_name } => {
                 apply_set_name(&app, &mut st, session_id, custom_name, &registry)
@@ -1115,62 +1118,69 @@ fn apply_session_status<R: Runtime>(
     }
 }
 
-/// Toggle a session's mute flag (Phase 4). Mute is forward-looking: it never
-/// recalls a toast already shown, only suppresses future ones (the dispatcher
-/// reads `snap.muted`). Re-emits so the panel reflects the new flag at once.
-/// No-ops if the session is gone or already in the requested state.
-/// Set or clear one session's plan-review override. `None` restores "follow the
-/// global setting". Same actor-owned, re-emit-on-change shape as `apply_set_muted`.
+/// Set or clear the plan-review override on each of `session_ids`. `None`
+/// restores "follow the global setting". Same actor-owned, re-emit-on-change
+/// shape as `apply_set_muted`. One emit covers the whole list, so a repo group's
+/// menu changes every row it names in a single frame.
 fn apply_set_plan_review<R: Runtime>(
     app: &AppHandle<R>,
     st: &mut ActorState,
-    session_id: String,
+    session_ids: Vec<String>,
     plan_review: Option<bool>,
     registry: &SessionRegistry,
 ) {
     let mut changed = false;
-    match st.sessions.get_mut(&session_id) {
-        Some(f) if f.plan_review != plan_review => {
-            f.plan_review = plan_review;
-            f.snap.plan_review = plan_review;
-            logging::log(&format!(
-                "PLANREV session={session_id} override={plan_review:?} ({})",
-                short_cwd(&f.snap.cwd)
-            ));
-            changed = true;
+    for session_id in session_ids {
+        match st.sessions.get_mut(&session_id) {
+            Some(f) if f.plan_review != plan_review => {
+                f.plan_review = plan_review;
+                f.snap.plan_review = plan_review;
+                logging::log(&format!(
+                    "PLANREV session={session_id} override={plan_review:?} ({})",
+                    short_cwd(&f.snap.cwd)
+                ));
+                changed = true;
+            }
+            Some(_) => {}
+            None => logging::log(&format!(
+                "PLANREV session={session_id} override={plan_review:?} (no such session)"
+            )),
         }
-        Some(_) => {}
-        None => logging::log(&format!(
-            "PLANREV session={session_id} override={plan_review:?} (no such session)"
-        )),
     }
     if changed {
         emit(app, st, registry);
     }
 }
 
+/// Set the mute flag on each of `session_ids` (Phase 4). Mute is forward-
+/// looking: it never recalls a toast already shown, only suppresses future ones
+/// (the dispatcher reads `snap.muted`). Re-emits once, so the panel reflects the
+/// whole change at once. Sessions that are gone, or already in the requested
+/// state, are skipped.
 fn apply_set_muted<R: Runtime>(
     app: &AppHandle<R>,
     st: &mut ActorState,
-    session_id: String,
+    session_ids: Vec<String>,
     muted: bool,
     registry: &SessionRegistry,
 ) {
     let mut changed = false;
-    match st.sessions.get_mut(&session_id) {
-        Some(f) if f.muted != muted => {
-            f.muted = muted;
-            f.snap.muted = muted;
-            logging::log(&format!(
-                "MUTE    session={session_id} muted={muted} ({})",
-                short_cwd(&f.snap.cwd)
-            ));
-            changed = true;
+    for session_id in session_ids {
+        match st.sessions.get_mut(&session_id) {
+            Some(f) if f.muted != muted => {
+                f.muted = muted;
+                f.snap.muted = muted;
+                logging::log(&format!(
+                    "MUTE    session={session_id} muted={muted} ({})",
+                    short_cwd(&f.snap.cwd)
+                ));
+                changed = true;
+            }
+            Some(_) => {} // already in the requested state — nothing to do
+            None => logging::log(&format!(
+                "MUTE    session={session_id} muted={muted} (no such session)"
+            )),
         }
-        Some(_) => {} // already in the requested state — nothing to do
-        None => logging::log(&format!(
-            "MUTE    session={session_id} muted={muted} (no such session)"
-        )),
     }
     if changed {
         emit(app, st, registry);

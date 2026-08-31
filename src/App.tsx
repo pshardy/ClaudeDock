@@ -19,6 +19,7 @@ import { SessionList } from "@/components/SessionList";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
+import { useGroups } from "@/store/groups";
 import { useSessions } from "@/store/sessions";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
@@ -111,6 +112,21 @@ function App() {
       void pending.then((unlisten) => unlisten());
     };
   }, [requestRename]);
+
+  useEffect(() => {
+    // "Rename group" / "Reset to folder name" in a repo group's native menu.
+    // Group names are panel state (localStorage), so the backend can only ask:
+    // it sends the group's key and whether this is a reset. A reset clears the
+    // name here; a rename opens the box on the matching heading.
+    const pending = listen<{ key: string; reset: boolean }>("group-rename", (e) => {
+      const { key, reset } = e.payload;
+      if (reset) useGroups.getState().rename(key, "");
+      else useGroups.getState().requestRename(key);
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, []);
 
   useEffect(() => {
     // First-run hook consent. Only "needs_consent" prompts; "ok"/"skipped"/

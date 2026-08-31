@@ -13,6 +13,7 @@ pub mod dismiss_ended;
 pub mod focus_window;
 pub mod get_sessions;
 pub mod get_usage;
+pub mod group_menu;
 pub mod hooks;
 pub mod plan;
 pub mod recent_projects;

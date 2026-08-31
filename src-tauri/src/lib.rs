@@ -119,8 +119,9 @@ fn handle_focus_request<R: Runtime>(app: &AppHandle<R>, session_id: String) {
 pub fn run() {
     tauri::Builder::default()
         // Every menu event in the app lands here, the tray's included. Session
-        // context-menu ids carry a `sess:` prefix, and `menu::handle_event`
-        // ignores anything without it — the tray keeps its own handler.
+        // context-menu ids carry a `sess:` prefix and repo-group ones a `grp:`
+        // prefix; `menu::handle_event` ignores anything without either — the
+        // tray keeps its own handler.
         .on_menu_event(|app, event| menu::handle_event(app, event.id.as_ref()))
         // Only one ClaudeDock should run. A normal second launch reveals the
         // panel; a launch carrying our claudedock://focus/<id> URI (a clicked
@@ -173,6 +174,7 @@ pub fn run() {
             commands::plan::plan_reject,
             commands::plan::plan_answer_in_terminal,
             commands::plan::plan_dismiss,
+            commands::group_menu::open_group_menu,
             commands::session_menu::open_session_menu,
             commands::set_muted::set_session_muted,
             commands::set_plan_review::set_session_plan_review,

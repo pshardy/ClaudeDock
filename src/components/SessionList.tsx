@@ -9,16 +9,22 @@
 // Folding never hides an attention signal: a closed group's heading still says
 // how many of its sessions are waiting on you, in the same amber the badges use.
 //
+// Right-clicking a heading opens the group's native menu, which mutes or sets
+// plan review on every session under it at once. See `crate::menu` for how that
+// menu says "these sessions disagree" — the panel's job here is only to hand it
+// the rows the heading covers.
+//
 // Sessions that ended in the last few minutes arrive with `ended_at` set and
 // render in a flat "Recently ended" group at the bottom — so a session that
 // finished or died while you were away doesn't just vanish. They stay flat
 // rather than joining a repo group: a tombstone is not work in progress, and a
 // group that exists only to hold one would appear and disappear on its own.
 
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-react";
+import { BellOff, ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-react";
 import { SessionRow } from "./SessionRow";
+import { cn } from "@/lib/utils";
 import { useGroups } from "@/store/groups";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
@@ -47,6 +53,7 @@ export function SessionList() {
   const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
   const collapsed = useGroups((s) => s.collapsed);
   const toggleGroup = useGroups((s) => s.toggle);
+  const renameRequest = useGroups((s) => s.renameRequest);
   const [showEnded, setShowEnded] = useState(false);
 
   const visible = useMemo(
@@ -98,28 +105,64 @@ export function SessionList() {
       frozen.current?.rows[g.key] ?? null,
     );
   }
-  lastOrder.current = {
+  const rendered: FrozenOrder = {
     groups: ordered.map((g) => g.key),
     rows: Object.fromEntries(
       ordered.map((g) => [g.key, g.sessions.map((s) => s.session_id)]),
     ),
   };
+  // Recorded after the render commits, not during it. A render React starts and
+  // then throws away must not leave an order behind that was never painted.
+  useEffect(() => {
+    lastOrder.current = rendered;
+  });
 
   // Sessions that need an answer — the headline signal, surfaced in the section
   // header (amber) and, when the panel is closed, on the tray badge.
   const waiting = live.filter((s) => s.activity === "waiting").length;
   const EndedChevron = showEnded ? ChevronDown : ChevronRight;
 
-  const freeze = () => {
+  const freeze = useCallback(() => {
+    // Keep the pin taken on the way in. Re-pinning on every pointermove would
+    // let it drift forward through exactly the moves it exists to prevent.
+    if (frozen.current) return;
     frozen.current = lastOrder.current;
-  };
-  const thaw = () => {
+  }, []);
+  const thaw = useCallback(() => {
     if (!frozen.current) return;
     frozen.current = null;
     // Nothing in state changed, so ask for the one render that applies the
     // order that built up while the pointer was here.
     forceRender((n) => n + 1);
-  };
+  }, []);
+
+  // A rename asked for a group that is no longer here. The native menu blocks
+  // for as long as the user leaves it open, so the last session under a heading
+  // can end in that window. Drop the request rather than let it sit: the same
+  // repo coming back later would otherwise open a rename box nobody asked for.
+  const groupKeys = rendered.groups;
+  useEffect(() => {
+    if (renameRequest && !groupKeys.includes(renameRequest)) {
+      useGroups.getState().clearRename();
+    }
+  }, [renameRequest, groupKeys]);
+
+  useEffect(() => {
+    // Two ways the pointer leaves without a `pointerleave`, both of which would
+    // pin the order for good: the panel hides to the tray with the cursor still
+    // on the list, and a native context menu takes the pointer away. Losing
+    // focus covers both, and `pointermove` below re-arms the freeze when the
+    // cursor comes back without having left.
+    const onVisibility = () => {
+      if (document.hidden) thaw();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", thaw);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", thaw);
+    };
+  }, [thaw]);
 
   let body;
   if (!ready) {
@@ -141,6 +184,7 @@ export function SessionList() {
     body = (
       <div
         onPointerEnter={freeze}
+        onPointerMove={freeze}
         onPointerLeave={thaw}
         className="flex flex-1 flex-col gap-1.5 overflow-y-auto p-2"
       >
@@ -204,8 +248,22 @@ export function SessionList() {
   );
 }
 
+/** Layout the heading keeps whether it is showing a name or an input box. */
+const HEADER_CLASS =
+  "sticky top-0 z-10 -mx-0.5 flex items-center gap-1.5 rounded bg-background px-0.5 py-1 text-xs";
+
 /** One repo's heading plus its rows. The heading sticks to the top of the
- *  scroll area, so a long group still says which repo you are looking at. */
+ *  scroll area, so a long group still says which repo you are looking at.
+ *
+ *  Right-click opens the group's native menu, which changes every session under
+ *  the heading at once (mute, plan review) — see `crate::menu`. The panel hands
+ *  it the session ids, because the panel is the side that knows which rows the
+ *  heading covers and which the "hide SDK sessions" setting keeps off screen.
+ *
+ *  Renaming a group renames the HEADING, not the sessions. The name is panel
+ *  state (see `@/store/groups`), so the menu asks this component to do it: Rust
+ *  emits `group-rename`, App parks the key, and the heading it names opens its
+ *  box or clears its name. */
 function GroupBlock({
   group,
   now,
@@ -217,36 +275,128 @@ function GroupBlock({
   collapsed: boolean;
   onToggle: () => void;
 }) {
+  const name = useGroups((s) => s.names[group.key]);
+  const rename = useGroups((s) => s.rename);
+  const renameRequest = useGroups((s) => s.renameRequest);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  const label = name ?? group.label;
   const Chevron = collapsed ? ChevronRight : ChevronDown;
   // A repo and a loose folder are different things to be working in, and the
   // icon is the cheapest way to say which this is.
   const Icon = group.isRepo ? GitBranch : Folder;
+  // The heading only claims mute when it is true of every session. Anything less
+  // is the rows' own business, and they carry their own bell.
+  const allMuted = group.sessions.every((s) => s.muted);
+
+  useEffect(() => {
+    if (renameRequest !== group.key) return;
+    useGroups.getState().clearRename();
+    setDraft(label);
+    setEditing(true);
+  }, [renameRequest, group.key, label]);
+
+  const commit = () => {
+    setEditing(false);
+    // Opening the box and clicking away must change nothing. Without this, a
+    // blur would store the folder's own name as a group name — which then hides
+    // the qualifier that tells two same-named repos apart, and offers a "Reset
+    // to folder name" item for a group nobody renamed.
+    if (draft.trim() === label) return;
+    rename(group.key, draft);
+  };
+
+  const openMenu = (e: React.MouseEvent) => {
+    // While the rename box is open, leave the event alone so the webview's own
+    // text menu (copy, paste) can appear instead of ours.
+    if (editing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // Does not resolve until the menu closes — Windows runs a popup menu in its
+    // own message loop. The chosen item acts a moment LATER, on the next
+    // event-loop turn, so this resolving says nothing about what was picked; the
+    // heading catches up on the next `sessions-update`.
+    //
+    // The one failure worth showing is every session under this heading ending
+    // between the right-click and the menu being built. Nothing opens then, and
+    // without this the click would look like it did nothing at all.
+    void invoke("open_group_menu", {
+      groupKey: group.key,
+      label,
+      renamed: name != null,
+      sessionIds: group.sessions.map((s) => s.session_id),
+    }).catch((err: unknown) => {
+      useSessions
+        .getState()
+        .setFocusError(
+          typeof err === "string" ? err : "Couldn't open that group's menu.",
+        );
+    });
+  };
 
   return (
     <div className="flex flex-col gap-1.5">
-      <button
-        type="button"
-        onClick={onToggle}
-        title={`${group.path}\n${group.sessions.length} session${
-          group.sessions.length === 1 ? "" : "s"
-        } — click to ${collapsed ? "expand" : "collapse"}`}
-        className="sticky top-0 z-10 -mx-0.5 flex items-center gap-1.5 rounded bg-background px-0.5 py-1 text-left text-xs text-muted-foreground transition-colors hover:text-foreground"
-      >
-        <Chevron className="h-3 w-3 shrink-0" />
-        <Icon className="h-3 w-3 shrink-0" />
-        <span className="truncate font-medium text-foreground">{group.label}</span>
-        {group.qualifier && (
-          <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
-        )}
-        <span className="shrink-0 tabular-nums">{group.sessions.length}</span>
-        {/* Folded, the rows can't show their own amber badges — so the heading
-            carries the count instead. Open, the badges say it already. */}
-        {collapsed && group.waiting > 0 && (
-          <span className="shrink-0 font-medium text-amber-300">
-            {group.waiting} waiting
-          </span>
-        )}
-      </button>
+      {editing ? (
+        <div className={HEADER_CLASS}>
+          <Chevron className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <Icon className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <input
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") commit();
+              if (e.key === "Escape") setEditing(false);
+            }}
+            aria-label="Group name"
+            placeholder={group.label}
+            className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
+          />
+        </div>
+      ) : (
+        <button
+          type="button"
+          onClick={onToggle}
+          onDoubleClick={() => {
+            setDraft(label);
+            setEditing(true);
+          }}
+          onContextMenu={openMenu}
+          title={`${group.path}\n${group.sessions.length} session${
+            group.sessions.length === 1 ? "" : "s"
+          } — click to ${collapsed ? "expand" : "collapse"}, right-click for group actions`}
+          className={cn(
+            HEADER_CLASS,
+            "text-left text-muted-foreground transition-colors hover:text-foreground",
+          )}
+        >
+          <Chevron className="h-3 w-3 shrink-0" />
+          <Icon className="h-3 w-3 shrink-0" />
+          <span className="truncate font-medium text-foreground">{label}</span>
+          {/* Only when another group has the same name, and never once the user
+              has given this one a name of its own. */}
+          {!name && group.qualifier && (
+            <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
+          )}
+          <span className="shrink-0 tabular-nums">{group.sessions.length}</span>
+          {allMuted && (
+            <BellOff
+              className="h-3 w-3 shrink-0"
+              aria-label="Every session here is muted"
+            />
+          )}
+          {/* Folded, the rows can't show their own amber badges — so the heading
+              carries the count instead. Open, the badges say it already. */}
+          {collapsed && group.waiting > 0 && (
+            <span className="shrink-0 font-medium text-amber-300">
+              {group.waiting} waiting
+            </span>
+          )}
+        </button>
+      )}
       {!collapsed && (
         <div className="flex flex-col gap-1.5">
           {group.sessions.map((s) => (
