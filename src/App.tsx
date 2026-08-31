@@ -130,8 +130,9 @@ function App() {
 
   useEffect(() => {
     // First-run hook consent. Only "needs_consent" prompts; "ok"/"skipped"/
-    // "error" stay silent (the backend logs the latter). Surface the window so
-    // the prompt is actually seen — the panel starts hidden in the tray.
+    // "error" stay silent (the backend logs the latter). Surface the window
+    // anyway: the panel opens on launch, but the user may already have hidden it
+    // to the tray by the time this probe returns.
     void invoke<ConsentState>("hook_consent_state")
       .then((state) => {
         if (state.status === "needs_consent") {

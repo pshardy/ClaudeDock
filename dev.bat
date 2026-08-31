@@ -5,8 +5,8 @@ REM  Double-click (or run from a terminal) to:
 REM    1. open a window that tails the session-watcher log
 REM    2. start the Tauri dev build (Vite + Rust, with HMR)
 REM
-REM  A tray icon appears (the panel starts hidden) - left-click
-REM  it to toggle the panel. Close the dev console or press
+REM  The panel opens, with a tray icon beside it - left-click
+REM  the icon to toggle the panel. Close the dev console or press
 REM  Ctrl+C to stop.
 REM ============================================================
 

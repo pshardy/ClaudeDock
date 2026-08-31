@@ -37,5 +37,5 @@ if not exist "%EXE%" (
 echo === Launching ClaudeDock ===
 start "" "%EXE%"
 echo.
-echo ClaudeDock is starting in the system tray (left-click the tray icon to show the panel).
+echo ClaudeDock is starting - the panel opens, and the tray icon toggles it.
 endlocal

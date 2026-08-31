@@ -1,8 +1,9 @@
 // ClaudeDock — Tauri backend entry point.
 //
 // Phase 0: system tray + a single always-on-top panel window that toggles
-// from the tray. The window starts hidden; closing it hides (the app keeps
-// running in the tray). Quit is explicit via the tray menu.
+// from the tray. The panel opens on launch (see the end of `setup` for why it
+// is shown there and not in the config); closing it hides it, and the app keeps
+// running in the tray. Quit is explicit via the tray menu.
 
 mod commands;
 mod hooks;
@@ -141,8 +142,9 @@ pub fn run() {
         // navigator.clipboard.readText() without a prompt.
         .plugin(tauri_plugin_clipboard_manager::init())
         // Phase 5: remember the panel's position + size across launches (not its
-        // visibility — the tray controls that). Restores onto the hidden window
-        // at startup; it appears at the saved spot when first shown.
+        // visibility — the tray controls that). The restore runs when the window
+        // is created, which is before `setup`, so the panel is already at its
+        // saved spot by the time `setup` shows it.
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(PANEL_STATE_FLAGS)
@@ -470,6 +472,18 @@ pub fn run() {
             }
 
             let _tray = tray_builder.build(app)?;
+
+            // Open the panel on launch. It is declared `visible: false` and
+            // shown here rather than in tauri.conf.json, because Tauri builds
+            // the config windows before this closure runs — so the window-state
+            // plugin has already put the panel back at its saved position, and
+            // it appears there instead of flashing at the default spot first.
+            //
+            // The tray still owns show/hide from here on. Note this also applies
+            // when Windows starts the app at login: the panel appears then too,
+            // because a login launch is indistinguishable from a manual one (the
+            // autostart entry carries no argument to tell them apart).
+            show_panel(app.handle());
 
             Ok(())
         })
