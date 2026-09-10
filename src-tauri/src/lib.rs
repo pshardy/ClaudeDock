@@ -11,6 +11,7 @@ mod ipc;
 mod logging;
 mod menu;
 mod notify;
+mod paths;
 mod plan;
 mod projects;
 mod repo;

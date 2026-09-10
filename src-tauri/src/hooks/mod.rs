@@ -26,7 +26,7 @@ pub mod verifier;
 
 use crate::logging;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 /// Hooks we register. All are installed matcher-less: for the tool events
 /// (`PreToolUse`/`PostToolUse`) an omitted matcher means "all tools" per the
@@ -87,12 +87,10 @@ pub fn statusline_command(helper: &Path) -> String {
     command_for("Status", helper)
 }
 
-/// `~/.claude/settings.json`.
+/// `settings.json` inside Claude Code's config dir — `~/.claude/settings.json`
+/// unless `CLAUDE_CONFIG_DIR` moves it.
 pub fn settings_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
-    app.path()
-        .home_dir()
-        .ok()
-        .map(|home| home.join(".claude").join("settings.json"))
+    crate::paths::claude_dir(app).map(|dir| dir.join("settings.json"))
 }
 
 /// The helper exe sits beside the tray exe — `target/debug/` in dev, the install

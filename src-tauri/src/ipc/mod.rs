@@ -27,14 +27,9 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 /// `hook_tx` feeds parsed events into the watcher actor for fusion. Returns
 /// immediately; the pipe server runs on the Tauri async runtime.
 pub fn start<R: Runtime>(app: AppHandle<R>, hook_tx: WatcherTx) {
-    let claude_dir = match app.path().home_dir() {
-        Ok(home) => home.join(".claude"),
-        Err(e) => {
-            logging::log(&format!(
-                "hook ingestion disabled: cannot resolve home dir: {e}"
-            ));
-            return;
-        }
+    let Some(claude_dir) = crate::paths::claude_dir(&app) else {
+        logging::log("hook ingestion disabled: cannot resolve the Claude config dir");
+        return;
     };
     let events_path = claude_dir.join("claude-dock-events.jsonl");
     let offset_path = app

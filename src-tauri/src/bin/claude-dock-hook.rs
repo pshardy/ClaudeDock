@@ -364,7 +364,16 @@ fn write_usage_snapshot(line: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, dir.join("claude-dock-usage.json"))
 }
 
+/// Claude Code's config dir: `CLAUDE_CONFIG_DIR` when it is set to a non-empty
+/// value, else `%USERPROFILE%\.claude`. The helper is spawned by `claude` itself,
+/// so it inherits that session's environment and always agrees with it.
 fn claude_dir() -> std::io::Result<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(std::path::PathBuf::from(trimmed));
+        }
+    }
     let home = std::env::var("USERPROFILE").map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "USERPROFILE not set")
     })?;

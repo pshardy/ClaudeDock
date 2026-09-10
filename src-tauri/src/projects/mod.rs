@@ -54,14 +54,14 @@ pub struct RecentProject {
 /// `~/.claude/projects` (Claude has never run here) reads as an empty list,
 /// which the menu renders as "No recent folders".
 pub fn recent<R: Runtime>(app: &AppHandle<R>) -> Vec<RecentProject> {
-    let Ok(home) = app.path().home_dir() else {
+    let Some(claude_dir) = crate::paths::claude_dir(app) else {
         return Vec::new();
     };
     let mut exclude = vec![std::env::temp_dir()];
     if let Ok(data) = app.path().app_data_dir() {
         exclude.push(data);
     }
-    scan(&home.join(".claude").join("projects"), &exclude, LIMIT)
+    scan(&claude_dir.join("projects"), &exclude, LIMIT)
 }
 
 /// The testable core: walk `projects_dir`, resolve each project's real folder,

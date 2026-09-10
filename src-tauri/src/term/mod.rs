@@ -746,10 +746,10 @@ fn next_id(ts: i64) -> String {
 /// watcher's resolver (its `encode_cwd` is the tested source of truth). A failed
 /// home-dir lookup reads as "absent", which is the safe degrade.
 fn resume_transcript_exists<R: Runtime>(app: &AppHandle<R>, cwd: &str, session_id: &str) -> bool {
-    let Ok(home) = app.path().home_dir() else {
+    let Some(claude_dir) = crate::paths::claude_dir(app) else {
         return false;
     };
-    let projects = home.join(".claude").join("projects");
+    let projects = claude_dir.join("projects");
     crate::watcher::jsonl_infer::transcript_exists(&projects, session_id, cwd)
 }
 

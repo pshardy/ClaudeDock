@@ -16,7 +16,7 @@ pub use actor::{HookSignal, SessionStatus, WatcherMsg, WatcherTx};
 use crate::logging;
 use sessions_poll::RawSessionFile;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
@@ -359,12 +359,9 @@ pub fn start<R: Runtime>(
     // per-cycle work is trivial, so tokio buys nothing here.
     let poll_tx = tx.clone();
     std::thread::spawn(move || {
-        let claude_dir = match app.path().home_dir() {
-            Ok(home) => home.join(".claude"),
-            Err(e) => {
-                logging::log(&format!("FATAL: cannot resolve home dir: {e}"));
-                return;
-            }
+        let Some(claude_dir) = crate::paths::claude_dir(&app) else {
+            logging::log("FATAL: cannot resolve the Claude config dir");
+            return;
         };
         let sessions_dir = claude_dir.join("sessions");
         // Tertiary channel: recovers Busy/Idle for sessions that don't write
