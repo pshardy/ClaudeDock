@@ -57,7 +57,7 @@ impl Default for Settings {
         Settings {
             hide_sdk_sessions: true,
             notifications_enabled: true,
-            pin_mode: "always".to_string(),
+            pin_mode: "smart".to_string(),
             terminal_font_size: 14,
             auto_run_claude: true,
             plan_review_scope: PLAN_REVIEW_DOCK.to_string(),

@@ -51,9 +51,10 @@ function App() {
   // Pin mode lives in the shared settings store (backend-owned, persisted, and
   // also editable from the Settings window). The backend applies the saved mode
   // to the dock at startup, so here we only read it for the icon and write
-  // changes back. Default "always" until the first settings read arrives.
+  // changes back. Default "smart" until the first settings read arrives, the
+  // same default as the backend's `Settings::default`.
   useSettingsSync();
-  const pinMode = useSettings((s) => s.settings?.pinMode ?? "always");
+  const pinMode = useSettings((s) => s.settings?.pinMode ?? "smart");
 
   useEffect(() => {
     // The backend emits the full canonical list on every change, so we just
