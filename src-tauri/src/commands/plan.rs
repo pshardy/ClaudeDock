@@ -5,7 +5,7 @@
 // cosmetic bug — it leaves a Claude Code session waiting. The window therefore
 // always sends *something*: accept, reject, or "I'll answer in the terminal".
 
-use crate::plan::{PlanManager, PlanPayload, Verdict};
+use crate::plan::{self, PlanManager, PlanPayload, Verdict};
 use tauri::{AppHandle, State};
 
 /// The plans currently waiting on the user. Seeds the window on load; live
@@ -15,20 +15,16 @@ pub fn plan_get(plans: State<'_, PlanManager>) -> PlanPayload {
     plans.payload()
 }
 
-/// Approve a plan. The session proceeds without ever showing its own prompt.
+/// Approve a plan and switch the session to auto mode. The session proceeds
+/// without ever showing its own prompt. See `plan::accept_verdict` for what the
+/// mode switch does and does not include.
 #[tauri::command]
 pub fn plan_accept(
     app: AppHandle,
     plans: State<'_, PlanManager>,
     tool_use_id: String,
 ) -> Result<(), String> {
-    plans.decide(
-        &app,
-        &tool_use_id,
-        Verdict::Allow {
-            updated_permissions: Vec::new(),
-        },
-    )
+    plans.decide(&app, &tool_use_id, plan::accept_verdict())
 }
 
 /// Reject a plan. `notes` is what the model sees as the reason, so this is also

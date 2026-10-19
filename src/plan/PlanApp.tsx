@@ -180,7 +180,7 @@ export default function PlanApp() {
                 type="button"
                 disabled={busy}
                 onClick={() => void decide("plan_answer_in_terminal")}
-                title="Let Claude ask in the terminal as usual — including the auto-mode option."
+                title="Let Claude ask in the terminal as usual, with all of its mode choices."
                 className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
               >
                 <Terminal className="h-3.5 w-3.5" />
@@ -192,8 +192,8 @@ export default function PlanApp() {
                 onClick={() => void decide("plan_accept")}
                 title={
                   notes.trim()
-                    ? "Approve the plan. Your note is only sent when you reject."
-                    : "Approve the plan (Ctrl+Enter)"
+                    ? "Approve the plan and switch to auto mode. Your note is only sent when you reject."
+                    : "Approve the plan and switch to auto mode (Ctrl+Enter)"
                 }
                 className="flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
               >

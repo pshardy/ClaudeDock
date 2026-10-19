@@ -25,9 +25,13 @@ use crate::ipc::process_event_line;
 use crate::logging;
 use crate::plan::{self, PlanManager, Verdict};
 use crate::watcher::WatcherTx;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::task::Poll;
 use tauri::{AppHandle, Manager, Runtime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::sync::oneshot;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\claude-dock";
 
@@ -138,9 +142,8 @@ fn plan_request<R: Runtime>(app: &AppHandle<R>, line: &str) -> Option<PlanReques
     Some(PlanRequest { request_id, info })
 }
 
-/// Ack, wait for the user, then answer. Bounded by `plan::dock_deadline()` so a
-/// plan nobody looks at hands itself back to the terminal instead of blocking
-/// the session forever.
+/// Ack, wait for the user, then answer. The wait has no deadline. See
+/// `verdict_or_hangup` for the one thing besides an answer that ends it.
 async fn serve_plan_request<R: Runtime>(
     pipe: &mut NamedPipeServer,
     app: &AppHandle<R>,
@@ -171,7 +174,7 @@ async fn serve_plan_request<R: Runtime>(
     }
 
     let tool_use_id = req.info.tool_use_id.clone();
-    let rx = manager.register(app, req.info);
+    let mut rx = manager.register(app, req.info);
 
     if let Err(e) = write_reply(
         pipe,
@@ -188,18 +191,14 @@ async fn serve_plan_request<R: Runtime>(
         return;
     }
 
-    let verdict = match tokio::time::timeout(plan::dock_deadline(), rx).await {
-        Ok(Ok(v)) => v,
-        // Sender dropped without a verdict — treat it exactly like "not my
-        // decision" so the terminal asks.
-        Ok(Err(_)) => Verdict::Passthrough,
-        Err(_) => {
-            logging::log(&format!(
-                "PLAN {tool_use_id} not answered within the deadline; handing back to the terminal"
-            ));
-            manager.dismiss(app, &tool_use_id);
-            Verdict::Passthrough
-        }
+    let Some(verdict) = verdict_or_hangup(pipe, &mut rx).await else {
+        // Nobody is left to answer, so take the card down. The passthrough that
+        // `dismiss` sends lands in `rx`, which nothing reads any more.
+        logging::log(&format!(
+            "PLAN {tool_use_id}: the hook helper went away before an answer; taking the plan down"
+        ));
+        manager.dismiss(app, &tool_use_id);
+        return;
     };
 
     if let Err(e) = write_reply(
@@ -215,10 +214,111 @@ async fn serve_plan_request<R: Runtime>(
     }
 }
 
+/// Wait for the user's verdict, or for the helper to go away first. Returns
+/// `None` when the helper went away.
+///
+/// The helper goes away when Claude Code kills it. That happens when the user
+/// presses Esc in the terminal, when the session closes, or when the hook's own
+/// timeout (`hooks::timeout_for`) expires. The helper writes nothing after its
+/// request line, so a read that completes with no bytes, or fails, means the
+/// client end of the pipe has closed.
+///
+/// A sender dropped without a verdict counts as `Passthrough`, so the terminal
+/// asks as usual.
+async fn verdict_or_hangup(
+    pipe: &mut NamedPipeServer,
+    rx: &mut oneshot::Receiver<Verdict>,
+) -> Option<Verdict> {
+    let mut probe = [0u8; 64];
+    poll_fn(|cx| {
+        if let Poll::Ready(v) = Pin::new(&mut *rx).poll(cx) {
+            return Poll::Ready(Some(v.unwrap_or(Verdict::Passthrough)));
+        }
+        loop {
+            let mut buf = ReadBuf::new(&mut probe);
+            match Pin::new(&mut *pipe).poll_read(cx, &mut buf) {
+                // Bytes the protocol does not define. Ignore them and keep watching.
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => continue,
+                Poll::Ready(_) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await
+}
+
 async fn write_reply(pipe: &mut NamedPipeServer, reply: &Reply) -> std::io::Result<()> {
     let mut line = serde_json::to_string(reply)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
     pipe.write_all(line.as_bytes()).await?;
     pipe.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    /// A connected server and client on a pipe name no other test or running
+    /// dock uses.
+    async fn connected_pair(tag: &str) -> (NamedPipeServer, NamedPipeClient) {
+        let name = format!(r"\\.\pipe\claude-dock-test-{}-{tag}", std::process::id());
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        (server, client)
+    }
+
+    /// The deadline is gone, so a helper that Claude Code kills (Esc, session
+    /// closed) is the only thing that takes an unanswered card down. If this
+    /// stops working, those cards stay on screen with nobody to answer.
+    #[test]
+    fn a_helper_that_disconnects_ends_the_wait() {
+        tauri::async_runtime::block_on(async {
+            let (mut server, client) = connected_pair("hangup").await;
+            let (_tx, mut rx) = oneshot::channel::<Verdict>();
+            drop(client);
+            let got = tokio::time::timeout(
+                Duration::from_secs(5),
+                verdict_or_hangup(&mut server, &mut rx),
+            )
+            .await
+            .expect("the disconnect was not noticed");
+            assert!(got.is_none());
+        });
+    }
+
+    #[test]
+    fn a_verdict_ends_the_wait_while_the_helper_is_connected() {
+        tauri::async_runtime::block_on(async {
+            let (mut server, _client) = connected_pair("verdict").await;
+            let (tx, mut rx) = oneshot::channel::<Verdict>();
+            tx.send(Verdict::Deny { message: None }).unwrap();
+            let got = tokio::time::timeout(
+                Duration::from_secs(5),
+                verdict_or_hangup(&mut server, &mut rx),
+            )
+            .await
+            .expect("the verdict was not seen");
+            assert!(matches!(got, Some(Verdict::Deny { .. })));
+        });
+    }
+
+    /// A plan cleared without a verdict must still answer the helper, with the
+    /// answer that lets the terminal ask.
+    #[test]
+    fn a_dropped_sender_counts_as_passthrough() {
+        tauri::async_runtime::block_on(async {
+            let (mut server, _client) = connected_pair("dropped").await;
+            let (tx, mut rx) = oneshot::channel::<Verdict>();
+            drop(tx);
+            let got = verdict_or_hangup(&mut server, &mut rx).await;
+            assert!(matches!(got, Some(Verdict::Passthrough)));
+        });
+    }
 }

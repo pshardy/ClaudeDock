@@ -43,11 +43,6 @@ const SCHEMA_VERSION: u32 = 2;
 /// answers as soon as it registers the plan, so this only has to cover process
 /// wake-up. No ack means no dock, or a wedged one: hand back to the terminal.
 const ACK_TIMEOUT_MS: u64 = 1500;
-
-/// How long we then wait for the user to actually decide. The tray gives up
-/// first (see `plan::DOCK_VERDICT_DEADLINE_SECS`), so reaching this means the
-/// tray died mid-decision. Claude Code's own hook timeout is the outer backstop.
-const VERDICT_TIMEOUT_MS: u64 = 300_000;
 const PIPE_NAME: &str = r"\\.\pipe\claude-dock";
 
 fn main() {
@@ -266,8 +261,12 @@ fn serve_plan_decision(mut envelope: serde_json::Value) {
         Err(_) => return,
     }
 
-    // Stage 2: the user decides.
-    if let Ok(v) = rx.recv_timeout(Duration::from_millis(VERDICT_TIMEOUT_MS)) {
+    // Stage 2: the user decides. There is no deadline, because the plan waits
+    // until the user answers it. If the tray exits or the pipe breaks, the worker
+    // returns and drops `tx`, so `recv` fails at once and we print nothing.
+    // Claude Code's hook timeout (`hooks::timeout_for`) covers a tray that is
+    // still running but never answers.
+    if let Ok(v) = rx.recv() {
         print_verdict(&v, &tool_input);
     }
 }
@@ -485,6 +484,19 @@ mod tests {
         let out = decision_stdout(&serde_json::json!({"behavior": "allow"}), &input).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["hookSpecificOutput"]["decision"]["updatedInput"], input);
+        // Accept's switch to auto mode rides in `updatedPermissions`; it must
+        // reach Claude Code unchanged.
+        let set_mode = serde_json::json!({"type": "setMode", "mode": "auto", "destination": "session"});
+        let out = decision_stdout(
+            &serde_json::json!({"behavior": "allow", "updated_permissions": [set_mode.clone()]}),
+            &input,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["decision"]["updatedPermissions"],
+            serde_json::json!([set_mode])
+        );
         // Deny must NOT carry it — the tool never runs.
         let out = decision_stdout(&serde_json::json!({"behavior": "deny"}), &input).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();

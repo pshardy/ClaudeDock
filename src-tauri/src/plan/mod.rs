@@ -17,10 +17,15 @@
 // sticks around in a "waiting for the terminal" state until a later hook event
 // (`PostToolUse`, `Stop`, `SessionEnd`) tells us the plan was decided.
 //
+// A plan has no deadline here. It stays on screen, and its session stays blocked,
+// until the user answers it. The card also comes down when the helper goes away
+// first, for example because the user pressed Esc in the terminal; the pipe
+// handler watches for that (`ipc::named_pipe::verdict_or_hangup`).
+//
 // Every path must end in a verdict. A plan that is registered and never answered
-// leaves a helper — and therefore a Claude Code session — blocked until its own
-// deadline. `clear_session`, `dismiss`, and the Drop-time sweep in `decide` all
-// exist to make sure the oneshot always fires.
+// leaves a helper, and therefore a Claude Code session, blocked until Claude
+// Code's hook timeout (`hooks::timeout_for`). `clear_session`, `dismiss`, and the
+// Drop-time sweep in `decide` all exist to make sure the oneshot always fires.
 //
 // State ownership follows the rest of the app: Rust owns the map, every mutation
 // emits the whole payload as `plan-update`, and the frontend never merges.
@@ -36,12 +41,6 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::oneshot;
 
 pub use crate::ipc::event_schema::Verdict;
-
-/// How long the tray waits for the user before giving up and handing the
-/// decision back to the terminal. Deliberately shorter than the helper's own
-/// `VERDICT_DEADLINE_MS` so we are the ones who speak first — the helper's
-/// deadline is only a backstop for a tray that dies mid-decision.
-const DOCK_VERDICT_DEADLINE_SECS: u64 = 290;
 
 /// The window label. Declared in tauri.conf.json, shown/hidden, never created.
 pub const WINDOW_LABEL: &str = "plan";
@@ -279,9 +278,35 @@ fn verdict_label(v: &Verdict) -> &'static str {
     }
 }
 
-/// How long the tray waits on the user. See `DOCK_VERDICT_DEADLINE_SECS`.
-pub fn dock_deadline() -> std::time::Duration {
-    std::time::Duration::from_secs(DOCK_VERDICT_DEADLINE_SECS)
+/// The verdict the Accept button sends. It approves the plan and switches the
+/// session to auto mode with a `setMode` permission update.
+///
+/// Without the update, `ExitPlanMode` restores the mode the session had before
+/// it entered plan mode. Shift+Tab reaches plan mode through accept-edits, so
+/// that was usually accept-edits.
+///
+/// Claude Code 2.1.303 applies a hook's `setMode` as a plain assignment of the
+/// mode field, and `ExitPlanMode` then skips its own mode change because the
+/// session is no longer in plan mode. So three steps that the terminal's "Yes,
+/// and use auto mode" answer performs do not happen here:
+///   - the auto-mode active flag is not set,
+///   - allow rules that would let a command skip the auto-mode classifier, such
+///     as `Bash(python -c *)`, are not set aside,
+///   - the one-time "you have exited plan mode" reminder to the model is not
+///     queued. The `ExitPlanMode` tool result still says the plan was approved.
+///
+/// The main permission check tests the mode itself, so a tool call that no
+/// allow rule matches still goes to the classifier. This was read out of the
+/// binary, as with the stdout shape in claude-dock-hook.rs. "Answer in the
+/// terminal" is the way to get Claude Code's complete auto-mode transition.
+pub fn accept_verdict() -> Verdict {
+    Verdict::Allow {
+        updated_permissions: vec![serde_json::json!({
+            "type": "setMode",
+            "mode": "auto",
+            "destination": "session",
+        })],
+    }
 }
 
 fn show_window<R: Runtime>(app: &AppHandle<R>) {
@@ -555,6 +580,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(pass["behavior"], "passthrough");
+    }
+
+    /// Accept must carry exactly one session-scoped `setMode` to auto. A
+    /// different destination would write `defaultMode` into the user's settings
+    /// file, and a missing update would leave the session in its pre-plan mode.
+    #[test]
+    fn accept_switches_the_session_to_auto_mode() {
+        let Verdict::Allow {
+            updated_permissions,
+        } = accept_verdict()
+        else {
+            panic!("accept must be an allow");
+        };
+        assert_eq!(
+            updated_permissions,
+            vec![serde_json::json!({
+                "type": "setMode",
+                "mode": "auto",
+                "destination": "session",
+            })]
+        );
     }
 
     #[test]

@@ -75,8 +75,8 @@ pub enum Reply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "behavior", rename_all = "snake_case")]
 pub enum Verdict {
-    /// Approve. `updated_permissions` rides along as `decision.updatedPermissions`,
-    /// which is how the terminal's "yes, and use auto mode" answer is expressed.
+    /// Approve. `updated_permissions` is sent as `decision.updatedPermissions`.
+    /// Accept uses it to switch the session to auto mode (`plan::accept_verdict`).
     Allow {
         #[serde(default)]
         updated_permissions: Vec<serde_json::Value>,

@@ -52,12 +52,18 @@ pub fn matcher_for(event: &str) -> Option<&'static str> {
     }
 }
 
-/// Per-hook timeout in seconds, when the default does not suit. The plan hook
-/// blocks while the user reads, so it needs room; every other hook returns in
-/// milliseconds and takes the default.
+/// Per-hook timeout in seconds, when the default does not suit. Every other hook
+/// returns in milliseconds and takes the default.
+///
+/// The plan hook blocks until the user answers the plan, so its timeout is 7
+/// days. That is longer than anyone leaves a plan open, and it still bounds a
+/// tray that is running but never answers. Pressing Esc in the terminal cancels
+/// the hook sooner. Claude Code converts the value to a JavaScript timer in
+/// milliseconds, and such a timer fires at once above 2,147,483,647 ms (about
+/// 24.8 days). So the value must stay below 2,147,483 seconds.
 pub fn timeout_for(event: &str) -> Option<u64> {
     match event {
-        "PermissionRequest" => Some(600),
+        "PermissionRequest" => Some(7 * 24 * 60 * 60),
         _ => None,
     }
 }
