@@ -16,7 +16,9 @@
 //     paste wraps multi-line text as ONE editable prompt (without it Claude Code
 //     submits each pasted line and Up/Down fall back to history-cycling);
 //   - Ctrl+C copies a selection and only interrupts when nothing is selected,
-//     Ctrl+Shift+C always copies, right-click copies-or-pastes.
+//     Ctrl+Shift+C always copies, right-click copies-or-pastes;
+//   - Ctrl+click opens a web link in the browser and a file link in its app
+//     (see openLink).
 //
 // Resize: fit on show + ResizeObserver while visible, debounced — ConPTY
 // repaints the whole screen on every resize, so we batch the storm.
@@ -24,10 +26,13 @@
 import { useEffect, useRef } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import type { TermInfo } from "@/types";
+import { filePathLinks } from "./fileLinks";
 
 /** Cascadia Mono ships with Windows 11 and covers the braille spinner glyphs
  *  Claude Code animates with; Consolas is the everywhere-fallback. */
@@ -94,6 +99,32 @@ function pasteFromClipboard(term: Terminal, id: string) {
     .catch(() => {});
 }
 
+/** Open a link from the terminal: a web URL in the default browser, and a file
+ *  or folder through the backend's `file_link_open`.
+ *
+ *  Links reach us three ways. WebLinksAddon detects plain-text http(s) URLs.
+ *  xterm's linkHandler receives OSC 8 hyperlinks, which Claude Code emits for
+ *  markdown links; a link to a file carries the path as written, usually
+ *  relative to the session's folder and with no scheme. filePathLinks detects
+ *  plain-text paths such as `src/main.rs:42`. xterm's default handlers call
+ *  window.open, which the Tauri webview does not route to the system browser.
+ *
+ *  A relative path resolves against `cwd`, the folder the terminal started in.
+ *  A URI with any other scheme (mailto:, vscode:, ...) is ignored. A single
+ *  letter before the colon is a drive letter, not a scheme.
+ *
+ *  Only Ctrl+click opens, as in VS Code and Windows Terminal, so a plain click
+ *  to focus the pane or start a selection never launches anything. */
+function openLink(event: MouseEvent, uri: string, cwd: string) {
+  if (!event.ctrlKey) return;
+  if (/^https?:\/\//i.test(uri)) {
+    void openUrl(uri).catch(() => {});
+    return;
+  }
+  if (/^[a-z][a-z0-9+.-]+:/i.test(uri) && !/^file:/i.test(uri)) return;
+  void invoke("file_link_open", { cwd, target: uri }).catch(() => {});
+}
+
 /** Copy the current selection to the clipboard; returns whether there was a
  *  selection to copy. */
 function copySelection(term: Terminal): boolean {
@@ -135,9 +166,25 @@ export function XtermPane({
         fontSize,
         scrollback: SCROLLBACK_ROWS,
         theme: THEME,
+        // OSC 8 hyperlinks. allowNonHttpProtocols is required for file links:
+        // without it xterm drops any URI that `new URL()` rejects or that is
+        // not http(s), which includes a bare relative path. openLink filters
+        // the schemes itself.
+        linkHandler: {
+          activate: (event, uri) => openLink(event, uri, info.cwd),
+          allowNonHttpProtocols: true,
+        },
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
+      term.loadAddon(new WebLinksAddon((event, uri) => openLink(event, uri, info.cwd)));
+      term.registerLinkProvider(
+        filePathLinks(
+          term,
+          (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
+          (event, text) => openLink(event, text, info.cwd),
+        ),
+      );
       term.open(host);
       try {
         term.loadAddon(new WebglAddon());

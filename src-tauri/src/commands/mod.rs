@@ -10,6 +10,7 @@
 pub mod clipboard;
 pub mod dev;
 pub mod dismiss_ended;
+pub mod file_link;
 pub mod focus_window;
 pub mod get_sessions;
 pub mod get_usage;

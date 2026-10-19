@@ -207,6 +207,13 @@ impl TermManager {
             .map_err(|e| format!("Couldn't open a pseudo-terminal: {e}"))?;
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(&cwd);
+        // Tell Claude Code (and anything else using the supports-hyperlinks
+        // check) that this terminal renders OSC 8 hyperlinks. Without it, a dock
+        // launched from Explorer has no TERM_PROGRAM or WT_SESSION, so Claude
+        // prints URLs as plain text. Its renderer then breaks a long URL across
+        // rows with real line breaks, and only the first row is clickable. An
+        // OSC 8 link carries the whole URL however it wraps. XtermPane opens it.
+        cmd.env("FORCE_HYPERLINK", "1");
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -765,7 +772,7 @@ pub(crate) fn detect_shell() -> String {
     }
 }
 
-fn find_in_path(path_var: &str, exe: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(path_var: &str, exe: &str) -> Option<PathBuf> {
     path_var
         .split(';')
         .filter(|p| !p.trim().is_empty())
