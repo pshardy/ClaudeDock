@@ -1,10 +1,13 @@
 // Pure viewport-placement math: where the terminal window goes when shown.
 //
 // The viewport snaps flush against the panel on whichever side of the panel's
-// monitor has more room, height-matched to the panel, clamped into the work
-// area. All inputs and outputs are *physical* pixels (what `outer_position` /
-// `outer_size` / `GetMonitorInfoW` report), so per-monitor DPI needs no
-// conversion here. Recomputed on every show — the panel may have moved.
+// monitor has more room, with the same top and height as the panel. All
+// inputs and outputs are *physical* pixels, so per-monitor DPI needs no
+// conversion here. Rects are the *visible* bounds (DWM extended frame
+// bounds), not the outer rects: the outer rects include an invisible resize
+// border, so aligning outer rects leaves the visible edges misaligned.
+// `to_window_coords` converts the result back to what Tauri's setters take.
+// Recomputed on every show, because the panel may have moved.
 
 /// A window rectangle in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +29,10 @@ const MIN_W: i32 = 360;
 /// windows. Side choice: whichever side of the panel has more free width gets
 /// the viewport; the width is clamped to that side's space (floored at
 /// `MIN_W`, which may overlap the panel on a very narrow monitor — usable beats
-/// strictly-tiled). Vertically the viewport matches the panel, clamped into
-/// the work area.
+/// strictly-tiled). Vertically the viewport copies the panel's top and height
+/// exactly, without a work-area clamp. The user asked for the two windows to
+/// line up, and a work-area clamp would break that whenever the panel itself
+/// reaches past the work area.
 pub fn place_viewport(panel: Rect, work: Rect, desired_w: i32, gap: i32) -> Rect {
     let space_left = (panel.x - work.x - gap).max(0);
     let space_right = ((work.x + work.w) - (panel.x + panel.w) - gap).max(0);
@@ -48,10 +53,22 @@ pub fn place_viewport(panel: Rect, work: Rect, desired_w: i32, gap: i32) -> Rect
     // Clamp horizontally into the work area (covers the MIN_W-overflow case).
     let x = x.max(work.x).min(work.x + work.w - w);
 
-    let h = panel.h.min(work.h);
-    let y = panel.y.max(work.y).min(work.y + work.h - h);
+    Rect { x, y: panel.y, w, h: panel.h }
+}
 
-    Rect { x, y, w, h }
+/// Converts `target`, a visible rect, into the `(x, y, inner_w, inner_h)` that
+/// `set_position` (outer position) and `set_size` (inner size) take.
+///
+/// The frame offsets come from the window's current `visible`, `outer` and
+/// `inner` geometry. They depend only on the window style and the monitor
+/// DPI, so they stay the same after the move unless the window changes
+/// monitors. In that case the next show corrects the few-pixel error.
+pub fn to_window_coords(target: Rect, visible: Rect, outer: Rect, inner: (i32, i32)) -> (i32, i32, i32, i32) {
+    let x = target.x - (visible.x - outer.x);
+    let y = target.y - (visible.y - outer.y);
+    let inner_w = target.w - (visible.w - inner.0);
+    let inner_h = target.h - (visible.h - inner.1);
+    (x, y, inner_w, inner_h)
 }
 
 #[cfg(test)]
@@ -101,18 +118,29 @@ mod tests {
     }
 
     #[test]
-    fn vertical_clamps_keep_the_viewport_inside_the_work_area() {
-        // Panel hanging off the bottom: viewport y pulls up to fit.
-        let panel = Rect { x: 2160, y: 1200, w: 380, h: 540 };
+    fn top_and_height_match_the_panel_even_past_the_work_area() {
+        // Panel 2 px below the work area's bottom edge, as a panel snapped to
+        // the taskbar measures at 150% scaling.
+        let panel = Rect { x: 2160, y: 860, w: 380, h: 542 };
         let r = place_viewport(panel, WORK, 720, 8);
-        assert_eq!(r.h, 540);
-        assert_eq!(r.y, 1400 - 540);
+        assert_eq!((r.y, r.h), (860, 542));
 
-        // Panel taller than the work area: height clamps to it.
+        // Panel taller than the work area.
         let tall = Rect { x: 2160, y: -50, w: 380, h: 2000 };
         let r = place_viewport(tall, WORK, 720, 8);
-        assert_eq!(r.h, 1400);
-        assert_eq!(r.y, 0);
+        assert_eq!((r.y, r.h), (-50, 2000));
+    }
+
+    #[test]
+    fn window_coords_add_back_the_frame_offsets() {
+        // Geometry measured on the terminal window at 150% scaling: no
+        // invisible border on top, 9 px on the left, right and bottom, and a
+        // 2 px visible border around the client area.
+        let visible = Rect { x: 573, y: 1032, w: 1822, h: 1060 };
+        let outer = Rect { x: 564, y: 1032, w: 1840, h: 1069 };
+        let inner = (1818, 1056);
+        let target = Rect { x: 100, y: 200, w: 800, h: 600 };
+        assert_eq!(to_window_coords(target, visible, outer, inner), (91, 200, 796, 596));
     }
 
     #[test]

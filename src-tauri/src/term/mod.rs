@@ -645,38 +645,46 @@ fn show_viewport<R: Runtime>(app: &AppHandle<R>, focus: bool) {
     };
     #[cfg(windows)]
     {
+        // Outer rect of a window, and its visible rect (DWM extended frame
+        // bounds), falling back to the outer rect if the DWM query fails.
+        fn rects<R: Runtime>(w: &tauri::WebviewWindow<R>) -> Option<(placement::Rect, placement::Rect)> {
+            let pos = w.outer_position().ok()?;
+            let size = w.outer_size().ok()?;
+            let outer = placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 };
+            let hwnd = w.hwnd().ok()?.0 as isize;
+            let visible = crate::win::monitor::visible_bounds_of(hwnd)
+                .map(|(x, y, w, h)| placement::Rect { x, y, w, h })
+                .unwrap_or(outer);
+            Some((outer, visible))
+        }
         let placed = (|| {
-            let pos = panel.outer_position().ok()?;
-            let size = panel.outer_size().ok()?;
+            let (_, panel_vis) = rects(&panel)?;
+            let (vp_outer, vp_vis) = rects(&vp)?;
+            let inner = vp.inner_size().ok()?;
+            let inner = (inner.width as i32, inner.height as i32);
             let hwnd = panel.hwnd().ok()?.0 as isize;
             let (wx, wy, ww, wh) = crate::win::monitor::work_area_of(hwnd)?;
             // Keep the user's last viewport width (the window-state plugin
-            // persists it); only the position is always recomputed. Read the
-            // INNER size to match `set_size` below, which writes the inner
-            // (client) size: measuring with `outer_size` and writing it back
-            // through `set_size` re-applies the window frame each select on a
-            // resizable window, so the viewport crept wider every switch. The
-            // skip-when-unchanged guard below also stops any redundant resize.
-            let cur = vp.inner_size().ok();
-            let desired_w = cur.map(|s| s.width as i32).unwrap_or(720);
-            let rect = placement::place_viewport(
-                placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 },
+            // persists it); only the position is always recomputed. All
+            // placement math runs on visible rects, and `to_window_coords`
+            // adds the frame back. Mixing outer and inner sizes made the
+            // viewport creep wider on every switch and stand 13 px taller
+            // than the panel.
+            let target = placement::place_viewport(
+                panel_vis,
                 placement::Rect { x: wx, y: wy, w: ww, h: wh },
-                desired_w,
+                vp_vis.w,
                 GAP,
             );
-            Some((rect, cur))
+            Some((placement::to_window_coords(target, vp_vis, vp_outer, inner), inner))
         })();
-        if let Some((r, cur)) = placed {
-            let _ = vp.set_position(tauri::PhysicalPosition::new(r.x, r.y));
+        if let Some(((x, y, w, h), cur)) = placed {
+            let _ = vp.set_position(tauri::PhysicalPosition::new(x, y));
             // Only resize when the size actually changes — a redundant set_size
             // fires a resize event → xterm fit() → term_resize reflow for no
             // reason on a plain switch.
-            let unchanged = cur
-                .map(|s| s.width == r.w as u32 && s.height == r.h as u32)
-                .unwrap_or(false);
-            if !unchanged {
-                let _ = vp.set_size(tauri::PhysicalSize::new(r.w as u32, r.h as u32));
+            if (w, h) != cur {
+                let _ = vp.set_size(tauri::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
             }
         }
     }
