@@ -3,7 +3,7 @@
 // write/resize/attach. All real work (PTY lifecycle, placement, emits) lives
 // in the term module; commands just express the intent.
 
-use crate::term::{ShellPids, TermInfo, TermManager, TerminalsPayload};
+use crate::term::{ShellPids, Startup, TermInfo, TermManager, TerminalsPayload};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
@@ -23,13 +23,12 @@ pub fn term_create(
     // The caller may force it (e.g. a resume always runs claude); otherwise the
     // user's "auto-run claude in new terminals" setting decides.
     let run_claude = run_claude.unwrap_or_else(|| crate::settings::read(&app).auto_run_claude);
-    mgr.create(
-        &app,
-        pids.inner(),
-        &cwd,
-        run_claude,
-        resume_session_id.as_deref(),
-    )
+    let startup = if run_claude {
+        Startup::Claude { resume: resume_session_id.as_deref() }
+    } else {
+        Startup::Shell
+    };
+    mgr.create(&app, pids.inner(), &cwd, startup, None, true)
 }
 
 #[tauri::command]
@@ -189,8 +188,12 @@ pub async fn term_drag_create(
     match outcome {
         crate::win::DropResult::Folder(path) => {
             crate::logging::log(&format!("TERM drag-create -> {path}"));
-            let run_claude = crate::settings::read(&app).auto_run_claude;
-            mgr.create(&app, pids.inner(), &path, run_claude, None)
+            let startup = if crate::settings::read(&app).auto_run_claude {
+                Startup::Claude { resume: None }
+            } else {
+                Startup::Shell
+            };
+            mgr.create(&app, pids.inner(), &path, startup, None, true)
                 .map(|_| ())
         }
         crate::win::DropResult::OurWindow => Ok(()),

@@ -10,16 +10,28 @@
 //
 // Security: default pipe DACL (creator + SYSTEM + Administrators). The helper
 // runs as the same user as the tray, so the same-user grant is sufficient for
-// v1. A tightened current-user-only DACL is a known follow-up.
+// v1. A tightened current-user-only DACL is a known follow-up. The control
+// requests below let a client open a shell that runs a command line, so this
+// grant is what limits who can do that. Other ordinary users only get read
+// access, and the pipe's default integrity label blocks writes from
+// low-integrity (sandboxed) processes. A client therefore gains nothing that
+// code running as the same user could not already do.
 //
-// Most events are fire-and-forget. The one exception is a `PermissionRequest`
-// for `ExitPlanMode`, which arrives with `expects_reply` set: the helper is
-// blocked, and whatever we write back becomes the hook's stdout. That request
-// gets two lines in return — an `ack` so the helper knows to keep waiting, then
-// a `verdict` once the user answers in the plan window. We must always send the
-// verdict; a request we accept and never answer leaves a Claude Code session
-// stuck until its own deadline expires.
+// The pipe carries three kinds of traffic:
+//
+// 1. Hook events, which are fire-and-forget: one line in, nothing back.
+// 2. Plan approval. A `PermissionRequest` for `ExitPlanMode` arrives with
+//    `expects_reply` set: the helper is blocked, and whatever we write back
+//    becomes the hook's stdout. That request gets two lines in return — an
+//    `ack` so the helper knows to keep waiting, then a `verdict` once the user
+//    answers in the plan window. We must always send the verdict; a request we
+//    accept and never answer leaves a Claude Code session stuck until its own
+//    deadline expires.
+// 3. Control requests: a JSON object with an `op` key, such as `term_open`.
+//    Each gets exactly one reply line (see `ipc::control` and
+//    docs/terminal-api.md). A client may send several on one connection.
 
+use crate::ipc::control;
 use crate::ipc::event_schema::{HookEvent, Reply};
 use crate::ipc::process_event_line;
 use crate::logging;
@@ -105,6 +117,16 @@ async fn handle_client<R: Runtime>(
             Ok(_) => {
                 let trimmed = line.trim().to_string();
                 if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(request) = control::parse_line(&trimmed) {
+                    let reply = control::handle(app, request).await;
+                    if let Err(e) = write_reply(reader.get_mut(), &reply).await {
+                        // The client went away before reading its answer. The
+                        // request itself has already been carried out.
+                        logging::log(&format!("control reply write failed: {e}"));
+                        break;
+                    }
                     continue;
                 }
                 if let Some(req) = plan_request(app, &trimmed) {
@@ -247,7 +269,9 @@ async fn verdict_or_hangup(
     .await
 }
 
-async fn write_reply(pipe: &mut NamedPipeServer, reply: &Reply) -> std::io::Result<()> {
+/// Write one reply as a single JSON line: a plan `Reply` or a control
+/// `control::Reply`.
+async fn write_reply<T: serde::Serialize>(pipe: &mut NamedPipeServer, reply: &T) -> std::io::Result<()> {
     let mut line = serde_json::to_string(reply)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');

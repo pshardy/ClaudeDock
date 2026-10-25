@@ -7,7 +7,9 @@
 // both — focus is just showing our own window, and the spawned `claude` is a
 // plain CLI session the watcher detects through its best channels (the session
 // file's `status` plus hooks). ClaudeDock itself makes no AI calls here: it
-// types `claude\r` into the user's own shell on an explicit user action.
+// types `claude\r` into the user's own shell on an explicit user action, or
+// types the line an external caller sent through the control API
+// (`ipc::control`, documented in docs/terminal-api.md).
 //
 // Shape: `TermManager` (managed state) owns every live PTY. Per terminal:
 //   - a reader thread pumps PTY output into a bounded replay ring and, when the
@@ -30,9 +32,11 @@
 // `term_list` seeds the same shape. Selection lives here in Rust so it
 // survives webview reloads.
 
+pub mod dsr;
 pub mod placement;
 
 use crate::logging;
+use dsr::DsrScanner;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -144,21 +148,45 @@ impl RingBuf {
 
 /// Reader-thread ↔ attach shared state. Lock order: leaf (never taken while
 /// holding `TermState`... except via the `io.clone()` handle *after* releasing).
+/// The reader may take the terminal's `SharedWriter` while holding this lock;
+/// nothing takes the two in the reverse order.
 struct TermIo {
     ring: RingBuf,
     /// Live output channel into the viewport webview, if attached. Nulled on
     /// the first failed send (webview reloaded) — replay restores on re-attach.
     channel: Option<Channel<InvokeResponseBody>>,
+    /// Finds cursor-position queries while no channel is attached, so the
+    /// reader can answer them itself (see `dsr`). Reset on attach, because
+    /// from then on xterm.js answers.
+    dsr: DsrScanner,
 }
+
+/// The PTY's single input handle (`take_writer` is once-only), shared by
+/// keystroke writes and the reader thread's cursor-query answers. `close`
+/// takes the writer out (`None`) before anything else, so ConPTY can flush and
+/// tear down even while the reader still holds a clone of the `Arc`.
+type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 
 struct Term {
     info: TermInfo,
     master: Box<dyn MasterPty + Send>,
-    /// The PTY's single input handle (`take_writer` is once-only). Dropped
-    /// FIRST at close so ConPTY can flush and tear down.
-    writer: Box<dyn Write + Send>,
+    writer: SharedWriter,
     killer: Box<dyn ChildKiller + Send + Sync>,
     io: Arc<Mutex<TermIo>>,
+}
+
+/// What a new terminal types into its shell once the shell is up. The line is
+/// typed rather than passed as the shell's own command, so the shell outlives
+/// whatever runs and the row stays usable afterwards.
+pub enum Startup<'a> {
+    /// A bare shell. Nothing is typed.
+    Shell,
+    /// `claude`, or `claude --resume <id>` when `resume` names a conversation
+    /// that still exists on disk (see `create`).
+    Claude { resume: Option<&'a str> },
+    /// One line supplied by an external caller through the control API. It must
+    /// pass `check_command_line`; `create` rejects it otherwise.
+    Command(&'a str),
 }
 
 struct TermState {
@@ -185,28 +213,37 @@ impl TermManager {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Spawn a shell in `cwd` (optionally auto-running `claude`) and register
+    /// Spawn a shell in `cwd`, type the `startup` line into it, and register
     /// it. The PTY spawn happens before any lock is taken.
     ///
-    /// `resume` (when `Some`) auto-runs `claude --resume <id>` instead of bare
-    /// `claude` — used to reopen a recently-ended dock session in its original
-    /// folder. Ignored unless `run_claude` is set.
+    /// `title` replaces the default folder-name title verbatim, with no " (2)"
+    /// suffix (the same rule as `rename`). `select` shows and focuses the new
+    /// terminal, which is what every panel gesture wants; the control API can
+    /// pass false to add the row without changing the selection.
     pub fn create<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         pids: &ShellPids,
         cwd: &str,
-        run_claude: bool,
-        resume: Option<&str>,
+        startup: Startup<'_>,
+        title: Option<&str>,
+        select: bool,
     ) -> Result<TermInfo, String> {
         let cwd = normalize_cwd(cwd)?;
+        if let Startup::Command(line) = startup {
+            check_command_line(line)?;
+        }
         let shell = detect_shell();
+        // Minted before the spawn so the shell can carry its own id.
+        let ts = chrono::Utc::now().timestamp_millis();
+        let id = next_id(ts);
 
         let pair = native_pty_system()
             .openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| format!("Couldn't open a pseudo-terminal: {e}"))?;
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(&cwd);
+        clear_parent_session_env(&mut cmd);
         // Tell Claude Code (and anything else using the supports-hyperlinks
         // check) that this terminal renders OSC 8 hyperlinks. Without it, a dock
         // launched from Explorer has no TERM_PROGRAM or WT_SESSION, so Claude
@@ -214,6 +251,15 @@ impl TermManager {
         // rows with real line breaks, and only the first row is clickable. An
         // OSC 8 link carries the whole URL however it wraps. XtermPane opens it.
         cmd.env("FORCE_HYPERLINK", "1");
+        // The control API's handle for this terminal, so a script or session
+        // running inside it can close or report its own terminal. Documented
+        // in docs/terminal-api.md.
+        cmd.env("CLAUDE_DOCK_TERMINAL_ID", &id);
+        // The control CLI's full path, so scripts inside a dock terminal can
+        // find it without PATH. Only set when the exe really sits beside ours.
+        if let Some(ctl) = ctl_path() {
+            cmd.env("CLAUDE_DOCK_CTL", ctl);
+        }
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -234,29 +280,15 @@ impl TermManager {
             .master
             .take_writer()
             .map_err(|e| format!("Couldn't write to the terminal: {e}"))?;
-        // Resume only when the id is well-formed AND its conversation still
-        // exists on disk. The id is typed verbatim into a live shell, so the
-        // char guard (Claude's session_ids are UUIDs) closes off injection; the
-        // transcript check means a cleaned-up conversation degrades to a fresh
-        // `claude` instead of a `--resume` that errors in the shell.
-        let resume = resume.filter(|&id| {
-            !id.is_empty()
-                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && resume_transcript_exists(app, &cwd, id)
-        });
-        if run_claude {
-            let line = match resume {
-                Some(id) => format!("claude --resume {id}\r"),
-                None => "claude\r".to_string(),
-            };
+        let line = startup_line(app, &cwd, &startup);
+        if let Some(line) = &line {
             // The console input buffer holds the line until the shell reads it,
             // so writing immediately after spawn is race-free.
-            let _ = writer.write_all(line.as_bytes());
+            let _ = writer.write_all(format!("{line}\r").as_bytes());
             let _ = writer.flush();
         }
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(writer)));
 
-        let ts = chrono::Utc::now().timestamp_millis();
-        let id = next_id(ts);
         let mut info = TermInfo {
             id: id.clone(),
             cwd: cwd.clone(),
@@ -266,12 +298,17 @@ impl TermManager {
             alive: true,
             exit_code: None,
         };
-        let io = Arc::new(Mutex::new(TermIo { ring: RingBuf::new(), channel: None }));
+        let io = Arc::new(Mutex::new(TermIo {
+            ring: RingBuf::new(),
+            channel: None,
+            dsr: DsrScanner::default(),
+        }));
 
         {
             let io = io.clone();
+            let writer = writer.clone();
             let id = id.clone();
-            std::thread::spawn(move || reader_loop(reader, io, id));
+            std::thread::spawn(move || reader_loop(reader, io, writer, id));
         }
         {
             // The waiter owns the child and blocks on wait() — instant, poll-free
@@ -288,9 +325,16 @@ impl TermManager {
         {
             let mut st = self.lock();
             // Same-folder terminals (the common quick-session pattern) get a
-            // " (2)" suffix so the list stays tellable apart.
-            let existing: Vec<String> = st.terms.values().map(|t| t.info.title.clone()).collect();
-            info.title = dedup_title(&existing, &info.title);
+            // " (2)" suffix so the list stays tellable apart. A caller-chosen
+            // title is kept exactly as given.
+            match title.map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => info.title = t.to_string(),
+                None => {
+                    let existing: Vec<String> =
+                        st.terms.values().map(|t| t.info.title.clone()).collect();
+                    info.title = dedup_title(&existing, &info.title);
+                }
+            }
             st.terms.insert(
                 id.clone(),
                 Term { info: info.clone(), master: pair.master, writer, killer, io },
@@ -299,16 +343,27 @@ impl TermManager {
         }
         pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
 
+        // A caller's command can carry a secret (an env value set inline), so
+        // only its length reaches debug.log. The dock's own lines are logged.
+        let logged_line = match (&startup, &line) {
+            (_, None) => "-".to_string(),
+            (Startup::Command(_), Some(l)) => format!("<command, {} chars>", l.chars().count()),
+            (_, Some(l)) => l.clone(),
+        };
         logging::log(&format!(
-            "TERM create id={id} shell={shell} pid={shell_pid} claude={run_claude} \
-             resume={} cwd={cwd}",
-            resume.unwrap_or("-")
+            "TERM create id={id} shell={shell} pid={shell_pid} select={select} \
+             line={logged_line} cwd={cwd}"
         ));
-        // A fresh terminal is what the user wants to look at: select it, which
-        // shows + focuses the viewport beside the panel (and emits the update
-        // for both webviews — no separate emit needed). Can't fail right after
-        // the insert above, but a failure would only mean "created, not shown".
-        let _ = self.select(app, Some(id));
+        if select {
+            // A fresh terminal is what the user wants to look at: select it,
+            // which shows + focuses the viewport beside the panel (and emits the
+            // update for both webviews — no separate emit needed). Can't fail
+            // right after the insert above, but a failure would only mean
+            // "created, not shown".
+            let _ = self.select(app, Some(id));
+        } else {
+            self.emit(app);
+        }
         Ok(info)
     }
 
@@ -337,9 +392,11 @@ impl TermManager {
 
         // Teardown order matters: writer first (lets ConPTY flush), then the
         // master (closes the pseudoconsole → reader EOFs → console clients are
-        // terminated), then a best-effort kill for stragglers.
+        // terminated), then a best-effort kill for stragglers. The writer is
+        // taken out of its slot rather than dropped with the `Arc`, because the
+        // reader thread holds a clone of that `Arc` until EOF.
         let Term { writer, master, mut killer, .. } = term;
-        drop(writer);
+        drop(writer.lock().unwrap_or_else(|p| p.into_inner()).take());
         drop(master);
         let _ = killer.kill();
 
@@ -415,14 +472,17 @@ impl TermManager {
     /// Keystrokes from xterm.js, verbatim. Never translate `\r` → `\r\n`:
     /// ConPTY cooks input itself and a doubled newline double-executes.
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
-        let mut st = self.lock();
+        let st = self.lock();
         let t = st
             .terms
-            .get_mut(id)
+            .get(id)
             .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-        t.writer
-            .write_all(data.as_bytes())
-            .and_then(|()| t.writer.flush())
+        let mut slot = t.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let w = slot
+            .as_mut()
+            .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+        w.write_all(data.as_bytes())
+            .and_then(|()| w.flush())
             .map_err(|e| format!("Terminal write failed: {e}"))
     }
 
@@ -454,6 +514,9 @@ impl TermManager {
             let _ = channel.send(InvokeResponseBody::Raw(snap));
         }
         g.channel = Some(channel);
+        // xterm.js answers cursor queries from here on. A partial query carried
+        // from before the attach must not be completed and answered again.
+        g.dsr.reset();
         Ok(())
     }
 
@@ -697,14 +760,37 @@ fn show_viewport<R: Runtime>(app: &AppHandle<R>, focus: bool) {
 /// Pump PTY output into the ring + the attached channel until EOF. A failed
 /// channel send means the viewport webview went away (reload) — null it and
 /// let the next attach replay from the ring.
-fn reader_loop(mut reader: Box<dyn Read + Send>, io: Arc<Mutex<TermIo>>, id: String) {
+///
+/// While no channel is attached, the reader stands in for xterm.js and answers
+/// cursor-position queries itself (see `dsr`). The viewport builds a pane's
+/// xterm only when that terminal is first selected, so a terminal created
+/// without selection, or selected and then replaced before the viewport
+/// rendered it, would otherwise never boot its shell.
+fn reader_loop(
+    mut reader: Box<dyn Read + Send>,
+    io: Arc<Mutex<TermIo>>,
+    writer: SharedWriter,
+    id: String,
+) {
     let mut buf = vec![0u8; 64 * 1024];
+    let mut answered_once = false;
     loop {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let chunk = &buf[..n];
                 let mut g = io.lock().unwrap_or_else(|p| p.into_inner());
+                if g.channel.is_none() {
+                    let answered = answer_queries(&mut g.dsr, chunk, &writer);
+                    if answered > 0 && !answered_once {
+                        // First one only — a TUI that re-queries would flood the log.
+                        logging::log(&format!("TERM dsr-answer id={id}"));
+                        answered_once = true;
+                    }
+                    let stored = if answered > 0 { dsr::strip_queries(chunk) } else { chunk.to_vec() };
+                    g.ring.append(&stored);
+                    continue;
+                }
                 g.ring.append(chunk);
                 if let Some(ch) = &g.channel {
                     if ch.send(InvokeResponseBody::Raw(chunk.to_vec())).is_err() {
@@ -715,6 +801,24 @@ fn reader_loop(mut reader: Box<dyn Read + Send>, io: Arc<Mutex<TermIo>>, id: Str
         }
     }
     logging::log(&format!("TERM reader-eof id={id}"));
+}
+
+/// Answer every cursor-position query in `chunk` with `dsr::DSR_ANSWER`, and
+/// return how many were answered. A closed terminal (writer already taken)
+/// answers nothing.
+fn answer_queries(scanner: &mut DsrScanner, chunk: &[u8], writer: &SharedWriter) -> usize {
+    let queries = scanner.scan(chunk);
+    if queries == 0 {
+        return 0;
+    }
+    let mut slot = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(w) = slot.as_mut() else {
+        return 0;
+    };
+    for _ in 0..queries {
+        let _ = w.write_all(dsr::DSR_ANSWER).and_then(|()| w.flush());
+    }
+    queries
 }
 
 /// Waiter-thread callback: mark the terminal dead (keeping its scrollback) and
@@ -749,6 +853,61 @@ fn on_child_exit<R: Runtime>(
     }
 }
 
+/// The line `create` types into a fresh shell, without the trailing `\r`, or
+/// `None` for a bare shell.
+///
+/// A resume id is used only when it is well-formed AND its conversation still
+/// exists on disk. The id is typed verbatim into a live shell, so the char guard
+/// (Claude's session_ids are UUIDs) closes off injection; the transcript check
+/// means a cleaned-up conversation degrades to a fresh `claude` instead of a
+/// `--resume` that errors in the shell.
+fn startup_line<R: Runtime>(app: &AppHandle<R>, cwd: &str, startup: &Startup<'_>) -> Option<String> {
+    match startup {
+        Startup::Shell => None,
+        Startup::Claude { resume } => {
+            let resume = resume.filter(|&id| {
+                !id.is_empty()
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    && resume_transcript_exists(app, cwd, id)
+            });
+            Some(match resume {
+                Some(id) => format!("claude --resume {id}"),
+                None => "claude".to_string(),
+            })
+        }
+        Startup::Command(line) => {
+            let line = line.trim();
+            (!line.is_empty()).then(|| line.to_string())
+        }
+    }
+}
+
+/// Whether `line` is safe to type into a shell as one command. It must hold no
+/// control character: CR or LF would run part of it early, ESC would start an
+/// escape sequence, and the PowerShell line editor (PSReadLine) treats tab as
+/// completion. Returns the reason on failure; the control API reports it as
+/// `invalid_request`.
+pub(crate) fn check_command_line(line: &str) -> Result<(), String> {
+    match line.chars().find(|c| c.is_control()) {
+        Some(c) => Err(format!(
+            "The command must be a single line with no control characters (found U+{:04X}).",
+            c as u32
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Filename of the control-API command-line client, built beside the app exe.
+pub(crate) const CTL_EXE: &str = "claude-dock-ctl.exe";
+
+/// Full path of `claude-dock-ctl.exe` if it sits beside the running app exe —
+/// `target/debug/` in dev, the install directory once bundled.
+fn ctl_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let ctl = exe.parent()?.join(CTL_EXE);
+    ctl.is_file().then_some(ctl)
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_id(ts: i64) -> String {
@@ -777,6 +936,37 @@ pub(crate) fn detect_shell() -> String {
         "pwsh.exe".to_string()
     } else {
         "powershell.exe".to_string()
+    }
+}
+
+/// Variables Claude Code sets for one running session, which every process that
+/// session starts inherits. ClaudeDock inherits them too when it is itself
+/// started from inside a Claude session, for example by running `dev.bat` or
+/// `build-and-run.bat` from one. A `claude` started in a dock shell would then
+/// take itself for that session's child: `CLAUDE_CODE_CHILD_SESSION` turns its
+/// transcript saving off, so it writes no session file and the watcher never
+/// sees it. The messaging pair would also hand every dock shell the parent's
+/// private pipe and token. User configuration such as `CLAUDE_CONFIG_DIR` or a
+/// provider setting is not listed, so it still reaches the shell.
+const PARENT_SESSION_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_PID",
+    "AI_AGENT",
+];
+
+/// Remove `PARENT_SESSION_VARS` from a shell's environment before it spawns,
+/// so a `claude` started in it is an independent session. Shared with the
+/// hidden usage-refresh session (`crate::refresh`), which starts `claude` too.
+pub(crate) fn clear_parent_session_env(cmd: &mut CommandBuilder) {
+    for var in PARENT_SESSION_VARS {
+        cmd.env_remove(var);
     }
 }
 
@@ -836,7 +1026,7 @@ fn spawn_standalone_terminal(cwd: &str, resume: Option<&str>) -> Result<(), Stri
 /// separator (drive roots like `C:\` keep theirs), and it must exist. A *file*
 /// path resolves to its parent folder — so dropping a file from Explorer opens
 /// a terminal beside it. No `canonicalize` — its `\\?\` prefix confuses shells.
-fn normalize_cwd(cwd: &str) -> Result<String, String> {
+pub(crate) fn normalize_cwd(cwd: &str) -> Result<String, String> {
     let mut s = cwd.trim().replace('/', "\\");
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
@@ -993,6 +1183,72 @@ mod tests {
         assert!(find_in_path(&path_var, "other.exe").is_none());
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    // -- control-API command lines ---------------------------------------------
+
+    #[test]
+    fn check_command_line_rejects_control_characters() {
+        assert!(check_command_line(r".\start-agent.ps1 -Task 3 'quoted'").is_ok());
+        assert!(check_command_line("").is_ok());
+        for bad in ["a\rb", "a\nb", "a\tb", "a\x1b[2Jb", "a\u{7f}b"] {
+            assert!(check_command_line(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn clear_parent_session_env_keeps_user_configuration() {
+        let mut cmd = CommandBuilder::new("pwsh.exe");
+        cmd.env("CLAUDE_CODE_CHILD_SESSION", "1");
+        cmd.env("CLAUDE_CODE_MESSAGING_TOKEN", "secret");
+        cmd.env("CLAUDECODE", "1");
+        cmd.env("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome");
+        cmd.env("CLAUDE_CODE_USE_BEDROCK", "1");
+        clear_parent_session_env(&mut cmd);
+        assert!(cmd.get_env("CLAUDE_CODE_CHILD_SESSION").is_none());
+        assert!(cmd.get_env("CLAUDE_CODE_MESSAGING_TOKEN").is_none());
+        assert!(cmd.get_env("CLAUDECODE").is_none());
+        assert!(cmd.get_env("CLAUDE_CONFIG_DIR").is_some());
+        assert!(cmd.get_env("CLAUDE_CODE_USE_BEDROCK").is_some());
+    }
+
+    // -- headless cursor-query answers ------------------------------------------
+
+    /// A `Write` that records everything written, readable after the writer
+    /// has been moved into a `SharedWriter`.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Recorder {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn answer_queries_replies_once_per_query_even_when_split() {
+        let rec = Recorder::default();
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(Box::new(rec.clone()))));
+        let mut scanner = DsrScanner::default();
+        assert_eq!(answer_queries(&mut scanner, b"PowerShell \x1b[6n", &writer), 1);
+        assert_eq!(answer_queries(&mut scanner, b"\x1b[", &writer), 0);
+        assert_eq!(answer_queries(&mut scanner, b"6n", &writer), 1);
+        assert_eq!(answer_queries(&mut scanner, b"prompt> ", &writer), 0);
+        assert_eq!(*rec.0.lock().unwrap(), [dsr::DSR_ANSWER, dsr::DSR_ANSWER].concat());
+    }
+
+    #[test]
+    fn answer_queries_writes_nothing_after_close_took_the_writer() {
+        let rec = Recorder::default();
+        let writer: SharedWriter = Arc::new(Mutex::new(Some(Box::new(rec.clone()))));
+        drop(writer.lock().unwrap().take());
+        let mut scanner = DsrScanner::default();
+        assert_eq!(answer_queries(&mut scanner, b"\x1b[6n", &writer), 0);
+        assert!(rec.0.lock().unwrap().is_empty());
     }
 
     #[test]

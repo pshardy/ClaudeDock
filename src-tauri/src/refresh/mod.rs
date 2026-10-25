@@ -65,6 +65,7 @@
 // `plan`).
 
 use crate::logging;
+use crate::term::dsr::{DsrScanner, DSR_ANSWER};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -435,6 +436,9 @@ impl RefreshManager {
             .map_err(|e| format!("Couldn't open a pseudo-terminal: {e}"))?;
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(cwd);
+        // Inherited child-session markers would make the hidden claude take
+        // itself for the parent session's child (see the helper's comment).
+        crate::term::clear_parent_session_env(&mut cmd);
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -727,7 +731,7 @@ fn drain(
                 if queries > 0 {
                     let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
                     for _ in 0..queries {
-                        let _ = w.write_all(b"\x1b[1;1R").and_then(|()| w.flush());
+                        let _ = w.write_all(DSR_ANSWER).and_then(|()| w.flush());
                     }
                     if !answered_once {
                         // First one only — a chatty TUI would flood the log.
@@ -755,33 +759,6 @@ fn drain(
         }
     }
     logging::log(&format!("REFRESH drain-eof session={uuid}"));
-}
-
-/// Finds `ESC[6n` (Device Status Report — "where is the cursor?") in a byte
-/// stream, robust to the sequence landing split across reads: the last few
-/// bytes of each chunk are carried into the next scan. Kept pure for tests.
-#[derive(Default)]
-struct DsrScanner {
-    carry: Vec<u8>,
-}
-
-const DSR_QUERY: &[u8] = b"\x1b[6n";
-
-impl DsrScanner {
-    /// How many complete queries this chunk (plus any carried prefix) contains.
-    fn scan(&mut self, chunk: &[u8]) -> usize {
-        self.carry.extend_from_slice(chunk);
-        let count = self
-            .carry
-            .windows(DSR_QUERY.len())
-            .filter(|w| *w == DSR_QUERY)
-            .count();
-        // Keep only what could be an incomplete query (a strict prefix); a kept
-        // suffix of a *completed* match can't re-match — it has no ESC.
-        let keep = self.carry.len().min(DSR_QUERY.len() - 1);
-        self.carry.drain(..self.carry.len() - keep);
-        count
-    }
 }
 
 /// Whether `s` (raw PTY bytes, ANSI escapes and all) contains claude's folder-
@@ -1043,24 +1020,6 @@ mod tests {
         assert!(confirmed_after(&reg, "ours", 400));
         // An unknown session never confirms.
         assert!(!confirmed_after(&reg, "someone-else", 0));
-    }
-
-    #[test]
-    fn dsr_scanner_finds_queries_even_split_across_reads() {
-        let mut s = DsrScanner::default();
-        // Whole query in one chunk, embedded in other output.
-        assert_eq!(s.scan(b"boot noise \x1b[6n more"), 1);
-        // Split at every possible boundary — conhost's query is tiny and reads
-        // are arbitrary, so this WILL happen.
-        assert_eq!(s.scan(b"\x1b"), 0);
-        assert_eq!(s.scan(b"[6"), 0);
-        assert_eq!(s.scan(b"n"), 1);
-        // Two queries in one chunk.
-        assert_eq!(s.scan(b"\x1b[6n\x1b[6n"), 2);
-        // A counted query is never re-counted from the carried suffix.
-        assert_eq!(s.scan(b"tail with no query"), 0);
-        // The bare tokens without ESC never match.
-        assert_eq!(s.scan(b"[6n [6n 6n"), 0);
     }
 
     #[test]
