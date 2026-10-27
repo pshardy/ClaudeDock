@@ -18,14 +18,21 @@ use tauri_plugin_autostart::ManagerExt;
 
 /// The persisted + broadcast settings. `camelCase` on the wire to match the
 /// frontend's invoke convention (and so the TS `AppSettings` type maps 1:1).
+///
+/// `serde(default)` fills a field missing from `settings.json` with its value
+/// from `Default`. Without it, a file written before a field existed fails to
+/// parse, and `load` silently resets every setting to its default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// Hide SDK-hosted agent sessions (e.g. Rider's AI-Assistant ACP agent),
     /// which are headless and not terminals the user opened. Default on.
     pub hide_sdk_sessions: bool,
     /// Master switch for native "needs input" toasts.
     pub notifications_enabled: bool,
+    /// Suppress toasts while this PC hosts a Steam Remote Play stream, so they
+    /// do not appear on the streaming client's screen. Default on.
+    pub silence_while_streaming: bool,
     /// Dock window pinning: "always" | "smart" | "off" (see `win::topmost`).
     pub pin_mode: String,
     /// Embedded-terminal font size (px), shared by all panes.
@@ -57,6 +64,7 @@ impl Default for Settings {
         Settings {
             hide_sdk_sessions: true,
             notifications_enabled: true,
+            silence_while_streaming: true,
             pin_mode: "smart".to_string(),
             terminal_font_size: 14,
             auto_run_claude: true,
@@ -76,6 +84,7 @@ impl Default for Settings {
 pub struct SettingsPatch {
     pub hide_sdk_sessions: Option<bool>,
     pub notifications_enabled: Option<bool>,
+    pub silence_while_streaming: Option<bool>,
     pub pin_mode: Option<String>,
     pub terminal_font_size: Option<u32>,
     pub auto_run_claude: Option<bool>,
@@ -155,6 +164,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.notifications_enabled {
         next.notifications_enabled = v;
+    }
+    if let Some(v) = patch.silence_while_streaming {
+        next.silence_while_streaming = v;
     }
     if let Some(v) = patch.pin_mode {
         next.pin_mode = v;

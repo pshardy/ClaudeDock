@@ -15,6 +15,9 @@
 // is IDE-agnostic and simply finds no host if the chain doesn't reach a known
 // IDE — those sessions degrade to discovery-only, never a wrong window.
 
+// Default playback device probe behind the "silence while streaming" gate.
+#[cfg(windows)]
+mod audio;
 // Clipboard image probe behind the terminal's Ctrl+V.
 #[cfg(windows)]
 mod clipboard;
@@ -129,6 +132,19 @@ pub fn is_foreground(hwnd: isize) -> bool {
 
 #[cfg(not(windows))]
 pub fn is_foreground(_hwnd: isize) -> bool {
+    false
+}
+
+/// True iff this PC is hosting a Steam Remote Play stream, detected from the
+/// default playback device (see `audio.rs`). Used to suppress notifications
+/// that would otherwise appear in the stream. Always false off-Windows.
+#[cfg(windows)]
+pub fn is_steam_streaming() -> bool {
+    audio::is_steam_streaming()
+}
+
+#[cfg(not(windows))]
+pub fn is_steam_streaming() -> bool {
     false
 }
 

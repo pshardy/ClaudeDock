@@ -1,5 +1,7 @@
 // Decide whether a "waiting" transition should raise a native toast, and raise
-// it. Three suppression gates, all logged:
+// it. Before the per-session gates, two global ones: notifications disabled in
+// Settings, and this PC hosting a Steam Remote Play stream (a toast would show
+// up on the streaming client's screen). Then three suppression gates, all logged:
 //   0. muted      — the user muted notifications for this session.
 //   1. foreground — the hosting IDE window is already the active window, or
 //                   (dock-hosted) its terminal is selected in the foregrounded
@@ -54,6 +56,14 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         logging::log(&format!(
             "SUPPRESS notify session={sid} reason=notifications-disabled"
         ));
+        return;
+    }
+    // Gate -1a: a Steam Remote Play stream is active → the toast would appear on
+    // the TV or phone the user is streaming to. Checked per toast rather than
+    // polled, so toasts resume as soon as the stream ends. Runs before the
+    // episode gate, so a suppressed toast does not count as this turn's toast.
+    if cfg.silence_while_streaming && win::is_steam_streaming() {
+        logging::log(&format!("SUPPRESS notify session={sid} reason=steam-streaming"));
         return;
     }
     // Gate -1b: the session is hidden from the panel (SDK/agent sessions, when

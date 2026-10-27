@@ -224,6 +224,16 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ notificationsEnabled: v })}
             />
           </Row>
+          <Row
+            title="Silence while streaming"
+            description="No toasts while this PC hosts a Steam Remote Play stream, so they don't appear on the TV."
+          >
+            <Toggle
+              label="Silence while streaming"
+              checked={s.silenceWhileStreaming}
+              onChange={(v) => void updateSettings({ silenceWhileStreaming: v })}
+            />
+          </Row>
         </Section>
 
         <Section title="Window">

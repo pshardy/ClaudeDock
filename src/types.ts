@@ -156,6 +156,8 @@ export interface AppSettings {
   hideSdkSessions: boolean;
   /** Master switch for native "needs input" toasts. */
   notificationsEnabled: boolean;
+  /** Suppress toasts while this PC hosts a Steam Remote Play stream. */
+  silenceWhileStreaming: boolean;
   /** Dock window pinning. */
   pinMode: "always" | "smart" | "off";
   /** Embedded-terminal font size (px). */

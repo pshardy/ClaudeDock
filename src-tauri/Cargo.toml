@@ -86,5 +86,13 @@ windows = { version = "0.61", features = [
     # terminal's Ctrl+V can tell an image from text without copying the bitmap
     # out. CF_DIB/CF_BITMAP come from Win32_System_Ole, already enabled above.
     "Win32_System_DataExchange",
+    # Silence-while-streaming (win::audio): read the default playback device's
+    # friendly name. Media_Audio for IMMDeviceEnumerator, PropertiesSystem for
+    # IPropertyStore, FunctionDiscovery for PKEY_Device_FriendlyName, and
+    # StructuredStorage for the PROPVARIANT it returns.
+    "Win32_Media_Audio",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_System_Com_StructuredStorage",
 ] }
 
