@@ -541,14 +541,43 @@ struct Candidate {
 /// days — the bug this confirmation gate exists to fix.
 const RESET_CONFIRMATIONS: u32 = 2;
 
-/// The held usage value plus the per-window pending-transition candidates. Owned
-/// by the actor: `state` is what the panel sees; the candidates are the in-flight
-/// reset-confirmation machinery (see `merge_window`).
+/// Consecutive reports that must omit a held window before the actor drops it.
+///
+/// Claude Code puts a window in `rate_limits` only while the API reports it and
+/// its `resets_at` has not passed. It replaces its readings wholesale on every API
+/// response, so an account that has a window carries it in every fresh report.
+/// Some accounts have no 5-hour window at all (for example the Ultra plan), and
+/// an account can lose it while the dock runs. Every report then omits it, and
+/// without this rule the last reading stayed on screen until the app restarted.
+///
+/// One omission is not proof, because a session whose own reading has expired
+/// also omits the window. That happens when it renders its status line again
+/// after more than 5 hours idle, before its next API response. Such a session
+/// sends one or two reports, and three consecutive omissions rule it out. If it
+/// does clear the window by mistake, the next report that carries the window
+/// restores it, so the cost is a brief gap in the row and not a wrong number.
+/// A held window whose `resets_at` has already passed is dropped on the first
+/// omission instead, because it describes a window that is over.
+const ABSENT_CONFIRMATIONS: u32 = 3;
+
+/// Per-window reconcile state that carries between reports: the pending drop
+/// candidate (see `merge_window`) and the count of consecutive reports that
+/// omitted the window (see `ABSENT_CONFIRMATIONS`).
+#[derive(Debug, Clone, Default)]
+struct WindowTrack {
+    cand: Option<Candidate>,
+    absent: u32,
+}
+
+/// The held usage value plus the per-window reconcile state. Owned by the actor:
+/// `state` is what the panel sees; `five` and `seven` hold the in-flight
+/// reset-confirmation and omission counts (see `merge_window` and
+/// `track_window`).
 #[derive(Default)]
 struct UsageTracker {
     state: Option<UsageState>,
-    five_cand: Option<Candidate>,
-    seven_cand: Option<Candidate>,
+    five: WindowTrack,
+    seven: WindowTrack,
 }
 
 /// Two readings describe the same window when their reset boundaries match. When
@@ -613,8 +642,9 @@ fn merge_window(
     match (old, new) {
         (None, None) => (None, false, None),
         (None, Some(n)) => (Some(n.clone()), true, None),
-        // A report silent on this window says nothing new — keep the value and any
-        // pending candidate untouched.
+        // A report silent on this window keeps the value and any pending
+        // candidate. `track_window` handles this case before calling here, and it
+        // drops the window once enough reports omit it.
         (Some(o), None) => (Some(o.clone()), false, cand.cloned()),
         (Some(o), Some(n)) => {
             // 1. Scheduled rollover: boundary strictly forward → trust it at once.
@@ -649,25 +679,55 @@ fn merge_window(
     }
 }
 
+/// Reconcile one window like `merge_window`, and also drop a held window that
+/// reports keep omitting (see `ABSENT_CONFIRMATIONS`). `now_ms` is the report's
+/// epoch-ms timestamp, used to tell whether the held window has already reset.
+/// Returns the window to keep, whether this report changed it, and the state to
+/// carry into the next report. Dropping the window counts as a change, so the
+/// strip's "as of" time advances with it.
+fn track_window(
+    old: Option<&RateWindow>,
+    track: &WindowTrack,
+    new: Option<&RateWindow>,
+    now_ms: i64,
+) -> (Option<RateWindow>, bool, WindowTrack) {
+    if let (Some(o), None) = (old, new) {
+        let absent = track.absent + 1;
+        let expired = o.resets_at.is_some_and(|r| r.saturating_mul(1000) <= now_ms);
+        if expired || absent >= ABSENT_CONFIRMATIONS {
+            return (None, true, WindowTrack::default());
+        }
+        return (
+            Some(o.clone()),
+            false,
+            WindowTrack { cand: track.cand.clone(), absent },
+        );
+    }
+    let (kept, fresh, cand) = merge_window(old, track.cand.as_ref(), new);
+    (kept, fresh, WindowTrack { cand, absent: 0 })
+}
+
 /// Pure core of `apply_usage`: fold `new` onto the held `prev` and its per-window
-/// candidates, keeping/confirming each window via `merge_window`, and holding the
-/// prior "as of" when `new` adds nothing fresh. Returns the reconciled state and
-/// the candidates to carry into the next report.
+/// reconcile state, keeping, confirming or dropping each window via
+/// `track_window`, and holding the prior "as of" when `new` adds nothing fresh.
+/// Returns the reconciled state and the per-window state for the next report.
 fn reconcile_usage(
     prev: Option<&UsageState>,
-    five_cand: Option<&Candidate>,
-    seven_cand: Option<&Candidate>,
+    five: &WindowTrack,
+    seven: &WindowTrack,
     new: &UsageState,
-) -> (UsageState, Option<Candidate>, Option<Candidate>) {
-    let (five_hour, fresh_five, five_cand) = merge_window(
+) -> (UsageState, WindowTrack, WindowTrack) {
+    let (five_hour, fresh_five, five) = track_window(
         prev.and_then(|u| u.five_hour.as_ref()),
-        five_cand,
+        five,
         new.five_hour.as_ref(),
+        new.ts,
     );
-    let (seven_day, fresh_seven, seven_cand) = merge_window(
+    let (seven_day, fresh_seven, seven) = track_window(
         prev.and_then(|u| u.seven_day.as_ref()),
-        seven_cand,
+        seven,
         new.seven_day.as_ref(),
+        new.ts,
     );
     // A report counts as "adopted" when it contributed a reading to either
     // window (or is the first one). Only then do the timestamp and reporting
@@ -688,7 +748,7 @@ fn reconcile_usage(
             prev.and_then(|p| p.session_id.clone())
         },
     };
-    (state, five_cand, seven_cand)
+    (state, five, seven)
 }
 
 /// Fold in one usage report. Rather than overwrite (freshest *arrival* isn't the
@@ -704,12 +764,8 @@ fn apply_usage<R: Runtime>(
     new: UsageState,
     registry: &UsageRegistry,
 ) {
-    let (merged, five_cand, seven_cand) = reconcile_usage(
-        tracker.state.as_ref(),
-        tracker.five_cand.as_ref(),
-        tracker.seven_cand.as_ref(),
-        &new,
-    );
+    let (merged, five, seven) =
+        reconcile_usage(tracker.state.as_ref(), &tracker.five, &tracker.seven, &new);
     let changed = tracker
         .state
         .as_ref()
@@ -728,8 +784,8 @@ fn apply_usage<R: Runtime>(
         *emitted_ts = merged.ts;
     }
     tracker.state = Some(merged);
-    tracker.five_cand = five_cand;
-    tracker.seven_cand = seven_cand;
+    tracker.five = five;
+    tracker.seven = seven;
 }
 
 fn fmt_window(w: &Option<RateWindow>) -> String {
@@ -1540,6 +1596,11 @@ mod tests {
         }
     }
 
+    /// Per-window reconcile state with no candidate and no omissions yet.
+    fn untracked() -> WindowTrack {
+        WindowTrack::default()
+    }
+
     #[test]
     fn usage_same_readings_ignores_timestamp_and_reporter() {
         let a = usage(Some((23.5, Some(100))), Some((41.2, Some(200))), 1_000);
@@ -1565,7 +1626,7 @@ mod tests {
         // for the same window (same reset instant). The held value must not drop.
         let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
         let stale = usage(Some((50.0, Some(100))), Some((30.0, Some(200))), 5_000);
-        let (out, _, _) = reconcile_usage(Some(&held), None, None, &stale);
+        let (out, _, _) = reconcile_usage(Some(&held), &untracked(), &untracked(), &stale);
         assert_eq!(out.five_hour.unwrap().used_percentage, 60.0);
         assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
         // Nothing fresh adopted → the "as of" clock holds, so the strip can dim.
@@ -1576,7 +1637,7 @@ mod tests {
     fn reconcile_accepts_a_higher_reading_and_advances_the_clock() {
         let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
         let higher = usage(Some((63.0, Some(100))), Some((40.0, Some(200))), 5_000);
-        let (out, _, _) = reconcile_usage(Some(&held), None, None, &higher);
+        let (out, _, _) = reconcile_usage(Some(&held), &untracked(), &untracked(), &higher);
         assert_eq!(out.five_hour.unwrap().used_percentage, 63.0);
         assert_eq!(out.ts, 5_000, "a real update advances the staleness clock");
     }
@@ -1586,7 +1647,7 @@ mod tests {
         // New reset instant (200 > 100) ⇒ the window reset; the low number is real.
         let held = usage(Some((95.0, Some(100))), None, 1_000);
         let rolled = usage(Some((2.0, Some(200))), None, 5_000);
-        let (out, _, _) = reconcile_usage(Some(&held), None, None, &rolled);
+        let (out, _, _) = reconcile_usage(Some(&held), &untracked(), &untracked(), &rolled);
         let w = out.five_hour.unwrap();
         assert_eq!(w.used_percentage, 2.0);
         assert_eq!(w.resets_at, Some(200));
@@ -1598,7 +1659,7 @@ mod tests {
         // A report carrying only the 5h window must not wipe the weekly one.
         let held = usage(Some((60.0, Some(100))), Some((40.0, Some(200))), 1_000);
         let partial = usage(Some((61.0, Some(100))), None, 5_000);
-        let (out, _, _) = reconcile_usage(Some(&held), None, None, &partial);
+        let (out, _, _) = reconcile_usage(Some(&held), &untracked(), &untracked(), &partial);
         assert_eq!(out.five_hour.unwrap().used_percentage, 61.0);
         assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
     }
@@ -1606,7 +1667,7 @@ mod tests {
     #[test]
     fn reconcile_takes_the_first_report_wholesale() {
         let first = usage(Some((12.0, Some(100))), Some((8.0, Some(200))), 5_000);
-        let (out, _, _) = reconcile_usage(None, None, None, &first);
+        let (out, _, _) = reconcile_usage(None, &untracked(), &untracked(), &first);
         assert_eq!(out.five_hour.unwrap().used_percentage, 12.0);
         assert_eq!(out.ts, 5_000);
     }
@@ -1762,13 +1823,73 @@ mod tests {
         // the 5h keeps accruing. Report 1 holds the weekly; report 2 confirms it.
         let held = usage(Some((40.0, Some(100))), Some((30.0, Some(200))), 1_000);
         let r1 = usage(Some((41.0, Some(100))), Some((2.0, Some(200))), 2_000);
-        let (out1, fc, sc) = reconcile_usage(Some(&held), None, None, &r1);
+        let (out1, fc, sc) = reconcile_usage(Some(&held), &untracked(), &untracked(), &r1);
         assert_eq!(out1.five_hour.as_ref().unwrap().used_percentage, 41.0, "5h accrues");
         assert_eq!(out1.seven_day.as_ref().unwrap().used_percentage, 30.0, "weekly held");
         let r2 = usage(Some((42.0, Some(100))), Some((3.0, Some(200))), 3_000);
-        let (out2, _, _) = reconcile_usage(Some(&out1), fc.as_ref(), sc.as_ref(), &r2);
+        let (out2, _, _) = reconcile_usage(Some(&out1), &fc, &sc, &r2);
         assert_eq!(out2.seven_day.unwrap().used_percentage, 3.0, "weekly reset confirmed");
         assert_eq!(out2.ts, 3_000);
+    }
+
+    /// Feeds `reports` through `reconcile_usage` from `held`, carrying the
+    /// per-window state, and returns the reconciled state after each report.
+    fn reconcile_all(held: UsageState, reports: &[UsageState]) -> Vec<UsageState> {
+        let (mut state, mut five, mut seven) = (held, untracked(), untracked());
+        let mut out = Vec::new();
+        for r in reports {
+            let (s, f, w) = reconcile_usage(Some(&state), &five, &seven, r);
+            (state, five, seven) = (s.clone(), f, w);
+            out.push(s);
+        }
+        out
+    }
+
+    #[test]
+    fn reconcile_drops_a_window_the_account_stopped_reporting() {
+        // The account lost its 5-hour window while the dock ran (the Ultra plan
+        // has none). The held 5h reading has not reset yet, and every later
+        // report carries only the weekly window.
+        let held = usage(Some((2.0, Some(10_000))), Some((30.0, Some(20_000))), 1_000);
+        let weekly_only: Vec<_> = (2..=4)
+            .map(|i| usage(None, Some((31.0, Some(20_000))), i * 1_000))
+            .collect();
+        let out = reconcile_all(held, &weekly_only);
+        assert!(out[0].five_hour.is_some(), "one omission is not proof");
+        assert!(out[1].five_hour.is_some(), "two omissions are not proof");
+        assert!(out[2].five_hour.is_none(), "the third omission drops the 5h window");
+        assert_eq!(out[2].seven_day.as_ref().unwrap().used_percentage, 31.0);
+        assert_eq!(out[2].ts, 4_000);
+    }
+
+    #[test]
+    fn reconcile_drops_an_expired_window_on_the_first_omission() {
+        // The held 5h window reset at epoch 1 s; the report at 5 s omits it.
+        let held = usage(Some((40.0, Some(1))), Some((30.0, Some(20_000))), 500);
+        let out = reconcile_all(held, &[usage(None, Some((30.0, Some(20_000))), 5_000)]);
+        assert!(out[0].five_hour.is_none());
+        assert_eq!(out[0].ts, 5_000, "dropping the window is a fresh change");
+    }
+
+    #[test]
+    fn reconcile_keeps_a_window_when_a_report_between_omissions_carries_it() {
+        // A 5h account: a session idle past its own 5h reset omits the window,
+        // an active session reports it in between, and the count restarts.
+        let held = usage(Some((10.0, Some(10_000))), Some((30.0, Some(20_000))), 1_000);
+        let omit = |ts| usage(None, Some((30.0, Some(20_000))), ts);
+        let carry = |ts| usage(Some((11.0, Some(10_000))), Some((30.0, Some(20_000))), ts);
+        let reports = [omit(2_000), omit(3_000), carry(4_000), omit(5_000), omit(6_000)];
+        let out = reconcile_all(held, &reports);
+        assert!(out.iter().all(|s| s.five_hour.is_some()));
+        assert_eq!(out[4].five_hour.as_ref().unwrap().used_percentage, 11.0);
+    }
+
+    #[test]
+    fn reconcile_restores_a_dropped_window_on_its_next_report() {
+        let held = usage(None, Some((30.0, Some(20_000))), 1_000);
+        let back = usage(Some((0.0, Some(10_000))), Some((30.0, Some(20_000))), 2_000);
+        let out = reconcile_all(held, &[back]);
+        assert_eq!(out[0].five_hour.as_ref().unwrap().used_percentage, 0.0);
     }
 
     #[test]
