@@ -10,6 +10,7 @@ mod devbuild;
 mod hooks;
 mod ipc;
 mod logging;
+mod media;
 mod menu;
 mod notify;
 mod paths;
@@ -198,7 +199,8 @@ pub fn run() {
             commands::term::term_rename,
             commands::term::term_reorder,
             commands::term::term_promote,
-            commands::term::term_list
+            commands::term::term_list,
+            commands::term::term_media_list
         ])
         .setup(|app| {
             // Phase 1a detection layer: dual-sink logging + headless session watcher.
@@ -304,6 +306,10 @@ pub fn run() {
             app.manage(usage_registry.clone());
             // The watcher returns the sender the hook layer pushes events into,
             // so both feed one actor that fuses poll + hook state per session.
+            // Media strip: reads the images in each dock terminal's session
+            // transcript. It must be managed before `ipc::start`, because the
+            // hook layer nudges it on prompts and tool calls.
+            media::start(app.handle().clone(), registry.clone());
             let watcher_tx = watcher::start(
                 app.handle().clone(),
                 registry,

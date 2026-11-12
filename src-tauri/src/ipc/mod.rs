@@ -150,6 +150,14 @@ pub(crate) fn process_event_line<R: Runtime>(
             // `status`) get real activity. Needs a session_id to join on; an
             // event without one can't be fused, only logged above.
             if let Some(session_id) = event.session_id.clone() {
+                // A prompt can carry a pasted image and a tool call can return
+                // one. Either way the transcript is about to gain a record, so
+                // the media strip reads it now instead of on its next tick.
+                if matches!(event.event.as_str(), "UserPromptSubmit" | "PostToolUse") {
+                    if let Some(media) = app.try_state::<crate::media::MediaTx>() {
+                        media.nudge(&session_id, event.transcript_path.as_deref());
+                    }
+                }
                 // tool_name lives in the raw payload (PreToolUse/PostToolUse only);
                 // the actor uses it to tell a blocking question from ordinary work.
                 let tool_name = event

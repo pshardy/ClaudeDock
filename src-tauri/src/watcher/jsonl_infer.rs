@@ -197,6 +197,29 @@ pub(crate) fn transcript_exists(projects_dir: &Path, session_id: &str, cwd: &str
         || scan_for_file(projects_dir, &file).is_some()
 }
 
+/// Returns the transcript path for `session_id`, a session that ran in `cwd`.
+/// The fast path checks `projects_dir/<encoded cwd>/<session_id>.jsonl`. When
+/// that file is absent and `allow_scan` is true, every project folder is
+/// checked for the session id instead. The scan costs a directory walk, so a
+/// caller that runs every second throttles it.
+pub(crate) fn locate_transcript(
+    projects_dir: &Path,
+    session_id: &str,
+    cwd: &str,
+    allow_scan: bool,
+) -> Option<PathBuf> {
+    let file = format!("{session_id}.jsonl");
+    let guess = projects_dir.join(encode_cwd(cwd)).join(&file);
+    if guess.is_file() {
+        return Some(guess);
+    }
+    if allow_scan {
+        scan_for_file(projects_dir, &file)
+    } else {
+        None
+    }
+}
+
 /// Find `<file>` directly inside any immediate subdirectory of `projects_dir`.
 fn scan_for_file(projects_dir: &Path, file: &str) -> Option<PathBuf> {
     for entry in std::fs::read_dir(projects_dir).ok()?.flatten() {

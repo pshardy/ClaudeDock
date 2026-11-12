@@ -124,6 +124,15 @@ pub fn term_list(mgr: State<'_, TermManager>) -> TerminalsPayload {
     mgr.payload()
 }
 
+/// Returns the images found so far in the transcript of the Claude session
+/// running in terminal `id`. The terminal window calls this once per terminal
+/// to seed its media strip, and the `term-media` event delivers later images.
+/// A terminal that never ran a session returns no session id and no items.
+#[tauri::command]
+pub fn term_media_list(state: State<'_, crate::media::MediaState>, id: String) -> crate::media::TermMedia {
+    state.get(&id)
+}
+
 /// Where the drag badge parks while idle: far off-screen (the classic spot
 /// Windows itself uses for minimized windows). Moving it there instead of
 /// hiding it avoids show()-activation stealing focus mid-drag.
