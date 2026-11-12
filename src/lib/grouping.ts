@@ -27,7 +27,7 @@
 // session that appears while you hover still appears, at the end of its group.
 
 import { basename, parentPath } from "@/lib/format";
-import type { Activity, Session } from "@/types";
+import type { Activity, Session, TermInfo } from "@/types";
 
 /** Sort weight per activity: what needs you first, what is done last. */
 export const PRIORITY: Record<Activity, number> = {
@@ -62,8 +62,10 @@ export function compareSessions(a: Session, b: Session): number {
   return a.session_id.localeCompare(b.session_id);
 }
 
-/** One repo's worth of sessions, as the list renders it. */
-export interface SessionGroup {
+/** What a repo heading shows, shared by the session groups and the terminal
+ *  groups. Both key on the same lowercased path, so a name the user gives a
+ *  repo applies to its heading in both sections. */
+export interface GroupHeader {
   /** Lowercased path. The identity the fold state and the freeze both key on;
    *  Windows spells the same path in several cases. */
   key: string;
@@ -82,10 +84,53 @@ export interface SessionGroup {
   qualifier: string;
   /** False when this group is a loose folder, not a repo. */
   isRepo: boolean;
+  /** How many members are blocked on you. */
+  waiting: number;
+}
+
+/** A fresh heading for the group at `path`. `qualifier` stays empty until
+ *  `qualifyLabels` runs over the whole set. */
+function makeHeader(
+  path: string,
+  isRepo: boolean,
+  names: Record<string, string>,
+): GroupHeader {
+  const key = path.toLowerCase();
+  const folderLabel = basename(path);
+  const name = names[key];
+  return {
+    key,
+    path,
+    label: name ?? folderLabel,
+    folderLabel,
+    renamed: name != null,
+    qualifier: "",
+    isRepo,
+    waiting: 0,
+  };
+}
+
+/** Disambiguate colliding headings with the parent path, the same way the
+ *  recent-folders menu does. Counted on what the heading SHOWS, so a group the
+ *  user renamed onto another group's folder name is caught too. Only the ones
+ *  that actually collide get the extra text. */
+function qualifyLabels(groups: GroupHeader[]) {
+  const seen = new Map<string, number>();
+  for (const g of groups) {
+    const n = g.label.toLowerCase();
+    seen.set(n, (seen.get(n) ?? 0) + 1);
+  }
+  for (const g of groups) {
+    if ((seen.get(g.label.toLowerCase()) ?? 0) > 1) {
+      g.qualifier = parentPath(g.path) || g.path;
+    }
+  }
+}
+
+/** One repo's worth of sessions, as the list renders it. */
+export interface SessionGroup extends GroupHeader {
   /** Members, already in `compareSessions` order. */
   sessions: Session[];
-  /** How many of them are blocked on you. */
-  waiting: number;
   /** Best (lowest) member priority — the group's own rank before hysteresis. */
   rank: number;
 }
@@ -106,18 +151,9 @@ export function buildGroups(
     const key = path.toLowerCase();
     let g = by.get(key);
     if (!g) {
-      const folderLabel = basename(path);
-      const name = names[key];
       g = {
-        key,
-        path,
-        label: name ?? folderLabel,
-        folderLabel,
-        renamed: name != null,
-        qualifier: "",
-        isRepo: s.repo_root != null,
+        ...makeHeader(path, s.repo_root != null, names),
         sessions: [],
-        waiting: 0,
         rank: PRIORITY.unknown,
       };
       by.set(key, g);
@@ -131,22 +167,60 @@ export function buildGroups(
     g.waiting = g.sessions.filter((s) => s.activity === "waiting").length;
     g.rank = Math.min(...g.sessions.map((s) => PRIORITY[s.activity]));
   }
-
-  // Disambiguate colliding headings with the parent path, the same way the
-  // recent-folders menu does. Counted on what the heading SHOWS, so a group the
-  // user renamed onto another group's folder name is caught too. Only the ones
-  // that actually collide get the extra text.
-  const seen = new Map<string, number>();
-  for (const g of groups) {
-    const n = g.label.toLowerCase();
-    seen.set(n, (seen.get(n) ?? 0) + 1);
-  }
-  for (const g of groups) {
-    if ((seen.get(g.label.toLowerCase()) ?? 0) > 1) {
-      g.qualifier = parentPath(g.path) || g.path;
-    }
-  }
+  qualifyLabels(groups);
   return groups;
+}
+
+/** One repo's worth of dock terminals, as the Terminals section renders it. */
+export interface TermGroup extends GroupHeader {
+  /** Members, in the user's manual order. */
+  terms: TermInfo[];
+}
+
+/** Group the dock terminals by repo. Unlike sessions, terminals follow the
+ *  user's manual order, which Rust owns: a group sits where its first terminal
+ *  sits in `terms`, and members keep their relative order. Nothing here
+ *  reorders by urgency.
+ *
+ *  `waitingIds` holds the ids of terminals whose hosted Claude session is
+ *  waiting, so a folded heading can still show that count. */
+export function buildTermGroups(
+  terms: TermInfo[],
+  names: Record<string, string>,
+  waitingIds: ReadonlySet<string>,
+): TermGroup[] {
+  const by = new Map<string, TermGroup>();
+  for (const t of terms) {
+    const path = t.repo_root ?? t.cwd;
+    const key = path.toLowerCase();
+    let g = by.get(key);
+    if (!g) {
+      g = { ...makeHeader(path, t.repo_root != null, names), terms: [] };
+      by.set(key, g);
+    }
+    g.terms.push(t);
+    if (waitingIds.has(t.id)) g.waiting += 1;
+  }
+  // A Map iterates in insertion order, which is first-member order here.
+  const groups = [...by.values()];
+  qualifyLabels(groups);
+  return groups;
+}
+
+/** The flat terminal order that `term_set_order` takes: each group's members
+ *  in turn. This also makes the order contiguous when Rust's order had a
+ *  group's terminals spread out, such as A1, B1, A2. */
+export function flattenGroups(groups: TermGroup[]): string[] {
+  return groups.flatMap((g) => g.terms.map((t) => t.id));
+}
+
+/** `items` with the element at `from` moved to index `to`. */
+export function moveItem<T>(items: T[], from: number, to: number): T[] {
+  if (from === to || from < 0 || from >= items.length) return items;
+  const next = items.slice();
+  const [moved] = next.splice(from, 1);
+  next.splice(Math.max(0, Math.min(to, next.length)), 0, moved);
+  return next;
 }
 
 /** One group's remembered rank. `shown` is what the list sorts on, `actual` is

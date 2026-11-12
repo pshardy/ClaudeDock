@@ -92,6 +92,11 @@ pub struct TermInfo {
     pub cwd: String,
     /// Display name; defaults to the cwd's folder name, renameable.
     pub title: String,
+    /// The repo `cwd` sits in, resolved once at creation because the cwd never
+    /// changes. The panel groups terminals under it, the same way it groups
+    /// sessions. `None` when no `.git` exists above the folder; the panel then
+    /// groups by the folder itself.
+    pub repo_root: Option<String>,
     pub shell_pid: u32,
     pub created_at: i64,
     /// False once the shell process has exited (scrollback stays viewable).
@@ -316,6 +321,7 @@ impl TermManager {
             id: id.clone(),
             cwd: cwd.clone(),
             title: default_title(&cwd),
+            repo_root: crate::repo::root_of_path(&cwd),
             shell_pid,
             created_at: ts,
             alive: true,
@@ -632,30 +638,19 @@ impl TermManager {
         Ok(())
     }
 
-    /// Move `id` to `to_index` in the panel's row order. Out-of-range indices
-    /// clamp to the ends, so a drag that overshoots still lands somewhere sane.
-    pub fn reorder<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        id: &str,
-        to_index: usize,
-    ) -> Result<(), String> {
+    /// Replace the panel's row order with `ids`. The panel sends the whole order
+    /// because a group drag moves several terminals at once. See `merge_order`
+    /// for how ids that are unknown or missing are handled.
+    pub fn set_order<R: Runtime>(&self, app: &AppHandle<R>, ids: &[String]) {
         {
             let mut st = self.lock();
-            let from = st
-                .order
-                .iter()
-                .position(|x| x == id)
-                .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-            let to = to_index.min(st.order.len() - 1);
-            if from == to {
-                return Ok(());
+            let next = merge_order(&st.order, ids);
+            if next == st.order {
+                return;
             }
-            let moved = st.order.remove(from);
-            st.order.insert(to, moved);
+            st.order = next;
         }
         self.emit(app);
-        Ok(())
     }
 
     pub fn payload(&self) -> TerminalsPayload {
@@ -1239,9 +1234,53 @@ fn default_title(cwd: &str) -> String {
         .to_string()
 }
 
+/// The new row order from `current` and the order the panel asked for. Ids in
+/// `requested` that are open keep the requested order; unknown or repeated ids
+/// are dropped. Open terminals the request left out, such as one created while
+/// a drag was running, are appended in their current relative order, so a
+/// stale request can never hide a terminal.
+fn merge_order(current: &[String], requested: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(current.len());
+    for id in requested {
+        if current.contains(id) && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    for id in current {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- merge_order --------------------------------------------------------
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn merge_order_takes_a_full_permutation() {
+        let got = merge_order(&ids(&["a", "b", "c"]), &ids(&["c", "a", "b"]));
+        assert_eq!(got, ids(&["c", "a", "b"]));
+    }
+
+    #[test]
+    fn merge_order_drops_unknown_and_repeated_ids() {
+        let got = merge_order(&ids(&["a", "b"]), &ids(&["b", "gone", "b", "a"]));
+        assert_eq!(got, ids(&["b", "a"]));
+    }
+
+    #[test]
+    fn merge_order_appends_terminals_the_request_left_out() {
+        let got = merge_order(&ids(&["a", "b", "new1", "new2"]), &ids(&["b", "a"]));
+        assert_eq!(got, ids(&["b", "a", "new1", "new2"]));
+    }
 
     // -- RingBuf ------------------------------------------------------------
 

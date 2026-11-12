@@ -69,6 +69,10 @@ export interface TermInfo {
   cwd: string;
   /** Display name; defaults to the cwd's folder name. */
   title: string;
+  /** The repo `cwd` sits in — the key the panel groups terminals under. Null
+   *  when no `.git` exists above the folder; the panel then groups by the
+   *  folder itself. Resolved once, when the terminal is created. */
+  repo_root: string | null;
   shell_pid: number;
   created_at: number;
   /** False once the shell exited — scrollback stays viewable until closed. */

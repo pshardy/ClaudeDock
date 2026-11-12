@@ -9,17 +9,22 @@
 // same colors as the session rows — so the terminal list alone answers "which
 // of my quick sessions needs me".
 //
-// Rows can be dragged to rearrange them, or moved with Alt+Up/Down. The drag
-// itself is driven by TerminalSection, which owns the list and measures the
-// rows; a row only marks itself with `data-term-id` so the drag can name it.
+// Rows sit under a repo heading (see TerminalSection), so the row shows only
+// the part of its folder below that heading's path, and nothing at all for a
+// terminal at the repo root.
+//
+// Rows can be dragged to rearrange them inside their group, or moved with
+// Alt+Up/Down. The drag itself is driven by TerminalSection, which owns the
+// list and measures the rows; a row only marks itself with `data-term-id` so
+// the drag can name it, and hands Alt+Up/Down to `onMove`. The section also
+// swallows the click that ends a drag, so `toggle` never sees it.
 
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { SquareArrowOutUpRight, SquareTerminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { sessionName, shortPath } from "@/lib/format";
+import { relativePath, sessionName } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
-import { useTerminals } from "@/store/terminals";
 import type { Activity, Session, TermInfo } from "@/types";
 
 /** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
@@ -35,15 +40,20 @@ export function TerminalRow({
   term,
   selected,
   dragging,
-  consumeDrag,
+  relativeTo,
+  groupLabel,
+  onMove,
 }: {
   term: TermInfo;
   selected: boolean;
+  /** The path of the heading this row sits under. */
+  relativeTo: string;
+  /** The heading's label, for the tooltip. */
+  groupLabel: string;
+  /** Move this row `delta` places inside its group (Alt+Up/Down). */
+  onMove: (delta: number) => void;
   /** True while this row is the one being dragged to a new position. */
   dragging: boolean;
-  /** Whether the click now arriving is the tail of a completed reorder drag.
-   *  Reading it clears the flag, so call it exactly once per click. */
-  consumeDrag: () => boolean;
 }) {
   // The live Claude session running inside this terminal, if any (ended ones
   // drop their dot — the shell may outlive the session). Selected as primitives
@@ -65,7 +75,6 @@ export function TerminalRow({
   const [draft, setDraft] = useState("");
 
   const toggle = () => {
-    if (consumeDrag()) return; // that click was the end of a reorder drag
     if (editing) return; // a rename in progress shouldn't flip the viewport
     // Selecting an already-selected row hides the viewport — same affordance
     // as its own ✕, reachable without leaving the panel.
@@ -76,17 +85,6 @@ export function TerminalRow({
           .setFocusError(typeof err === "string" ? err : "Couldn't show that terminal.");
       },
     );
-  };
-
-  /** Keyboard reorder: shift this row `delta` places, clamped to the list. The
-   *  order lives in Rust, so read the current index straight from the mirror
-   *  rather than subscribing to it — this row doesn't re-render on order. */
-  const move = (delta: number) => {
-    const list = useTerminals.getState().terminals;
-    const from = list.findIndex((t) => t.id === term.id);
-    const to = from + delta;
-    if (from < 0 || to < 0 || to >= list.length) return;
-    void invoke("term_reorder", { id: term.id, toIndex: to }).catch(() => {});
   };
 
   const commitRename = () => {
@@ -147,10 +145,10 @@ export function TerminalRow({
         // Alt+Up/Down moves the row — the keyboard route to what dragging does.
         if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
           e.preventDefault();
-          move(e.key === "ArrowUp" ? -1 : 1);
+          onMove(e.key === "ArrowUp" ? -1 : 1);
         }
       }}
-      title={`${term.cwd}\n${selected ? "Click to hide the terminal window" : "Click to show this terminal"}\nDrag to reorder (or Alt+↑/↓)`}
+      title={`${term.cwd}\n${selected ? "Click to hide the terminal window" : "Click to show this terminal"}\nDrag to reorder within ${groupLabel} (or Alt+↑/↓)`}
       className={cn(
         "group flex cursor-pointer touch-none select-none items-center gap-2 rounded-md border border-border/60 px-2.5 py-1.5 transition-colors hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         selected && "border-border bg-accent",
@@ -189,7 +187,7 @@ export function TerminalRow({
           </span>
         )}
         <span className="min-w-0 truncate text-xs text-muted-foreground">
-          {shortPath(term.cwd)}
+          {relativePath(term.cwd, relativeTo)}
         </span>
       </div>
       {!term.alive && (

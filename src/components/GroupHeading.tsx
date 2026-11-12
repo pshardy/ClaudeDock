@@ -1,0 +1,150 @@
+// The repo heading shared by the session list and the Terminals section: fold
+// arrow, repo or folder icon, label, member count, and the folded "N waiting"
+// count. Double-clicking it opens an inline box that renames the heading.
+//
+// The name is stored in `@/store/groups` under the group key, which is the
+// lowercased repo path in both sections, so a rename shows in both. Whatever
+// differs between the sections arrives as props: the Sessions heading adds a
+// native context menu and the rename request that menu sends, and the
+// Terminals heading adds the attributes its drag gesture looks for.
+
+import { useEffect, useState } from "react";
+import { BellOff, ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { useGroups } from "@/store/groups";
+import type { GroupHeader } from "@/lib/grouping";
+
+/** Layout the heading keeps whether it is showing a name or an input box. */
+const HEADER_CLASS =
+  "sticky top-0 z-10 -mx-0.5 flex items-center gap-1.5 rounded bg-background px-0.5 py-1 text-xs";
+
+export function GroupHeading({
+  group,
+  count,
+  collapsed,
+  onToggle,
+  title,
+  allMuted = false,
+  renameRequested = false,
+  onRenameRequestTaken,
+  onContextMenu,
+  dragKey,
+  dragging = false,
+  onKeyDown,
+}: {
+  group: GroupHeader;
+  /** How many members the group has. */
+  count: number;
+  collapsed: boolean;
+  onToggle: () => void;
+  /** Tooltip for the heading button. */
+  title: string;
+  /** Every member is muted, so the heading shows the muted bell. */
+  allMuted?: boolean;
+  /** Something outside the heading asked it to open its rename box. */
+  renameRequested?: boolean;
+  /** Called when the heading takes that request, so the caller can clear it. */
+  onRenameRequestTaken?: () => void;
+  /** Right-click handler. Left unset, the webview's default menu is not
+   *  replaced. Not called while the rename box is open. */
+  onContextMenu?: (e: React.MouseEvent) => void;
+  /** Set on the heading as `data-term-group`, so the Terminals section's drag
+   *  gesture can tell that a press landed on this heading. */
+  dragKey?: string;
+  /** This heading's group is the one being dragged. */
+  dragging?: boolean;
+  onKeyDown?: (e: React.KeyboardEvent<HTMLButtonElement>) => void;
+}) {
+  const rename = useGroups((s) => s.rename);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  // `buildGroups` and `buildTermGroups` already resolved the user's name
+  // against the folder's, so the heading never has to decide that twice.
+  const label = group.label;
+  const Chevron = collapsed ? ChevronRight : ChevronDown;
+  // A repo and a loose folder are different things to be working in, and the
+  // icon is the cheapest way to say which this is.
+  const Icon = group.isRepo ? GitBranch : Folder;
+
+  useEffect(() => {
+    if (!renameRequested) return;
+    onRenameRequestTaken?.();
+    setDraft(label);
+    setEditing(true);
+  }, [renameRequested, onRenameRequestTaken, label]);
+
+  const commit = () => {
+    setEditing(false);
+    // Opening the box and clicking away must change nothing. Without this, a
+    // blur would store the name already on show — pinning a heading that was
+    // tracking its folder, and offering "Reset to folder name" for a group
+    // nobody renamed. Clearing the box still resets: "" never equals the label.
+    if (draft.trim() === label) return;
+    rename(group.key, draft);
+  };
+
+  if (editing) {
+    return (
+      <div className={HEADER_CLASS}>
+        <Chevron className="h-3 w-3 shrink-0 text-muted-foreground" />
+        <Icon className="h-3 w-3 shrink-0 text-muted-foreground" />
+        <input
+          autoFocus
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") commit();
+            if (e.key === "Escape") setEditing(false);
+          }}
+          aria-label="Group name"
+          placeholder={group.folderLabel}
+          className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      data-term-group={dragKey}
+      onClick={onToggle}
+      onDoubleClick={() => {
+        setDraft(label);
+        setEditing(true);
+      }}
+      onContextMenu={onContextMenu}
+      onKeyDown={onKeyDown}
+      title={title}
+      aria-expanded={!collapsed}
+      className={cn(
+        HEADER_CLASS,
+        "text-left text-muted-foreground transition-colors hover:text-foreground",
+        dragKey != null && "touch-none select-none",
+        dragging && "bg-accent text-foreground",
+      )}
+    >
+      <Chevron className="h-3 w-3 shrink-0" />
+      <Icon className="h-3 w-3 shrink-0" />
+      <span className="truncate font-medium text-foreground">{label}</span>
+      {/* Only when another heading shows the same name. */}
+      {group.qualifier && (
+        <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
+      )}
+      <span className="shrink-0 tabular-nums">{count}</span>
+      {allMuted && (
+        <BellOff className="h-3 w-3 shrink-0" aria-label="Every session here is muted" />
+      )}
+      {/* Folded, the rows can't show their own amber badges, so the heading
+          carries the count instead. Open, the rows say it already. */}
+      {collapsed && group.waiting > 0 && (
+        <span className="shrink-0 font-medium text-amber-300">
+          {group.waiting} waiting
+        </span>
+      )}
+    </button>
+  );
+}

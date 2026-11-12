@@ -51,6 +51,13 @@ impl RepoResolver {
     }
 }
 
+/// The repo root containing `cwd`, without the cache. For callers that ask
+/// once per folder, such as a dock terminal at creation: its cwd never changes,
+/// so a cache would hold one entry that is never read again.
+pub fn root_of_path(cwd: &str) -> Option<String> {
+    find_root(&tidy(cwd))
+}
+
 /// Walk `dir` and its parents for a `.git` entry, returning the directory that
 /// has one. Nothing here touches the network or reads a file — it is one
 /// `exists` check per level, and paths are shallow in practice.

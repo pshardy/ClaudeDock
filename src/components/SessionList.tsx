@@ -22,11 +22,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { BellOff, ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { GroupHeading } from "./GroupHeading";
 import { SessionRow } from "./SessionRow";
-import { cn } from "@/lib/utils";
 import { useGroups } from "@/store/groups";
-import { useSections } from "@/store/sections";
+import { cn } from "@/lib/utils";
+import { moveSection, startSectionDrag, useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
 import {
@@ -62,6 +63,7 @@ export function SessionList() {
   // amber "needs you" count stays visible while it is closed.
   const sectionCollapsed = useSections((s) => s.collapsed.sessions === true);
   const toggleSection = useSections((s) => s.toggle);
+  const sectionDragging = useSections((s) => s.dragging === "sessions");
 
   const visible = useMemo(
     () => (hideSdk ? sessions.filter((s) => s.host !== "SDK") : sessions),
@@ -250,21 +252,38 @@ export function SessionList() {
     );
   }
 
-  // A titled section header that mirrors the Terminals section above: label +
-  // live count on the left, the "needs you" attention signal on the right. The
+  // A titled section header that mirrors the Terminals section: label + live
+  // count on the left, the "needs you" attention signal on the right. The
   // header stays put while the body below scrolls (and renders under it for the
-  // empty / connecting states).
+  // empty / connecting states). Dragging the header, or Alt+Up/Down on it,
+  // moves the whole section above or below Terminals.
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      data-section="sessions"
+      className={cn(
+        "flex min-h-0 flex-1 flex-col",
+        sectionDragging && "bg-accent/40 opacity-80",
+      )}
+    >
       {/* px-2 matches the list's p-2, so the section arrow lines up with the
           group arrows below it. */}
       <div className="flex items-center justify-between px-2 pb-1 pt-2">
         <button
           type="button"
           onClick={() => toggleSection("sessions")}
-          title={sectionCollapsed ? "Expand sessions" : "Collapse sessions"}
+          data-section-header="sessions"
+          onPointerDown={(e) => startSectionDrag("sessions", e)}
+          onKeyDown={(e) => {
+            if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+              e.preventDefault();
+              moveSection("sessions", e.key === "ArrowUp" ? -1 : 1);
+            }
+          }}
+          title={`${
+            sectionCollapsed ? "Expand sessions" : "Collapse sessions"
+          } — drag to move the section (or Alt+↑/↓)`}
           aria-expanded={!sectionCollapsed}
-          className="flex items-center gap-1 rounded text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+          className="flex touch-none select-none items-center gap-1 rounded text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
         >
           <SectionChevron className="h-3 w-3 shrink-0" />
           Sessions{ready && live.length > 0 ? ` (${live.length})` : ""}
@@ -279,10 +298,6 @@ export function SessionList() {
     </div>
   );
 }
-
-/** Layout the heading keeps whether it is showing a name or an input box. */
-const HEADER_CLASS =
-  "sticky top-0 z-10 -mx-0.5 flex items-center gap-1.5 rounded bg-background px-0.5 py-1 text-xs";
 
 /** One repo's heading plus its rows. The heading sticks to the top of the
  *  scroll area, so a long group still says which repo you are looking at.
@@ -307,43 +322,17 @@ function GroupBlock({
   collapsed: boolean;
   onToggle: () => void;
 }) {
-  const rename = useGroups((s) => s.rename);
   const renameRequest = useGroups((s) => s.renameRequest);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-
-  // `buildGroups` already resolved the user's name against the folder's, so the
-  // heading never has to decide that twice.
+  const clearRename = useGroups((s) => s.clearRename);
   const label = group.label;
-  const Chevron = collapsed ? ChevronRight : ChevronDown;
-  // A repo and a loose folder are different things to be working in, and the
-  // icon is the cheapest way to say which this is.
-  const Icon = group.isRepo ? GitBranch : Folder;
   // The heading only claims mute when it is true of every session. Anything less
   // is the rows' own business, and they carry their own bell.
   const allMuted = group.sessions.every((s) => s.muted);
 
-  useEffect(() => {
-    if (renameRequest !== group.key) return;
-    useGroups.getState().clearRename();
-    setDraft(label);
-    setEditing(true);
-  }, [renameRequest, group.key, label]);
-
-  const commit = () => {
-    setEditing(false);
-    // Opening the box and clicking away must change nothing. Without this, a
-    // blur would store the name already on show — pinning a heading that was
-    // tracking its folder, and offering "Reset to folder name" for a group
-    // nobody renamed. Clearing the box still resets: "" never equals the label.
-    if (draft.trim() === label) return;
-    rename(group.key, draft);
-  };
-
+  // GroupHeading calls this only from the heading button, never while its
+  // rename box is open, so the webview's own text menu (copy, paste) still
+  // appears in the box.
   const openMenu = (e: React.MouseEvent) => {
-    // While the rename box is open, leave the event alone so the webview's own
-    // text menu (copy, paste) can appear instead of ours.
-    if (editing) return;
     e.preventDefault();
     e.stopPropagation();
     // Does not resolve until the menu closes — Windows runs a popup menu in its
@@ -370,67 +359,21 @@ function GroupBlock({
 
   return (
     <div className="flex flex-col gap-1.5">
-      {editing ? (
-        <div className={HEADER_CLASS}>
-          <Chevron className="h-3 w-3 shrink-0 text-muted-foreground" />
-          <Icon className="h-3 w-3 shrink-0 text-muted-foreground" />
-          <input
-            autoFocus
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === "Enter") commit();
-              if (e.key === "Escape") setEditing(false);
-            }}
-            aria-label="Group name"
-            placeholder={group.folderLabel}
-            className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
-          />
-        </div>
-      ) : (
-        <button
-          type="button"
-          onClick={onToggle}
-          onDoubleClick={() => {
-            setDraft(label);
-            setEditing(true);
-          }}
-          onContextMenu={openMenu}
-          title={`${group.path}\n${group.sessions.length} session${
-            group.sessions.length === 1 ? "" : "s"
-          } — click to ${
-            collapsed ? "expand" : "collapse"
-          }, double-click to rename, right-click for group actions`}
-          className={cn(
-            HEADER_CLASS,
-            "text-left text-muted-foreground transition-colors hover:text-foreground",
-          )}
-        >
-          <Chevron className="h-3 w-3 shrink-0" />
-          <Icon className="h-3 w-3 shrink-0" />
-          <span className="truncate font-medium text-foreground">{label}</span>
-          {/* Only when another heading shows the same name. */}
-          {group.qualifier && (
-            <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
-          )}
-          <span className="shrink-0 tabular-nums">{group.sessions.length}</span>
-          {allMuted && (
-            <BellOff
-              className="h-3 w-3 shrink-0"
-              aria-label="Every session here is muted"
-            />
-          )}
-          {/* Folded, the rows can't show their own amber badges — so the heading
-              carries the count instead. Open, the badges say it already. */}
-          {collapsed && group.waiting > 0 && (
-            <span className="shrink-0 font-medium text-amber-300">
-              {group.waiting} waiting
-            </span>
-          )}
-        </button>
-      )}
+      <GroupHeading
+        group={group}
+        count={group.sessions.length}
+        collapsed={collapsed}
+        onToggle={onToggle}
+        allMuted={allMuted}
+        renameRequested={renameRequest === group.key}
+        onRenameRequestTaken={clearRename}
+        onContextMenu={openMenu}
+        title={`${group.path}\n${group.sessions.length} session${
+          group.sessions.length === 1 ? "" : "s"
+        } — click to ${
+          collapsed ? "expand" : "collapse"
+        }, double-click to rename, right-click for group actions`}
+      />
       {!collapsed && (
         <div className="flex flex-col gap-1.5">
           {group.sessions.map((s) => (

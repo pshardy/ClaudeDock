@@ -89,16 +89,13 @@ pub fn term_rename(
     mgr.rename(&app, &id, &title)
 }
 
-/// Move a terminal to `to_index` in the panel's row order — the drop half of
-/// the panel's drag-to-rearrange gesture.
+/// Replace the panel's terminal order with `ids`. The panel sends the whole
+/// order after a row drag, a group drag, or an Alt+Up/Down move, because a
+/// group move shifts several terminals at once. Unknown ids are ignored, and
+/// open terminals missing from `ids` keep a place at the end.
 #[tauri::command]
-pub fn term_reorder(
-    app: AppHandle,
-    mgr: State<'_, TermManager>,
-    id: String,
-    to_index: usize,
-) -> Result<(), String> {
-    mgr.reorder(&app, &id, to_index)
+pub fn term_set_order(app: AppHandle, mgr: State<'_, TermManager>, ids: Vec<String>) {
+    mgr.set_order(&app, &ids);
 }
 
 /// Promote a terminal to a standalone OS terminal that outlives Claude Dock,
