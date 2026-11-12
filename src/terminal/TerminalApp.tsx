@@ -19,6 +19,7 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { Link2, Link2Off } from "lucide-react";
 import { XtermPane } from "./XtermPane";
 import { MediaStrip } from "./MediaStrip";
 import { MediaViewer } from "./MediaViewer";
@@ -112,13 +113,24 @@ export default function TerminalApp() {
     void invoke("term_select", { id: null }).catch(() => {});
   };
 
+  const toggleLink = () => {
+    if (!current) return;
+    void invoke("term_set_linked", { id: current.id, linked: !current.linked }).catch(() => {});
+  };
+
+  const headerButton =
+    "flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
+
   return (
     <main className="flex h-screen w-screen flex-col bg-background text-foreground">
+      {/* "deep" makes the whole header, title text included, a drag handle.
+          A bare attribute only drags when the header element itself is
+          clicked. Buttons inside still click, because Tauri skips them. */}
       <header
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex select-none items-center justify-between border-b border-border px-3 py-1.5"
       >
-        <div data-tauri-drag-region className="flex min-w-0 items-baseline gap-2">
+        <div className="flex min-w-0 items-baseline gap-2">
           <h1 className="truncate text-sm font-semibold tracking-tight">
             {current?.title ?? "Terminal"}
           </h1>
@@ -128,15 +140,33 @@ export default function TerminalApp() {
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={hide}
-          title="Hide (the terminal keeps running — reopen it from the dock)"
-          aria-label="Hide terminal window"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          ✕
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {current && (
+            <button
+              type="button"
+              onClick={toggleLink}
+              aria-pressed={current.linked}
+              title={
+                current.linked
+                  ? "Linked to the dock: dragging either window moves both. Click to unlink."
+                  : "Unlinked: the terminal and the dock drag separately. Click to link."
+              }
+              aria-label={current.linked ? "Unlink from the dock" : "Link to the dock"}
+              className={headerButton}
+            >
+              {current.linked ? <Link2 size={14} /> : <Link2Off size={14} />}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={hide}
+            title="Hide (the terminal keeps running — reopen it from the dock)"
+            aria-label="Hide terminal window"
+            className={headerButton}
+          >
+            ✕
+          </button>
+        </div>
       </header>
       <div className="flex min-h-0 flex-1 flex-col">
         {terminals.map((t) => (

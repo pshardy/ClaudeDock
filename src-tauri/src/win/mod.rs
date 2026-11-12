@@ -27,6 +27,10 @@ mod focus;
 mod foreground;
 #[cfg(windows)]
 mod hwnd_resolver;
+// Linked dragging of the panel and the terminal viewport. `pub` so lib.rs can
+// install it and the term module can switch it on and off.
+#[cfg(windows)]
+pub mod link_drag;
 // Work-area lookup for the terminal-viewport placement. `pub` so the term
 // module can position the viewport beside the panel.
 #[cfg(windows)]

@@ -74,6 +74,9 @@ export interface TermInfo {
   /** False once the shell exited — scrollback stays viewable until closed. */
   alive: boolean;
   exit_code: number | null;
+  /** Whether the viewport is linked to the dock while this terminal is
+   *  selected: dragging either window moves both. New terminals start linked. */
+  linked: boolean;
 }
 
 /** Whole-state payload both webviews mirror. Mirrors `term::TerminalsPayload`. */

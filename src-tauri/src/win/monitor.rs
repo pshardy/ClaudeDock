@@ -9,14 +9,27 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 
 /// Work area (taskbar excluded) of the monitor hosting `hwnd`, as
 /// `(x, y, width, height)` in physical pixels. `None` if the lookup fails.
 pub fn work_area_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     let h = HWND(hwnd as *mut core::ffi::c_void);
-    let mon = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+    work_area_of_monitor(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// Work area of the monitor that holds most of the rect `(x, y, width,
+/// height)`, or the nearest monitor when the rect is on none. Physical pixels.
+/// Used for a rect that no window occupies yet: the position a window is being
+/// dragged to, or a remembered position.
+pub fn work_area_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    work_area_of_monitor(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn work_area_of_monitor(mon: HMONITOR) -> Option<(i32, i32, i32, i32)> {
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         rcMonitor: RECT::default(),

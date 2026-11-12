@@ -97,6 +97,22 @@ pub struct TermInfo {
     /// False once the shell process has exited (scrollback stays viewable).
     pub alive: bool,
     pub exit_code: Option<u32>,
+    /// Whether the viewport is linked to the dock panel while this terminal is
+    /// selected. Linked, dragging either window moves both (`win::link_drag`),
+    /// and showing the viewport restores its offset from the panel. Unlinked,
+    /// each window drags alone and the viewport reopens where it was left. New
+    /// terminals start linked. The flag lives only as long as the terminal.
+    pub linked: bool,
+}
+
+/// The visible rects of the viewport and the panel, recorded the last time
+/// this terminal's viewport was placed, moved or resized. `show_viewport`
+/// reads it to put the viewport back: relative to the panel when the terminal
+/// is linked, at `vp` itself when it is not.
+#[derive(Debug, Clone, Copy)]
+struct ViewportMemory {
+    vp: placement::Rect,
+    panel: placement::Rect,
 }
 
 /// The whole-state payload both webviews mirror.
@@ -173,6 +189,8 @@ struct Term {
     writer: SharedWriter,
     killer: Box<dyn ChildKiller + Send + Sync>,
     io: Arc<Mutex<TermIo>>,
+    /// `None` until the viewport is first shown for this terminal.
+    geometry: Option<ViewportMemory>,
 }
 
 /// What a new terminal types into its shell once the shell is up. The line is
@@ -302,6 +320,7 @@ impl TermManager {
             created_at: ts,
             alive: true,
             exit_code: None,
+            linked: true,
         };
         let io = Arc::new(Mutex::new(TermIo {
             ring: RingBuf::new(),
@@ -342,7 +361,14 @@ impl TermManager {
             }
             st.terms.insert(
                 id.clone(),
-                Term { info: info.clone(), master: pair.master, writer, killer, io },
+                Term {
+                    info: info.clone(),
+                    master: pair.master,
+                    writer,
+                    killer,
+                    io,
+                    geometry: None,
+                },
             );
             st.order.push(id.clone());
         }
@@ -409,6 +435,7 @@ impl TermManager {
             if let Some(vp) = app.get_webview_window("terminal") {
                 let _ = vp.hide();
             }
+            set_link_enabled(false);
         }
         logging::log(&format!("TERM close id={id}"));
         self.emit(app);
@@ -529,6 +556,9 @@ impl TermManager {
     pub fn select<R: Runtime>(&self, app: &AppHandle<R>, id: Option<String>) -> Result<(), String> {
         match id {
             Some(id) => {
+                // The outgoing terminal keeps where its viewport ended up,
+                // including moves that skip the drag loop, such as Aero Snap.
+                self.remember_geometry(app);
                 {
                     let mut st = self.lock();
                     if !st.terms.contains_key(&id) {
@@ -543,15 +573,17 @@ impl TermManager {
                         let _ = panel.show();
                     }
                 }
-                show_viewport(app, true);
+                self.show_selected(app, true);
                 self.emit(app);
                 Ok(())
             }
             None => {
+                self.remember_geometry(app);
                 self.lock().selected = None;
                 if let Some(vp) = app.get_webview_window("terminal") {
                     let _ = vp.hide();
                 }
+                set_link_enabled(false);
                 self.emit(app);
                 Ok(())
             }
@@ -679,10 +711,78 @@ impl TermManager {
         if panel_visible {
             if self.lock().selected.is_some() {
                 // No focus steal — the user's gesture targeted the panel.
-                show_viewport(app, false);
+                self.show_selected(app, false);
             }
-        } else if let Some(vp) = app.get_webview_window("terminal") {
-            let _ = vp.hide();
+        } else {
+            self.remember_geometry(app);
+            if let Some(vp) = app.get_webview_window("terminal") {
+                let _ = vp.hide();
+            }
+            set_link_enabled(false);
+        }
+    }
+
+    /// Link or unlink the viewport and the panel for terminal `id`. Neither
+    /// window moves: turning the link on adopts the offset they have now.
+    pub fn set_linked<R: Runtime>(&self, app: &AppHandle<R>, id: &str, linked: bool) -> Result<(), String> {
+        let is_selected = {
+            let mut st = self.lock();
+            let t = st
+                .terms
+                .get_mut(id)
+                .ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            t.info.linked = linked;
+            st.selected.as_deref() == Some(id)
+        };
+        if is_selected {
+            self.remember_geometry(app);
+            let shown = app
+                .get_webview_window("terminal")
+                .and_then(|vp| vp.is_visible().ok())
+                .unwrap_or(false);
+            set_link_enabled(linked && shown);
+        }
+        logging::log(&format!("TERM link id={id} linked={linked}"));
+        self.emit(app);
+        Ok(())
+    }
+
+    /// Records the current visible rects of the viewport and the panel for the
+    /// selected terminal, so the next show puts the viewport back there. Does
+    /// nothing while the viewport is hidden, because its rect then belongs to
+    /// no terminal. `win::link_drag` calls this when a move or resize of
+    /// either window ends.
+    pub fn remember_geometry<R: Runtime>(&self, app: &AppHandle<R>) {
+        let Some(mem) = current_geometry(app) else {
+            return;
+        };
+        let mut st = self.lock();
+        if let Some(id) = st.selected.clone() {
+            if let Some(t) = st.terms.get_mut(&id) {
+                t.geometry = Some(mem);
+            }
+        }
+    }
+
+    /// Shows the viewport for the selected terminal, placed from that
+    /// terminal's link flag and remembered geometry, and records where it went.
+    fn show_selected<R: Runtime>(&self, app: &AppHandle<R>, focus: bool) {
+        let (id, linked, memory) = {
+            let st = self.lock();
+            let Some(id) = st.selected.clone() else {
+                return;
+            };
+            let Some(t) = st.terms.get(&id) else {
+                return;
+            };
+            (id, t.info.linked, t.geometry)
+        };
+        let placed = show_viewport(app, focus, linked, memory);
+        set_link_enabled(linked);
+        if let Some(mem) = placed {
+            if let Some(t) = self.lock().terms.get_mut(&id) {
+                t.geometry = Some(mem);
+            }
         }
     }
 
@@ -702,64 +802,128 @@ fn attended(selected: Option<&str>, tid: &str, visible: bool, foreground: bool) 
     selected == Some(tid) && visible && foreground
 }
 
-/// Position the viewport beside the panel (recomputed every show — the panel
-/// may have moved monitors) and show it.
-fn show_viewport<R: Runtime>(app: &AppHandle<R>, focus: bool) {
+/// Places the viewport and shows it, then returns the visible rects it placed
+/// the viewport at and found the panel at. `None` means placement failed and
+/// the viewport was shown wherever it was.
+///
+/// `memory` is the selected terminal's remembered geometry. Without it, the
+/// viewport snaps flush beside the panel on the roomier side. With it, a linked
+/// terminal gets its remembered offset from the panel's current position, and
+/// moves to the panel's other side if that offset would leave the monitor. An
+/// unlinked terminal goes back to its remembered rect, pulled onto the nearest
+/// monitor's work area if that rect is now off-screen.
+fn show_viewport<R: Runtime>(
+    app: &AppHandle<R>,
+    focus: bool,
+    linked: bool,
+    memory: Option<ViewportMemory>,
+) -> Option<ViewportMemory> {
     let (Some(panel), Some(vp)) = (
         app.get_webview_window("main"),
         app.get_webview_window("terminal"),
     ) else {
-        return;
+        return None;
     };
     #[cfg(windows)]
-    {
-        // Outer rect of a window, and its visible rect (DWM extended frame
-        // bounds), falling back to the outer rect if the DWM query fails.
-        fn rects<R: Runtime>(w: &tauri::WebviewWindow<R>) -> Option<(placement::Rect, placement::Rect)> {
-            let pos = w.outer_position().ok()?;
-            let size = w.outer_size().ok()?;
-            let outer = placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 };
-            let hwnd = w.hwnd().ok()?.0 as isize;
-            let visible = crate::win::monitor::visible_bounds_of(hwnd)
-                .map(|(x, y, w, h)| placement::Rect { x, y, w, h })
-                .unwrap_or(outer);
-            Some((outer, visible))
-        }
-        let placed = (|| {
-            let (_, panel_vis) = rects(&panel)?;
-            let (vp_outer, vp_vis) = rects(&vp)?;
-            let inner = vp.inner_size().ok()?;
-            let inner = (inner.width as i32, inner.height as i32);
-            let hwnd = panel.hwnd().ok()?.0 as isize;
-            let (wx, wy, ww, wh) = crate::win::monitor::work_area_of(hwnd)?;
-            // Keep the user's last viewport width (the window-state plugin
-            // persists it); only the position is always recomputed. All
-            // placement math runs on visible rects, and `to_window_coords`
-            // adds the frame back. Mixing outer and inner sizes made the
-            // viewport creep wider on every switch and stand 13 px taller
-            // than the panel.
-            let target = placement::place_viewport(
-                panel_vis,
-                placement::Rect { x: wx, y: wy, w: ww, h: wh },
-                vp_vis.w,
-                GAP,
-            );
-            Some((placement::to_window_coords(target, vp_vis, vp_outer, inner), inner))
-        })();
-        if let Some(((x, y, w, h), cur)) = placed {
-            let _ = vp.set_position(tauri::PhysicalPosition::new(x, y));
-            // Only resize when the size actually changes — a redundant set_size
-            // fires a resize event → xterm fit() → term_resize reflow for no
-            // reason on a plain switch.
-            if (w, h) != cur {
-                let _ = vp.set_size(tauri::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+    let placed = (|| {
+        use placement::Rect;
+        let (_, panel_vis) = window_rects(&panel)?;
+        let (vp_outer, vp_vis) = window_rects(&vp)?;
+        let inner = vp.inner_size().ok()?;
+        let inner = (inner.width as i32, inner.height as i32);
+        let hwnd = panel.hwnd().ok()?.0 as isize;
+        let (wx, wy, ww, wh) = crate::win::monitor::work_area_of(hwnd)?;
+        let work = Rect { x: wx, y: wy, w: ww, h: wh };
+        // All placement math runs on visible rects, and `to_window_coords`
+        // adds the frame back. Mixing outer and inner sizes made the viewport
+        // creep wider on every switch and stand 13 px taller than the panel.
+        let target = match memory {
+            Some(m) if linked => {
+                let rel = placement::relation_of(m.panel, m.vp);
+                placement::follow(panel_vis, rel, (m.vp.w, m.vp.h), work).0
             }
+            Some(m) => {
+                let (x, y, w, h) = crate::win::monitor::work_area_of_rect(m.vp.x, m.vp.y, m.vp.w, m.vp.h)?;
+                placement::clamp_into(m.vp, Rect { x, y, w, h })
+            }
+            // Keep the viewport's current width, which the window-state
+            // plugin persists across launches.
+            None => placement::place_viewport(panel_vis, work, vp_vis.w, GAP),
+        };
+        let (x, y, w, h) = placement::to_window_coords(target, vp_vis, vp_outer, inner);
+        // Moving onto a monitor with a different DPI makes Windows rescale the
+        // window, so the size must be set again even when it looks unchanged.
+        let vp_hwnd = vp.hwnd().ok()?.0 as isize;
+        let changes_monitor = crate::win::monitor::work_area_of(vp_hwnd)
+            != crate::win::monitor::work_area_of_rect(target.x, target.y, target.w, target.h);
+        let _ = vp.set_position(tauri::PhysicalPosition::new(x, y));
+        // Otherwise only resize when the size actually changes — a redundant
+        // set_size fires a resize event → xterm fit() → term_resize reflow for
+        // no reason on a plain switch.
+        if changes_monitor || (w, h) != inner {
+            let _ = vp.set_size(tauri::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
         }
-    }
+        Some(ViewportMemory { vp: target, panel: panel_vis })
+    })();
+    #[cfg(not(windows))]
+    let placed = {
+        let _ = (&panel, linked, memory);
+        None
+    };
     let _ = vp.show();
     if focus {
         let _ = vp.set_focus();
     }
+    placed
+}
+
+/// Outer rect of a window, and its visible rect (DWM extended frame bounds),
+/// falling back to the outer rect if the DWM query fails.
+#[cfg(windows)]
+fn window_rects<R: Runtime>(w: &tauri::WebviewWindow<R>) -> Option<(placement::Rect, placement::Rect)> {
+    let pos = w.outer_position().ok()?;
+    let size = w.outer_size().ok()?;
+    let outer = placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 };
+    let hwnd = w.hwnd().ok()?.0 as isize;
+    let visible = crate::win::monitor::visible_bounds_of(hwnd)
+        .map(|(x, y, w, h)| placement::Rect { x, y, w, h })
+        .unwrap_or(outer);
+    Some((outer, visible))
+}
+
+/// The visible rects of the viewport and the panel right now. `None` unless
+/// both windows are shown and neither is minimized or maximized, because only
+/// then do the rects describe where the user placed the windows. When the
+/// tray hides the dock, the panel is already hidden by the time this runs, and
+/// a hidden window's frame bounds may not match what was on screen.
+fn current_geometry<R: Runtime>(app: &AppHandle<R>) -> Option<ViewportMemory> {
+    let vp = app.get_webview_window("terminal")?;
+    let panel = app.get_webview_window("main")?;
+    let normal = |w: &tauri::WebviewWindow<R>| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(true)
+            && !w.is_maximized().unwrap_or(true)
+    };
+    if !normal(&vp) || !normal(&panel) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let (_, vp) = window_rects(&vp)?;
+        let (_, panel) = window_rects(&panel)?;
+        Some(ViewportMemory { vp, panel })
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Turns linked dragging on or off (`win::link_drag`). It should be on exactly
+/// while the viewport is shown for a linked terminal.
+fn set_link_enabled(on: bool) {
+    #[cfg(windows)]
+    crate::win::link_drag::set_enabled(on);
+    #[cfg(not(windows))]
+    let _ = on;
 }
 
 /// Pump PTY output into the ring + the attached channel until EOF. A failed

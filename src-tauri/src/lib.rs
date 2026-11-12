@@ -201,6 +201,7 @@ pub fn run() {
             commands::term::term_rename,
             commands::term::term_reorder,
             commands::term::term_promote,
+            commands::term::term_set_linked,
             commands::term::term_list,
             commands::term::term_media_list
         ])
@@ -244,6 +245,26 @@ pub fn run() {
                 match vp.hwnd() {
                     Ok(h) => win::topmost::init_viewport(h.0 as isize),
                     Err(e) => logging::log(&format!("pin: could not resolve viewport HWND: {e}")),
+                }
+            }
+            // Linked dragging: while the selected terminal is linked, dragging
+            // the panel or the viewport moves the other one too. The callback
+            // records where the viewport ended up after every move or resize.
+            #[cfg(windows)]
+            if let (Some(dock), Some(vp)) =
+                (app.get_webview_window("main"), app.get_webview_window("terminal"))
+            {
+                if let (Ok(d), Ok(v)) = (dock.hwnd(), vp.hwnd()) {
+                    let handle = app.handle().clone();
+                    win::link_drag::init(
+                        d.0 as isize,
+                        v.0 as isize,
+                        Box::new(move || {
+                            if let Some(mgr) = handle.try_state::<term::TermManager>() {
+                                mgr.remember_geometry(&handle);
+                            }
+                        }),
+                    );
                 }
             }
             // The Settings window must float above the dock when in front, even

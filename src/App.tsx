@@ -205,11 +205,14 @@ function App() {
 
   return (
     <main className="relative flex h-screen w-screen flex-col bg-background text-foreground">
+      {/* "deep" makes the whole header, title text included, a drag handle.
+          A bare attribute only drags when the header element itself is
+          clicked. Buttons inside still click, because Tauri skips them. */}
       <header
-        data-tauri-drag-region
+        data-tauri-drag-region="deep"
         className="flex select-none items-center justify-between border-b border-border px-4 py-3"
       >
-        <div data-tauri-drag-region className="flex items-baseline gap-2">
+        <div className="flex items-baseline gap-2">
           <h1 className="text-sm font-semibold tracking-tight">Claude Dock</h1>
         </div>
         <div className="flex items-center gap-1">

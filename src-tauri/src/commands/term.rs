@@ -118,6 +118,18 @@ pub fn term_promote(
     mgr.promote(&app, pids.inner(), &id, resume_session_id.as_deref())
 }
 
+/// Link or unlink the viewport and the dock panel for terminal `id`. Linked,
+/// dragging either window moves both. Neither window moves when this is called.
+#[tauri::command]
+pub fn term_set_linked(
+    app: AppHandle,
+    mgr: State<'_, TermManager>,
+    id: String,
+    linked: bool,
+) -> Result<(), String> {
+    mgr.set_linked(&app, &id, linked)
+}
+
 /// Seed both webviews on mount — same payload shape as `terminals-update`.
 #[tauri::command]
 pub fn term_list(mgr: State<'_, TermManager>) -> TerminalsPayload {
