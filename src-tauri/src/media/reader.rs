@@ -171,7 +171,8 @@ impl MediaReader {
 
     /// Reports each existing video file named in the record's message text,
     /// once per file per session. A relative name resolves against the
-    /// record's `cwd`.
+    /// record's `cwd`. Each place a name appears gives several candidates
+    /// (see `video_candidates`), and the first one that exists is used.
     fn collect_videos(&mut self, record: &Value, content: &Value, out: &mut Vec<MediaItem>) {
         let cwd = record.get("cwd").and_then(Value::as_str).unwrap_or_default();
         let timestamp = record
@@ -181,8 +182,12 @@ impl MediaReader {
         let mut texts = Vec::new();
         collect_strings(content, &mut texts);
         for text in texts {
-            for name in video_names(text) {
-                let Some(path) = resolve_video(cwd, &name).filter(|p| p.is_file()) else {
+            for group in video_candidates(text) {
+                let Some(path) = group
+                    .iter()
+                    .filter_map(|name| resolve_video(cwd, name))
+                    .find(|p| p.is_file())
+                else {
                     continue;
                 };
                 let shown = path.to_string_lossy().into_owned();
@@ -370,23 +375,128 @@ fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-/// The words in `text` that end in a video extension. Words are split at
-/// whitespace and at quotes, backticks, brackets, `=`, `,`, `|` and `*`.
-/// Trailing sentence punctuation and a `file:` prefix are removed. A path
-/// that contains a space is not found.
-fn video_names(text: &str) -> Vec<String> {
-    let is_break = |c: char| c.is_whitespace() || "\"'`()[]{}<>=,|*".contains(c);
-    text.split(is_break)
-        .map(|w| w.trim_end_matches(['.', ':', ';', '!', '?']))
-        .map(|w| w.trim_start_matches("file:///").trim_start_matches("file://"))
-        .filter(|w| {
-            let lower = w.to_ascii_lowercase();
-            VIDEO_EXTENSIONS
-                .iter()
-                .any(|ext| lower.len() > ext.len() + 1 && lower.ends_with(&format!(".{ext}")))
-        })
-        .map(str::to_string)
-        .collect()
+/// Characters that end a file name when they stand next to it in prose or a
+/// command line: quotes, backticks, brackets, `=`, `,`, `|` and `*`.
+const NAME_BREAKS: &str = "\"'`()[]{}<>=,|*";
+
+/// How many words before a video name a path with spaces may start.
+const MAX_SPACED_WORDS: usize = 4;
+
+fn ends_with_video_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    VIDEO_EXTENSIONS
+        .iter()
+        .any(|ext| lower.len() > ext.len() + 1 && lower.ends_with(&format!(".{ext}")))
+}
+
+/// `name` without surrounding quotes and brackets, trailing sentence
+/// punctuation, or a `file:` prefix.
+fn clean_name(name: &str) -> &str {
+    name.trim()
+        .trim_start_matches(|c| NAME_BREAKS.contains(c))
+        .trim_end_matches(|c| NAME_BREAKS.contains(c) || ".:;!?".contains(c))
+        .trim_start_matches("file:///")
+        .trim_start_matches("file://")
+}
+
+/// The part of `word` after its last `NAME_BREAKS` character, as in
+/// `out=clip.mp4` or `(D:\My`.
+fn after_break(word: &str) -> &str {
+    word.rsplit(|c| NAME_BREAKS.contains(c)).next().unwrap_or(word)
+}
+
+/// `text` with each `%XX` escape decoded, as a markdown link encodes a space.
+fn percent_decode(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The places in `text` that may name a video file. Each place gives a group
+/// of candidate names, longest first. The caller uses the first candidate in
+/// a group that exists, so a wrong candidate costs one existence check.
+///
+/// - A span in double quotes, single quotes or backticks is one candidate, so
+///   a quoted path may contain spaces.
+/// - The target of a markdown link, `[text](target)`, is one candidate.
+/// - An unquoted word that ends in a video extension gives the word itself,
+///   and the word extended backwards across up to `MAX_SPACED_WORDS` words.
+///   That finds `D:\My Videos\a.mp4` written without quotes.
+///
+/// A candidate that contains `%` is followed by its percent-decoded form.
+fn video_candidates(text: &str) -> Vec<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut push = |names: Vec<String>| {
+        let mut group: Vec<String> = Vec::new();
+        for name in names {
+            if !ends_with_video_ext(&name) {
+                continue;
+            }
+            let decoded = name.contains('%').then(|| percent_decode(&name));
+            for n in std::iter::once(name).chain(decoded) {
+                if !group.contains(&n) {
+                    group.push(n);
+                }
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+    };
+
+    // Quoted spans. An apostrophe in prose can pair with the wrong quote, but
+    // such a span rarely ends in a video extension, and if it does the
+    // existence check rejects it.
+    for quote in ['"', '\'', '`'] {
+        for inner in text.split(quote).skip(1).step_by(2) {
+            push(vec![clean_name(inner).to_string()]);
+        }
+    }
+
+    // Markdown link targets.
+    let mut rest = text;
+    while let Some(i) = rest.find("](") {
+        let after = &rest[i + 2..];
+        if let Some(j) = after.find(')') {
+            push(vec![clean_name(&after[..j]).to_string()]);
+        }
+        rest = after;
+    }
+
+    // Unquoted words.
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (i, word) in words.iter().enumerate() {
+        let whole = clean_name(word);
+        let last = after_break(whole);
+        if !ends_with_video_ext(last) {
+            continue;
+        }
+        let mut names = Vec::new();
+        for k in (1..=MAX_SPACED_WORDS.min(i)).rev() {
+            let first = after_break(words[i - k]);
+            let mut parts = vec![first];
+            parts.extend(&words[i - k + 1..i]);
+            parts.push(whole);
+            names.push(parts.join(" "));
+        }
+        names.push(whole.to_string());
+        names.push(last.to_string());
+        push(names);
+    }
+    groups
 }
 
 /// Whether a path names a network share or a device namespace.
@@ -605,14 +715,44 @@ mod tests {
     }
 
     #[test]
-    fn video_names_split_words_and_trim_punctuation() {
-        assert_eq!(
-            video_names(r#"saved to "out/a.mp4", then b.MOV. (c.m4v) d.mp4x e.mp4:"#),
-            vec!["out/a.mp4", "b.MOV", "c.m4v", "e.mp4"]
-        );
-        assert!(video_names(".mp4 alone").is_empty());
+    fn candidates_trim_punctuation_and_try_longer_names_first() {
+        let groups = video_candidates("then b.MOV. (c.m4v) d.mp4x out=e.mp4:");
+        let firsts: Vec<&str> = groups.iter().map(|g| g.last().unwrap().as_str()).collect();
+        assert_eq!(firsts, vec!["b.MOV", "c.m4v", "e.mp4"]);
+        // The longest extension across earlier words comes first.
+        let spaced = video_candidates(r"saved to D:\My Videos\a.mp4");
+        assert_eq!(spaced[0][0], r"saved to D:\My Videos\a.mp4");
+        assert!(spaced[0].contains(&r"D:\My Videos\a.mp4".to_string()));
+        assert!(video_candidates(".mp4 alone").is_empty());
+        assert_eq!(percent_decode("a%20b%2"), "a b%2");
         assert_eq!(resolve_video(r"\\host\share", "a.mp4"), None);
         assert_eq!(resolve_video("", r"\\host\a.mp4"), None);
+    }
+
+    /// Each way of writing a path with spaces finds the one real file.
+    #[test]
+    fn video_paths_with_spaces_are_found() {
+        let fx = Fixture::new("video-spaces");
+        let folder = fx.root.join("My Videos");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a b.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let cwd = fx.root.to_string_lossy().into_owned();
+        let abs = file.to_string_lossy().into_owned();
+        let texts = [
+            format!("Rendered to {abs} just now."),
+            r#"Rendered to "My Videos/a b.mp4"."#.to_string(),
+            "Rendered to `My Videos\\a b.mp4`".to_string(),
+            "See [the clip](My%20Videos/a%20b.mp4).".to_string(),
+        ];
+        for text in texts {
+            fx.append(&assistant_text("s", &cwd, &text));
+            // A new reader each time, because a file is reported only once.
+            let items = fx.reader().poll().unwrap();
+            assert_eq!(items.len(), 1, "{text}");
+            assert_eq!(items[0].path.to_lowercase(), abs.to_lowercase(), "{text}");
+            std::fs::write(&fx.transcript, b"").unwrap();
+        }
     }
 
     #[test]
