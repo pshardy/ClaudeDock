@@ -101,7 +101,7 @@ export function GroupHeading({
           }}
           aria-label="Group name"
           placeholder={group.folderLabel}
-          className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
+          className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-yellow-200/85 outline-none"
         />
       </div>
     );
@@ -122,14 +122,21 @@ export function GroupHeading({
       aria-expanded={!collapsed}
       className={cn(
         HEADER_CLASS,
-        "text-left text-muted-foreground transition-colors hover:text-foreground",
+        "group/heading text-left text-muted-foreground transition-colors hover:text-foreground",
         dragKey != null && "touch-none select-none",
         dragging && "bg-accent text-foreground",
       )}
     >
       <Chevron className="h-3 w-3 shrink-0" />
       <Icon className="h-3 w-3 shrink-0" />
-      <span className="truncate font-medium text-foreground">{label}</span>
+      <span
+        className={cn(
+          "truncate font-medium text-yellow-200/85 transition-colors group-hover/heading:text-yellow-100",
+          dragging && "text-yellow-100",
+        )}
+      >
+        {label}
+      </span>
       {/* Only when another heading shows the same name. */}
       {group.qualifier && (
         <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>

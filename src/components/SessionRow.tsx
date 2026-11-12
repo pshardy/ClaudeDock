@@ -39,7 +39,6 @@ import {
   FileText,
   FileX,
   SquareTerminal,
-  Terminal,
 } from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
 import { StatusBadge } from "./StatusBadge";
@@ -62,8 +61,7 @@ const STATUS_STALE_MS = 15 * 60 * 1000;
 // "SDK", a verbatim unknown entrypoint (e.g. a future "claude-rider") — or
 // "Dock" when the actor tags a session as living in one of our own terminals.
 function hostIcon(host: string): ComponentType<{ className?: string }> {
-  if (host === "Dock") return SquareTerminal;
-  if (host === "CLI") return Terminal;
+  if (host === "Dock" || host === "CLI") return SquareTerminal;
   if (host === "Desktop") return AppWindow;
   return Code; // VS Code, JetBrains IDEs, SDK, and unknown hosts
 }
@@ -281,7 +279,7 @@ export function SessionRow({
           the host icon reads as belonging to the name. Anything stacked below it
           then lines up with the metadata line. */}
       <div className="flex shrink-0 flex-col items-center gap-1 self-start pt-0.5">
-        <Icon className="h-4 w-4 text-muted-foreground" />
+        <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         {/* Only when this session carries its OWN answer, not when it happens to
             agree with the Plan review setting. The icon says which way it is set,
             so an override that switches plan review off doesn't read as "on". */}
@@ -323,7 +321,7 @@ export function SessionRow({
                 if (e.key === "Escape") setEditing(false);
               }}
               aria-label="Session name"
-              className="w-full min-w-0 border-b border-ring bg-transparent text-sm font-medium text-foreground outline-none"
+              className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
             />
           ) : (
             <span
@@ -334,7 +332,7 @@ export function SessionRow({
                 if (!ended) startRename();
               }}
               title={ended ? displayName : `${displayName} — double-click to rename`}
-              className="truncate text-sm font-medium text-foreground"
+              className="truncate text-xs font-medium text-foreground"
             >
               {displayName}
             </span>
@@ -346,7 +344,7 @@ export function SessionRow({
         {/* overflow-hidden is the hard stop: the path truncates (it has min-w-0,
             so it can shrink to ellipsis), and anything still over budget clips
             at this box rather than painting across the status badge. */}
-        <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-xs text-muted-foreground">
+        <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
           {/* Under a repo heading this is the subfolder the session runs in, and
               empty for the common case of running at the root — the space then
               goes to the model and the context reading instead. */}
