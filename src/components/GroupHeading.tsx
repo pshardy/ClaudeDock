@@ -104,7 +104,7 @@ export function GroupHeading({
           }}
           aria-label="Group name"
           placeholder={group.folderLabel}
-          className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-yellow-200/85 outline-none"
+          className="w-full min-w-0 border-b border-ring bg-transparent text-xs font-medium text-foreground outline-none"
         />
       </div>
     );
@@ -132,10 +132,13 @@ export function GroupHeading({
     >
       <Chevron className="h-3 w-3 shrink-0" />
       <Icon className="h-3 w-3 shrink-0" />
+      {/* Small uppercase letters set the name apart from the session and
+          terminal names in the rows, which are mixed case. Color stays
+          neutral, because every accent color in the panel means a status. */}
       <span
         className={cn(
-          "truncate font-medium text-yellow-200/85 transition-colors group-hover/heading:text-yellow-100",
-          dragging && "text-yellow-100",
+          "truncate text-[11px] font-semibold uppercase tracking-wide text-foreground/75 transition-colors group-hover/heading:text-foreground",
+          dragging && "text-foreground",
         )}
       >
         {label}
@@ -155,6 +158,9 @@ export function GroupHeading({
           {group.waiting} waiting
         </span>
       )}
+      {/* A thin line fills the rest of the width, so the heading reads as a
+          divider between groups instead of as another row. */}
+      <span aria-hidden className="ml-1 h-px min-w-3 flex-1 bg-border" />
     </button>
   );
 }
