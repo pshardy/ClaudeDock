@@ -73,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 /// Every refresh session we've spawned this run, mapped to the epoch ms of its
 /// last usage report (0 = none yet). The watcher actor reads the keys to drop
@@ -664,13 +664,42 @@ fn send(writer: &SharedWriter, bytes: &[u8]) {
 
 /// The dedicated, project-config-free folder the hidden session runs in — no
 /// project CLAUDE.md / settings to load, which keeps the session light. Created
-/// (if absent) by `spawn`, under the app data dir.
+/// (if absent) by `spawn`, under the release build's app data dir. A debug build
+/// uses a sibling folder there, so the release build's recent-folders menu,
+/// which excludes its whole app data dir, never offers the debug folder.
 fn refresh_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("No app data dir: {e}"))?
-        .join("refresh"))
+    Ok(crate::devbuild::release_data_dir(app)
+        .ok_or("No app data dir")?
+        .join(crate::devbuild::REFRESH_DIR))
+}
+
+/// The refresh folders of both builds, lowercased with backslash separators.
+/// A session whose cwd is one of these is a hidden usage-refresh session, even
+/// when the other build started it and this build's `RefreshRegistry` does not
+/// know its id.
+pub fn hidden_roots<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
+    let Some(base) = crate::devbuild::release_data_dir(app) else {
+        return Vec::new();
+    };
+    crate::devbuild::REFRESH_DIRS
+        .iter()
+        .map(|name| normalize_dir(&base.join(name).to_string_lossy()))
+        .collect()
+}
+
+/// Whether `cwd` is one of `roots` (from `hidden_roots`) or inside one.
+/// Compares whole path segments, ignoring case and the separator style.
+pub fn is_hidden_cwd(cwd: &str, roots: &[String]) -> bool {
+    let cwd = normalize_dir(cwd);
+    roots.iter().any(|root| {
+        cwd == *root || cwd.strip_prefix(root.as_str()).is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+/// Lowercase, backslash separators, and no trailing separator.
+fn normalize_dir(path: &str) -> String {
+    let p = path.replace('/', "\\").to_lowercase();
+    p.trim_end_matches('\\').to_string()
 }
 
 /// Drain PTY output until EOF (see `spawn` for why it must be read at all),
@@ -916,6 +945,21 @@ fn gen_refresh_uuid() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_cwd_matches_either_builds_refresh_folder() {
+        let roots = vec![
+            normalize_dir(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh"),
+            normalize_dir(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh-devbuild"),
+        ];
+        // Case and separator style differ from the root.
+        assert!(is_hidden_cwd(r"c:/users/u/appdata/roaming/com.claudedock.dev/refresh", &roots));
+        assert!(is_hidden_cwd(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh-devbuild\", &roots));
+        assert!(is_hidden_cwd(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh\sub", &roots));
+        // A sibling whose name only starts with a root's name is not hidden.
+        assert!(!is_hidden_cwd(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh2", &roots));
+        assert!(!is_hidden_cwd(r"D:\Dev\ClaudeDock", &roots));
+    }
 
     /// `plan` with the fixed timing knobs; tests vary only the interesting axes
     /// (liveness, a running cycle, time since last action, whether that action

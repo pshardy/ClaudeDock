@@ -43,7 +43,21 @@ const SCHEMA_VERSION: u32 = 2;
 /// answers as soon as it registers the plan, so this only has to cover process
 /// wake-up. No ack means no dock, or a wedged one: hand back to the terminal.
 const ACK_TIMEOUT_MS: u64 = 1500;
+
+/// The dock's named pipe. A debug helper talks to a debug dock only. Keep in
+/// step with `ipc::named_pipe::PIPE_NAME`.
+#[cfg(not(debug_assertions))]
 const PIPE_NAME: &str = r"\\.\pipe\claude-dock";
+#[cfg(debug_assertions)]
+const PIPE_NAME: &str = r"\\.\pipe\claude-dock-dev";
+
+/// The fallback log, inside Claude Code's config directory, for events the
+/// pipe could not take. A debug helper writes its own file, so the release
+/// dock never replays debug events. Keep in step with `devbuild::EVENTS_FILE`.
+#[cfg(not(debug_assertions))]
+const EVENTS_FILE: &str = "claude-dock-events.jsonl";
+#[cfg(debug_assertions)]
+const EVENTS_FILE: &str = "claude-dock-dev-events.jsonl";
 
 fn main() {
     // argv[1] is the hook name passed by the installed hook command.
@@ -338,8 +352,9 @@ fn write_to_pipe(line: &str) -> std::io::Result<()> {
 }
 
 /// Append the line to ~/.claude/claude-dock-events.jsonl (newline-terminated).
+/// A debug build appends to claude-dock-dev-events.jsonl instead.
 fn append_to_fallback(line: &str) -> std::io::Result<()> {
-    let path = claude_dir()?.join("claude-dock-events.jsonl");
+    let path = claude_dir()?.join(EVENTS_FILE);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

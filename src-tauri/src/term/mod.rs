@@ -260,6 +260,11 @@ impl TermManager {
         if let Some(ctl) = ctl_path() {
             cmd.env("CLAUDE_DOCK_CTL", ctl);
         }
+        // The pipe this dock serves, so a script that speaks the raw protocol
+        // reaches this dock. A debug build serves a different pipe from the
+        // release build. Documented in docs/terminal-api.md.
+        #[cfg(windows)]
+        cmd.env("CLAUDE_DOCK_PIPE", crate::ipc::PIPE_NAME);
         let mut child = pair
             .slave
             .spawn_command(cmd)

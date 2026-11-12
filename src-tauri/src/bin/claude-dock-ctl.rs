@@ -16,7 +16,12 @@ use std::io::{BufRead, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The dock's named pipe. A debug build of this tool controls a debug dock
+/// only. Keep in step with `ipc::named_pipe::PIPE_NAME`.
+#[cfg(not(debug_assertions))]
 const PIPE_NAME: &str = r"\\.\pipe\claude-dock";
+#[cfg(debug_assertions)]
+const PIPE_NAME: &str = r"\\.\pipe\claude-dock-dev";
 
 /// How long to keep retrying while every pipe instance is busy. The dock keeps
 /// one idle instance and makes the next as soon as a client connects, so a busy
@@ -131,7 +136,8 @@ fn main() -> ExitCode {
     };
     let request = match &cli {
         Cli::Help => {
-            print!("{HELP}");
+            // HELP names the release pipe. A debug build prints its own.
+            print!("{}", HELP.replace(r"\\.\pipe\claude-dock.", &format!("{PIPE_NAME}.")));
             return ExitCode::SUCCESS;
         }
         _ => build_request(&cli, &mint_request_id()),

@@ -61,6 +61,13 @@ pub fn recent<R: Runtime>(app: &AppHandle<R>) -> Vec<RecentProject> {
     if let Ok(data) = app.path().app_data_dir() {
         exclude.push(data);
     }
+    // The release build's app data dir holds both builds' usage-refresh folders.
+    // In a release build it is the same folder as above.
+    if let Some(release) = crate::devbuild::release_data_dir(app) {
+        if !exclude.contains(&release) {
+            exclude.push(release);
+        }
+    }
     scan(&claude_dir.join("projects"), &exclude, LIMIT)
 }
 

@@ -45,7 +45,14 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::oneshot;
 
+/// The dock's named pipe, for hook events and control requests. A debug build
+/// serves its own pipe, so it can run beside a release build without taking
+/// some of the release build's connections. Keep in step with the helpers in
+/// src/bin, which repeat this name.
+#[cfg(not(debug_assertions))]
 pub const PIPE_NAME: &str = r"\\.\pipe\claude-dock";
+#[cfg(debug_assertions)]
+pub const PIPE_NAME: &str = r"\\.\pipe\claude-dock-dev";
 
 /// Run the accept loop forever. Spawned once at startup; never returns under
 /// normal operation. A fatal pipe-creation error logs and exits the loop (the

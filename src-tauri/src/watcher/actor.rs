@@ -451,6 +451,15 @@ pub fn run<R: Runtime>(
         tray_waiting: 0,
     };
 
+    // Refresh sessions started by the other build (release or debug) are not in
+    // `refresh_registry`. They are recognized by their cwd, a refresh folder,
+    // and their ids are remembered here so their hooks and status reports are
+    // dropped too. Hooks only update sessions a poll has already admitted, so
+    // learning the id from the poll is early enough. One id per refresh press,
+    // so the set stays small.
+    let refresh_roots = crate::refresh::hidden_roots(&app);
+    let mut foreign_refresh: HashSet<String> = HashSet::new();
+
     while let Ok(msg) = rx.recv() {
         match msg {
             // The hidden usage-refresh session (see `crate::refresh`) is dropped
@@ -458,11 +467,14 @@ pub fn run<R: Runtime>(
             // but NOT from `Usage` below, which is the whole reason it exists (and
             // account usage is global anyway).
             WatcherMsg::Poll(snapshots) => {
-                let snapshots = hide_refresh(snapshots, &refresh_registry);
+                let snapshots =
+                    hide_refresh(snapshots, &refresh_registry, &refresh_roots, &mut foreign_refresh);
                 apply_poll(&app, &mut st, snapshots, &registry, &shell_pids)
             }
             WatcherMsg::Hook(sig) => {
-                if is_refresh(&refresh_registry, &sig.session_id) {
+                if is_refresh(&refresh_registry, &sig.session_id)
+                    || foreign_refresh.contains(&sig.session_id)
+                {
                     continue;
                 }
                 apply_hook(&app, &mut st, sig, &registry)
@@ -487,7 +499,9 @@ pub fn run<R: Runtime>(
                 apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry)
             }
             WatcherMsg::SessionStatus(stat) => {
-                if is_refresh(&refresh_registry, &stat.session_id) {
+                if is_refresh(&refresh_registry, &stat.session_id)
+                    || foreign_refresh.contains(&stat.session_id)
+                {
                     continue;
                 }
                 apply_session_status(&app, &mut st, stat, &registry)
@@ -506,15 +520,29 @@ fn is_refresh(reg: &crate::refresh::RefreshRegistry, id: &str) -> bool {
 }
 
 /// Drop the hidden refresh sessions from a poll batch before the actor tracks
-/// them, so they neither appear in the list nor fire notifications.
+/// them, so they neither appear in the list nor fire notifications. A session
+/// is hidden when its id is in `reg` (this build started it), or when its cwd
+/// is under one of `roots` (either build started it). Ids found by cwd are
+/// added to `foreign`, so the caller can drop their hooks and status reports.
 fn hide_refresh(
     snaps: Vec<SessionSnapshot>,
     reg: &crate::refresh::RefreshRegistry,
+    roots: &[String],
+    foreign: &mut HashSet<String>,
 ) -> Vec<SessionSnapshot> {
     let hidden = reg.lock().unwrap_or_else(|p| p.into_inner());
     snaps
         .into_iter()
-        .filter(|s| !hidden.contains_key(&s.session_id))
+        .filter(|s| {
+            if hidden.contains_key(&s.session_id) {
+                return false;
+            }
+            if crate::refresh::is_hidden_cwd(&s.cwd, roots) {
+                foreign.insert(s.session_id.clone());
+                return false;
+            }
+            true
+        })
         .collect()
 }
 
@@ -2119,9 +2147,31 @@ mod tests {
         refresh_snap.session_id = "refresh-id".into();
         let mut real_snap = test_fused().snap;
         real_snap.session_id = "real-session".into();
-        let out = hide_refresh(vec![refresh_snap, real_snap], &reg);
+        let mut foreign = HashSet::new();
+        let out = hide_refresh(vec![refresh_snap, real_snap], &reg, &[], &mut foreign);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].session_id, "real-session");
+        // A registered id is not "foreign": hooks for it are dropped via `reg`.
+        assert!(foreign.is_empty());
+    }
+
+    #[test]
+    fn hide_refresh_drops_the_other_builds_refresh_session_by_cwd() {
+        // The other build started this session, so `reg` does not know its id.
+        let reg = crate::refresh::new_refresh_registry();
+        let roots = vec![r"c:\appdata\com.claudedock.dev\refresh-devbuild".to_string()];
+        let mut other = test_fused().snap;
+        other.session_id = "other-build-refresh".into();
+        other.cwd = r"C:\AppData\com.claudedock.dev\refresh-devbuild".into();
+        let mut real = test_fused().snap;
+        real.session_id = "real".into();
+        real.cwd = r"D:\Dev\ClaudeDock".into();
+        let mut foreign = HashSet::new();
+        let out = hide_refresh(vec![other, real], &reg, &roots, &mut foreign);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].session_id, "real");
+        // Remembered, so the actor also drops this session's hooks and status.
+        assert!(foreign.contains("other-build-refresh"));
     }
 
     #[test]
@@ -2130,7 +2180,7 @@ mod tests {
         let reg = crate::refresh::new_refresh_registry();
         let mut s = test_fused().snap;
         s.session_id = "real".into();
-        let out = hide_refresh(vec![s], &reg);
+        let out = hide_refresh(vec![s], &reg, &[], &mut HashSet::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].session_id, "real");
     }

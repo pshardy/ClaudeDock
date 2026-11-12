@@ -52,6 +52,11 @@ fn skip_marker(app: &AppHandle) -> Option<PathBuf> {
         .map(|d| d.join("hook-consent-skipped"))
 }
 
+/// Why a debug build does not install hooks. settings.json is shared with the
+/// release build, and installing would point its hooks at the debug helper.
+const DEBUG_INSTALL_REFUSED: &str = "Debug build: hooks are not installed, because that \
+     would repoint the release build's hooks in settings.json at the debug helper.";
+
 /// Report whether the consent dialog should show, and the data to show in it.
 #[tauri::command]
 pub fn hook_consent_state(app: AppHandle) -> ConsentState {
@@ -96,7 +101,12 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
     let (status, detail) = match verify_result {
         Ok(st) if st.all_good() => ("ok", st.summary()),
         Ok(st) => {
-            if skip_marker(&app).map(|p| p.exists()).unwrap_or(false) {
+            // A debug build's helper lives in target/debug, so its hooks never
+            // match the release build's. Prompting would offer to repoint every
+            // session's hooks at the debug build, so report "skipped" instead.
+            if crate::devbuild::IS_DEBUG {
+                ("skipped", DEBUG_INSTALL_REFUSED.to_string())
+            } else if skip_marker(&app).map(|p| p.exists()).unwrap_or(false) {
                 (
                     "skipped",
                     "Hook setup was skipped; install later from the tray menu.".to_string(),
@@ -123,6 +133,10 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
 /// but also clears any prior skip marker so the state stays consistent.
 #[tauri::command]
 pub fn install_hooks(app: AppHandle) -> Result<String, String> {
+    if crate::devbuild::IS_DEBUG {
+        logging::log("hook install refused: debug build");
+        return Err(DEBUG_INSTALL_REFUSED.into());
+    }
     let (Some(settings), Some(helper)) = (hooks::settings_path(&app), hooks::helper_path()) else {
         return Err("Could not resolve settings.json or the helper path.".into());
     };

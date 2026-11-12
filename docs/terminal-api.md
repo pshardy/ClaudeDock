@@ -115,6 +115,8 @@ Windows PowerShell 5.1 drops double quotes that are inside an argument when it s
 
 A client opens `\\.\pipe\claude-dock` for reading and writing and writes one request: a JSON object on one line, ending in a newline. The dock answers with exactly one JSON line on the same connection, whether the request succeeded or failed. A client may send several requests on one connection, reading each reply before sending the next request. The text is UTF-8.
 
+A debug build of Claude Dock serves `\\.\pipe\claude-dock-dev` instead, so it can run beside a release build. A debug `claude-dock-ctl` talks to that pipe. Inside a dock terminal, `CLAUDE_DOCK_PIPE` holds the pipe of the dock that owns the terminal, and the examples below read it.
+
 The same pipe also carries Claude Code hook events from Claude Dock's hook helper. A line is treated as a control request when it is a JSON object with an `op` key.
 
 ### Requests
@@ -182,7 +184,10 @@ The dock keeps one idle pipe instance and creates the next one as soon as a clie
 ```python
 import json
 
-PIPE = r'\\.\pipe\claude-dock'
+import os
+
+# Inside a dock terminal, CLAUDE_DOCK_PIPE names the pipe of the dock that owns it.
+PIPE = os.environ.get('CLAUDE_DOCK_PIPE', r'\\.\pipe\claude-dock')
 
 def request(req):
     with open(PIPE, 'r+b', buffering=0) as pipe:
@@ -203,7 +208,9 @@ request({'op': 'term_close', 'request_id': 'py-2', 'id': handle})
 This example sends two requests on one connection:
 
 ```powershell
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'claude-dock', [System.IO.Pipes.PipeDirection]::InOut)
+# NamedPipeClientStream takes the short name, without the \\.\pipe\ prefix.
+$name = if ($env:CLAUDE_DOCK_PIPE) { $env:CLAUDE_DOCK_PIPE -replace '^\\\\\.\\pipe\\', '' } else { 'claude-dock' }
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, [System.IO.Pipes.PipeDirection]::InOut)
 $pipe.Connect(2000)
 $writer = New-Object System.IO.StreamWriter($pipe)
 $writer.AutoFlush = $true
@@ -233,6 +240,7 @@ Every dock terminal's shell, and everything started in it, has these variables:
 |---|---|
 | `CLAUDE_DOCK_TERMINAL_ID` | The terminal's own handle. |
 | `CLAUDE_DOCK_CTL` | The full path of `claude-dock-ctl.exe`. It is set only when that program sits beside the dock's own executable. |
+| `CLAUDE_DOCK_PIPE` | The full name of the pipe this dock serves, such as `\\.\pipe\claude-dock`. |
 | `FORCE_HYPERLINK` | `1`, which tells Claude Code that the terminal can show clickable links. |
 
 The rest of the environment is Claude Dock's own, which it inherited when it started. It is not the caller's environment. One exception applies when Claude Dock itself was started from inside a Claude session. In that case the dock removes the variables that describe that session, such as `CLAUDECODE` and `CLAUDE_CODE_CHILD_SESSION`, so a `claude` in a dock terminal starts as an independent session. User configuration such as `CLAUDE_CONFIG_DIR` is kept. The list is `PARENT_SESSION_VARS` in `src-tauri/src/term/mod.rs`. To pass a value to the command, put it in the command line, as in `--command '$env:MY_TASK = ''3''; .\start-agent.ps1'`.

@@ -15,9 +15,13 @@ mod win_toast;
 
 /// Our toast AppUserModelID. Matches the bundle identifier so dev builds (where
 /// we register it ourselves) and installed builds (where the notification plugin
-/// would stamp this same id) attribute toasts identically.
-#[cfg(windows)]
+/// would stamp this same id) attribute toasts identically. A debug build uses its
+/// own identifier, so registering it does not rewrite the release build's
+/// registry entry, whose IconUri points into the app data directory.
+#[cfg(all(windows, not(debug_assertions)))]
 const APP_USER_MODEL_ID: &str = "com.claudedock.dev";
+#[cfg(all(windows, debug_assertions))]
+const APP_USER_MODEL_ID: &str = crate::devbuild::IDENTIFIER;
 
 /// Register the toast identity (AUMID + "ClaudeDock" display name + icon) so
 /// Windows stops attributing our toasts to PowerShell. Call once at startup;

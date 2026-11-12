@@ -18,6 +18,8 @@ mod control;
 mod event_log;
 #[cfg(windows)]
 mod named_pipe;
+#[cfg(windows)]
+pub(crate) use named_pipe::PIPE_NAME;
 
 use crate::logging;
 use crate::watcher::{
@@ -35,7 +37,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, hook_tx: WatcherTx) {
         logging::log("hook ingestion disabled: cannot resolve the Claude config dir");
         return;
     };
-    let events_path = claude_dir.join("claude-dock-events.jsonl");
+    let events_path = claude_dir.join(crate::devbuild::EVENTS_FILE);
     let offset_path = app
         .path()
         .app_data_dir()

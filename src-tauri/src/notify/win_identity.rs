@@ -47,7 +47,12 @@ pub fn register<R: Runtime>(app: &AppHandle<R>, aumid: &str) {
 
     // The toast's launch URI uses the claudedock:// scheme; register it so a
     // click ShellExecutes back into this exe (single-instance routes the focus).
-    if let Err(e) = register_protocol() {
+    // The scheme has one handler per user. A debug build leaves it alone, so
+    // clicks on the release build's toasts keep opening the release exe. Clicks
+    // on a debug build's toasts go to whichever exe last registered the scheme.
+    if crate::devbuild::IS_DEBUG {
+        crate::logging::log("toast identity: debug build, claudedock:// registration skipped");
+    } else if let Err(e) = register_protocol() {
         crate::logging::log(&format!("toast identity: protocol registration failed: {e}"));
     }
 
@@ -55,7 +60,8 @@ pub fn register<R: Runtime>(app: &AppHandle<R>, aumid: &str) {
     let h = HSTRING::from(aumid);
     match unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(h.as_ptr())) } {
         Ok(()) => crate::logging::log(&format!(
-            "toast identity: AUMID={aumid} display=ClaudeDock icon={}",
+            "toast identity: AUMID={aumid} display={} icon={}",
+            crate::devbuild::DISPLAY_NAME,
             icon_path().map(|p| p.display().to_string()).unwrap_or_else(|| "<none>".into())
         )),
         Err(e) => {
@@ -85,7 +91,7 @@ fn spill_icon<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 /// Create HKCU\Software\Classes\AppUserModelId\<aumid> with DisplayName (+IconUri).
 fn register_aumid(aumid: &str, icon: Option<&Path>) -> Result<(), String> {
     with_key(&format!("Software\\Classes\\AppUserModelId\\{aumid}"), |k| {
-        set_sz(k, w!("DisplayName"), "Claude Dock")?;
+        set_sz(k, w!("DisplayName"), crate::devbuild::DISPLAY_NAME)?;
         if let Some(p) = icon {
             set_sz(k, w!("IconUri"), &p.to_string_lossy())?;
         }

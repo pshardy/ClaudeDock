@@ -6,6 +6,7 @@
 // running in the tray. Quit is explicit via the tray menu.
 
 mod commands;
+mod devbuild;
 mod hooks;
 mod ipc;
 mod logging;
@@ -390,7 +391,7 @@ pub fn run() {
                 autostart_item.clone(),
             )));
             let mut tray_builder = TrayIconBuilder::with_id(tray::TRAY_ID)
-                .tooltip("Claude Dock")
+                .tooltip(devbuild::DISPLAY_NAME)
                 .menu(&menu)
                 // Left-click should toggle the panel, not open the menu.
                 .show_menu_on_left_click(false)
@@ -532,6 +533,23 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
+        .run(app_context())
         .expect("error while running tauri application");
+}
+
+/// The Tauri context from `tauri.conf.json`. A debug build replaces the bundle
+/// identifier and the product name, so it can run beside a running release
+/// build. The identifier keys the single-instance lock, the app data and config
+/// directories, the window-state file, and the WebView2 data directory under
+/// %LOCALAPPDATA%. The product name keys the autostart Run entry. Without the override, a dev launch would hand its argv to the
+/// running release instance and exit, or share its files.
+fn app_context() -> tauri::Context<tauri::Wry> {
+    #[allow(unused_mut)]
+    let mut context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    {
+        context.config_mut().identifier = devbuild::IDENTIFIER.to_string();
+        context.package_info_mut().name = devbuild::PRODUCT_NAME.to_string();
+    }
+    context
 }

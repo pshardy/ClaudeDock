@@ -13,7 +13,9 @@ REM ============================================================
 setlocal
 cd /d "%~dp0"
 
-set "LOGFILE=%APPDATA%\com.claudedock.dev\debug.log"
+REM A debug build uses the identifier com.claudedock.devbuild (see
+REM src-tauri/src/devbuild.rs), so it can run beside the release build.
+set "LOGFILE=%APPDATA%\com.claudedock.devbuild\debug.log"
 
 echo Starting ClaudeDock dev build...
 echo Watcher log: %LOGFILE%
@@ -22,6 +24,11 @@ echo.
 REM Tail the detection log in a separate window (waits for the
 REM file to appear on first run). Closes when you close it.
 start "ClaudeDock Log" powershell -NoExit -Command "$f='%LOGFILE%'; while (-not (Test-Path $f)) { Start-Sleep -Milliseconds 300 }; Get-Content -Wait $f"
+
+REM Build every binary first. `tauri dev` rebuilds only the app, so a stale
+REM debug claude-dock-ctl or claude-dock-hook could still use the release pipe.
+call cargo build --manifest-path src-tauri\Cargo.toml --bins
+if errorlevel 1 exit /b 1
 
 REM Run the app. This blocks until you stop it (Ctrl+C).
 call pnpm tauri dev
