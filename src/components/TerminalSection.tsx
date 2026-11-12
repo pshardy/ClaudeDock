@@ -29,11 +29,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { cn } from "@/lib/utils";
 import { parentPath, relativeTime } from "@/lib/format";
 import { TerminalRow } from "./TerminalRow";
+import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useTerminals } from "@/store/terminals";
 import type { RecentProject } from "@/types";
@@ -61,6 +62,12 @@ const DRAG_THRESHOLD = 8;
 export function TerminalSection() {
   const terminals = useTerminals((s) => s.terminals);
   const selected = useTerminals((s) => s.selected);
+  // Folding hides the rows only. The header, with [+] and the recent-folders
+  // menu, stays, and a folder dropped on the panel still opens a terminal.
+  const collapsed = useSections((s) => s.collapsed.terminals === true);
+  const toggleSection = useSections((s) => s.toggle);
+  const toggleCollapsed = () => toggleSection("terminals");
+  const Chevron = collapsed ? ChevronRight : ChevronDown;
   const [dragOver, setDragOver] = useState(false);
   // The recent-folders menu. `recents` is null until the first read returns.
   const [recentsOpen, setRecentsOpen] = useState(false);
@@ -269,19 +276,28 @@ export function TerminalSection() {
         dragOver && "bg-accent/40",
       )}
     >
-      <div className="flex items-center justify-between px-1 pb-1">
-        <span
+      {/* No extra side padding: the section's px-2 already lines the arrow up
+          with the terminal rows below it. */}
+      <div className="flex items-center justify-between pb-1">
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          title={collapsed ? "Expand terminals" : "Collapse terminals"}
+          aria-expanded={!collapsed}
           className={cn(
-            "text-xs font-medium",
+            "flex min-w-0 items-center gap-1 rounded text-left text-xs font-medium transition-colors hover:text-foreground",
             dragOver || dragOut ? "text-foreground" : "text-muted-foreground",
           )}
         >
-          {dragOver
-            ? "Drop folder → new Claude terminal"
-            : dragOut
-              ? "Release over a folder in Explorer…"
-              : `Terminals${terminals.length > 0 ? ` (${terminals.length})` : ""}`}
-        </span>
+          <Chevron className="h-3 w-3 shrink-0" />
+          <span className="truncate">
+            {dragOver
+              ? "Drop folder → new Claude terminal"
+              : dragOut
+                ? "Release over a folder in Explorer…"
+                : `Terminals${terminals.length > 0 ? ` (${terminals.length})` : ""}`}
+          </span>
+        </button>
         <div className="flex items-center gap-0.5">
           <button
             type="button"
@@ -350,7 +366,7 @@ export function TerminalSection() {
           </DropdownMenu.Root>
         </div>
       </div>
-      {terminals.length > 0 && (
+      {!collapsed && terminals.length > 0 && (
         <div
           ref={listRef}
           onPointerDown={onListPointerDown}

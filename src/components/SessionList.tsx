@@ -26,6 +26,7 @@ import { BellOff, ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-re
 import { SessionRow } from "./SessionRow";
 import { cn } from "@/lib/utils";
 import { useGroups } from "@/store/groups";
+import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
 import {
@@ -57,6 +58,10 @@ export function SessionList() {
   const renameRequest = useGroups((s) => s.renameRequest);
   const sessionRenameRequest = useSessions((s) => s.renameRequest);
   const [showEnded, setShowEnded] = useState(false);
+  // Folding the whole section hides the list but keeps the header, so the
+  // amber "needs you" count stays visible while it is closed.
+  const sectionCollapsed = useSections((s) => s.collapsed.sessions === true);
+  const toggleSection = useSections((s) => s.toggle);
 
   const visible = useMemo(
     () => (hideSdk ? sessions.filter((s) => s.host !== "SDK") : sessions),
@@ -123,6 +128,7 @@ export function SessionList() {
   // header (amber) and, when the panel is closed, on the tray badge.
   const waiting = live.filter((s) => s.activity === "waiting").length;
   const EndedChevron = showEnded ? ChevronDown : ChevronRight;
+  const SectionChevron = sectionCollapsed ? ChevronRight : ChevronDown;
 
   const freeze = useCallback(() => {
     // Keep the pin taken on the way in. Re-pinning on every pointermove would
@@ -250,17 +256,26 @@ export function SessionList() {
   // empty / connecting states).
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center justify-between px-3 pb-1 pt-2">
-        <span className="text-xs font-medium text-muted-foreground">
+      {/* px-2 matches the list's p-2, so the section arrow lines up with the
+          group arrows below it. */}
+      <div className="flex items-center justify-between px-2 pb-1 pt-2">
+        <button
+          type="button"
+          onClick={() => toggleSection("sessions")}
+          title={sectionCollapsed ? "Expand sessions" : "Collapse sessions"}
+          aria-expanded={!sectionCollapsed}
+          className="flex items-center gap-1 rounded text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <SectionChevron className="h-3 w-3 shrink-0" />
           Sessions{ready && live.length > 0 ? ` (${live.length})` : ""}
-        </span>
+        </button>
         {waiting > 0 && (
           <span className="text-xs font-medium text-amber-300">
             {waiting} need{waiting === 1 ? "s" : ""} you
           </span>
         )}
       </div>
-      {body}
+      {!sectionCollapsed && body}
     </div>
   );
 }
