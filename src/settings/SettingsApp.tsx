@@ -23,6 +23,12 @@ const PLAN_REVIEW_SCOPES: { value: AppSettings["planReviewScope"]; label: string
   { value: "off", label: "Never" },
 ];
 
+const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] = [
+  { value: "expanded", label: "Thumbnails" },
+  { value: "collapsed", label: "Collapsed" },
+  { value: "off", label: "Off" },
+];
+
 /** What the chosen option actually means, spelled out under the picker. The
  *  labels have to be short to fit; these carry the part that matters. */
 const PLAN_REVIEW_HINTS: Record<AppSettings["planReviewScope"], string> = {
@@ -304,6 +310,22 @@ export default function SettingsApp() {
               </button>
             </div>
           </Row>
+          <StackedRow
+            title="Media strip"
+            description="Images from the terminal's Claude session, under the terminal: screenshots you paste and images Claude reads."
+            hint={
+              s.mediaStrip === "expanded"
+                ? "The strip keeps its height even with no images, so a new image never resizes the terminal."
+                : undefined
+            }
+          >
+            <Segmented
+              label="Media strip"
+              options={MEDIA_STRIP_MODES}
+              value={s.mediaStrip}
+              onChange={(v) => void updateSettings({ mediaStrip: v })}
+            />
+          </StackedRow>
         </Section>
       </div>
     </main>

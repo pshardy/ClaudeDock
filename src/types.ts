@@ -170,6 +170,46 @@ export interface AppSettings {
   planReviewScope: "dock" | "all" | "off";
   /** Launch Claude Dock at login (reflected from the OS). */
   autostart: boolean;
+  /** The media strip under each dock terminal. "expanded" shows thumbnails
+   *  and reserves their height; "collapsed" is a thin bar with the image
+   *  count; "off" hides the strip. */
+  mediaStrip: "expanded" | "collapsed" | "off";
+}
+
+/** Where a transcript image came from — mirrors the Rust `MediaSource`.
+ *  "paste": pasted by the user; `n` is the number the TUI shows as
+ *  `[Image #N]`. "read": returned by the Read tool for `filePath`.
+ *  "tool": returned by any other tool, such as an MCP screenshot tool. */
+export type MediaSource =
+  | { kind: "paste"; n: number | null }
+  | { kind: "read"; filePath: string }
+  | { kind: "tool"; name: string };
+
+/** One image from a session transcript — mirrors the Rust `MediaItem`.
+ *  `path` is the cached image file, loaded through the asset protocol. */
+export interface MediaItem {
+  id: string;
+  sessionId: string;
+  path: string;
+  mediaType: string;
+  source: MediaSource;
+  timestamp: string;
+}
+
+/** A terminal's images — mirrors the Rust `TermMedia`. */
+export interface TermMedia {
+  sessionId: string | null;
+  items: MediaItem[];
+}
+
+/** Payload of the `term-media` event. `items` holds only new images, unless
+ *  `reset` is true; then the terminal switched sessions and `items` is the
+ *  new session's complete list. */
+export interface TermMediaEvent {
+  terminalId: string;
+  sessionId: string;
+  items: MediaItem[];
+  reset: boolean;
 }
 
 /** One plan waiting on the user — mirrors the Rust `PlanInfo`.

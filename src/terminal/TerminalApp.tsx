@@ -20,7 +20,10 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { XtermPane } from "./XtermPane";
+import { MediaStrip } from "./MediaStrip";
+import { MediaViewer } from "./MediaViewer";
 import { useTerminals } from "@/store/terminals";
+import { useMediaSync } from "@/store/media";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { shortPath } from "@/lib/format";
 import type { TerminalsPayload } from "@/types";
@@ -48,6 +51,10 @@ export default function TerminalApp() {
   // Font size is a shared setting (so the Settings window can change it too).
   useSettingsSync();
   const fontSize = useSettings((s) => s.settings?.terminalFontSize ?? FONT_DEFAULT);
+  // Until settings load, assume the default so the strip's height is already
+  // reserved on the first fit. Otherwise the grid would resize once on load.
+  const mediaStrip = useSettings((s) => s.settings?.mediaStrip ?? "expanded");
+  useMediaSync();
 
   useEffect(() => {
     // Subscribe first, then seed — same ordering discipline as the panel.
@@ -140,6 +147,8 @@ export default function TerminalApp() {
           />
         ))}
       </div>
+      {current && <MediaStrip terminalId={current.id} mode={mediaStrip} />}
+      {current && <MediaViewer cwd={current.cwd} />}
     </main>
   );
 }

@@ -50,7 +50,18 @@ pub struct Settings {
     /// Launch ClaudeDock at login. Reflected from the OS at read time — the
     /// persisted value is advisory and always re-reconciled against the registry.
     pub autostart: bool,
+    /// The media strip under each dock terminal, which shows the images in the
+    /// terminal's Claude session. See `MEDIA_STRIP_*` below. Its height is
+    /// reserved while it is expanded, so a new image never resizes the PTY.
+    pub media_strip: String,
 }
+
+/// The strip shows thumbnails. The default.
+pub const MEDIA_STRIP_EXPANDED: &str = "expanded";
+/// The strip is a thin bar with the image count, so the grid gets its rows back.
+pub const MEDIA_STRIP_COLLAPSED: &str = "collapsed";
+/// The strip is not shown at all.
+pub const MEDIA_STRIP_OFF: &str = "off";
 
 /// Only dock-managed terminals show their plan here. The default.
 pub const PLAN_REVIEW_DOCK: &str = "dock";
@@ -70,6 +81,7 @@ impl Default for Settings {
             auto_run_claude: true,
             plan_review_scope: PLAN_REVIEW_DOCK.to_string(),
             autostart: false,
+            media_strip: MEDIA_STRIP_EXPANDED.to_string(),
         }
     }
 }
@@ -90,6 +102,7 @@ pub struct SettingsPatch {
     pub auto_run_claude: Option<bool>,
     pub plan_review_scope: Option<String>,
     pub autostart: Option<bool>,
+    pub media_strip: Option<String>,
 }
 
 /// In-memory canonical settings, written by `update` and read by commands and
@@ -188,6 +201,15 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.autostart {
         next.autostart = v;
+    }
+    if let Some(v) = patch.media_strip {
+        // An unknown value falls back to the default instead of being stored,
+        // because the terminal window would not know how to draw it.
+        next.media_strip = match v.as_str() {
+            MEDIA_STRIP_COLLAPSED => MEDIA_STRIP_COLLAPSED.to_string(),
+            MEDIA_STRIP_OFF => MEDIA_STRIP_OFF.to_string(),
+            _ => MEDIA_STRIP_EXPANDED.to_string(),
+        };
     }
 
     // Pin mode → dock z-order. Idempotent, but only touch it on change.
