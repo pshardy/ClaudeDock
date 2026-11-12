@@ -14,7 +14,10 @@ import { cn } from "@/lib/utils";
 import { useGroups } from "@/store/groups";
 import type { GroupHeader } from "@/lib/grouping";
 
-/** Layout the heading keeps whether it is showing a name or an input box. */
+/** Layout the heading keeps whether it is showing a name or an input box.
+ *  The heading sticks at `top-0`, which is the inside edge of the scroll
+ *  container's padding. A scroll container that holds these headings must
+ *  therefore have no padding of its own, or rows show above a stuck heading. */
 const HEADER_CLASS =
   "sticky top-0 z-10 -mx-0.5 flex items-center gap-1.5 rounded bg-background px-0.5 py-1 text-xs";
 

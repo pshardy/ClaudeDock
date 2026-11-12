@@ -211,43 +211,49 @@ export function SessionList() {
         onPointerEnter={freeze}
         onPointerMove={freeze}
         onPointerLeave={thaw}
-        className="flex flex-1 flex-col gap-1.5 overflow-y-auto p-2"
+        className="flex-1 overflow-y-auto"
       >
-        {ordered.map((g) => (
-          <GroupBlock
-            key={g.key}
-            group={g}
-            now={now}
-            collapsed={collapsed[g.key] === true}
-            onToggle={() => toggleGroup(g.key)}
-          />
-        ))}
-        {ended.length > 0 && (
-          <div className="mt-1 flex flex-col gap-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setShowEnded((v) => !v)}
-                className="flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-              >
-                <EndedChevron className="h-3 w-3" />
-                Recently ended ({ended.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => void invoke("dismiss_ended", {}).catch(() => {})}
-                title="Clear all recently ended"
-                className="rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-              >
-                Clear all
-              </button>
+        {/* The padding sits on this inner box, not on the scroll container.
+            A sticky group heading stops at the inside of its scroll
+            container's padding, so padding there would let rows show above
+            a stuck heading. */}
+        <div className="flex flex-col gap-1.5 p-2">
+          {ordered.map((g) => (
+            <GroupBlock
+              key={g.key}
+              group={g}
+              now={now}
+              collapsed={collapsed[g.key] === true}
+              onToggle={() => toggleGroup(g.key)}
+            />
+          ))}
+          {ended.length > 0 && (
+            <div className="mt-1 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEnded((v) => !v)}
+                  className="flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <EndedChevron className="h-3 w-3" />
+                  Recently ended ({ended.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void invoke("dismiss_ended", {}).catch(() => {})}
+                  title="Clear all recently ended"
+                  className="rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  Clear all
+                </button>
+              </div>
+              {showEnded &&
+                ended.map((s) => (
+                  <SessionRow key={s.session_id} session={s} now={now} />
+                ))}
             </div>
-            {showEnded &&
-              ended.map((s) => (
-                <SessionRow key={s.session_id} session={s} now={now} />
-              ))}
-          </div>
-        )}
+          )}
+        </div>
       </div>
     );
   }
