@@ -149,7 +149,7 @@ export default function TerminalApp() {
         ))}
       </div>
       {current && <MediaStrip terminalId={current.id} mode={mediaStrip} />}
-      {current && <MediaViewer cwd={current.cwd} />}
+      {current && <MediaViewer />}
       <MediaPreview />
     </main>
   );

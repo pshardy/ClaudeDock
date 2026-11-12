@@ -35,7 +35,7 @@ import type { IDecoration, IMarker } from "@xterm/xterm";
 import type { TermInfo } from "@/types";
 import { useMedia } from "@/store/media";
 import { filePathLinks } from "./fileLinks";
-import { findMediaLine, mediaLinks } from "./mediaLinks";
+import { findMediaLine, mediaLinks, videoItem } from "./mediaLinks";
 import { previewEnter, previewLeave } from "./MediaPreview";
 
 /** Background of the terminal rows that refer to the hovered thumbnail. The
@@ -214,8 +214,17 @@ export function XtermPane({
           (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
           (event, text) => openLink(event, text, info.cwd),
           {
-            enter: (event, text) => previewEnter(event, text, info.cwd),
-            leave: previewLeave,
+            enter: (event, text) => {
+              previewEnter(event, text, info.cwd);
+              // A video path also highlights its thumbnail in the strip.
+              const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
+              const video = videoItem(items, text, info.cwd);
+              if (video) useMedia.getState().setHoveredFromText(video.id);
+            },
+            leave: () => {
+              previewLeave();
+              useMedia.getState().setHoveredFromText(null);
+            },
           },
         ),
       );

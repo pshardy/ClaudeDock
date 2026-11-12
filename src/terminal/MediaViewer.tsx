@@ -5,12 +5,12 @@
 // reaches xterm and through it the PTY.
 
 import { useEffect } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, ExternalLink, X } from "lucide-react";
 import { useMedia, useTerminalMedia } from "@/store/media";
-import { mediaOpenTarget, mediaTitle } from "./mediaLabels";
+import { isVideo, mediaTitle, openMedia } from "./mediaLabels";
 
-export function MediaViewer({ cwd }: { cwd: string }) {
+export function MediaViewer() {
   const viewer = useMedia((s) => s.viewer);
   const openViewer = useMedia((s) => s.openViewer);
   const closeViewer = useMedia((s) => s.closeViewer);
@@ -37,9 +37,6 @@ export function MediaViewer({ cwd }: { cwd: string }) {
 
   if (!viewer || !item) return null;
 
-  const open = () => {
-    void invoke("file_link_open", { cwd, target: mediaOpenTarget(item) }).catch(() => {});
-  };
   const navButton =
     "flex h-7 w-7 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent";
 
@@ -77,7 +74,7 @@ export function MediaViewer({ cwd }: { cwd: string }) {
         </span>
         <button
           type="button"
-          onClick={open}
+          onClick={() => openMedia(item)}
           title="Open in the default app"
           className="flex h-7 shrink-0 items-center gap-1 rounded px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
@@ -94,12 +91,23 @@ export function MediaViewer({ cwd }: { cwd: string }) {
           if (e.target === e.currentTarget) closeViewer();
         }}
       >
-        <img
-          src={convertFileSrc(item.path)}
-          alt={mediaTitle(item)}
-          draggable={false}
-          className="max-h-full max-w-full object-contain"
-        />
+        {isVideo(item) ? (
+          <video
+            key={item.id}
+            src={convertFileSrc(item.path)}
+            autoPlay
+            controls
+            loop
+            className="max-h-full max-w-full object-contain"
+          />
+        ) : (
+          <img
+            src={convertFileSrc(item.path)}
+            alt={mediaTitle(item)}
+            draggable={false}
+            className="max-h-full max-w-full object-contain"
+          />
+        )}
       </div>
     </div>
   );

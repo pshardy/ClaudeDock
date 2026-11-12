@@ -11,11 +11,16 @@
 //   `Read`, that block's `input.file_path` is the path the TUI prints as
 //   `Read(path)`.
 //
+// A transcript never holds video data, only text that names a video file. The
+// reader therefore also scans each record's message text for video file names,
+// resolves them against the record's `cwd`, and reports each existing file
+// once. A video item points at the original file instead of a cached copy.
+//
 // The reader keeps a byte offset, so each `poll` parses only the records that
 // were appended since the last one. Each image is decoded once into a cache
 // file, and the frontend loads it from there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -36,6 +41,8 @@ pub enum MediaSource {
     Read { file_path: String },
     /// Returned by any other tool, such as an MCP screenshot tool.
     Tool { name: String },
+    /// A video file named in the session's text. `file_path` is absolute.
+    Video { file_path: String },
 }
 
 /// One image from a session transcript, already written to the cache.
@@ -46,7 +53,8 @@ pub struct MediaItem {
     /// across reads, so a re-read of the same transcript produces the same ids.
     pub id: String,
     pub session_id: String,
-    /// Absolute path of the cached image file.
+    /// Absolute path of the file to show: the cached image, or for a video,
+    /// the original file.
     pub path: String,
     /// The block's `media_type`, such as `image/png`.
     pub media_type: String,
@@ -67,6 +75,8 @@ pub struct MediaReader {
     partial: Vec<u8>,
     /// `tool_use` id to the tool's name and, for `Read`, its `file_path`.
     tools: HashMap<String, (String, Option<String>)>,
+    /// Lower-cased absolute paths of the videos already reported.
+    videos: HashSet<String>,
 }
 
 impl MediaReader {
@@ -78,6 +88,7 @@ impl MediaReader {
             offset: 0,
             partial: Vec::new(),
             tools: HashMap::new(),
+            videos: HashSet::new(),
         }
     }
 
@@ -101,6 +112,7 @@ impl MediaReader {
             self.offset = 0;
             self.partial.clear();
             self.tools.clear();
+            self.videos.clear();
         }
         if len == self.offset {
             return Ok(Vec::new());
@@ -129,7 +141,10 @@ impl MediaReader {
         // bytes first skips parsing them, and image records can be megabytes.
         let has_tool_use = contains(line, b"\"tool_use\"");
         let has_image = contains(line, b"\"type\":\"image\"");
-        if !has_tool_use && !has_image {
+        let has_video = VIDEO_EXTENSIONS
+            .iter()
+            .any(|ext| contains_ignore_case(line, format!(".{ext}").as_bytes()));
+        if !has_tool_use && !has_image && !has_video {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
@@ -139,17 +154,56 @@ impl MediaReader {
         if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             return;
         }
-        let Some(content) = record
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-        else {
+        let Some(message_content) = record.get("message").and_then(|m| m.get("content")) else {
             return;
         };
-        match record.get("type").and_then(Value::as_str) {
-            Some("assistant") => self.remember_tool_uses(content),
-            Some("user") if has_image => self.collect_images(&record, content, out),
-            _ => {}
+        if let Some(content) = message_content.as_array() {
+            match record.get("type").and_then(Value::as_str) {
+                Some("assistant") => self.remember_tool_uses(content),
+                Some("user") if has_image => self.collect_images(&record, content, out),
+                _ => {}
+            }
+        }
+        if has_video {
+            self.collect_videos(&record, message_content, out);
+        }
+    }
+
+    /// Reports each existing video file named in the record's message text,
+    /// once per file per session. A relative name resolves against the
+    /// record's `cwd`.
+    fn collect_videos(&mut self, record: &Value, content: &Value, out: &mut Vec<MediaItem>) {
+        let cwd = record.get("cwd").and_then(Value::as_str).unwrap_or_default();
+        let timestamp = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut texts = Vec::new();
+        collect_strings(content, &mut texts);
+        for text in texts {
+            for name in video_names(text) {
+                let Some(path) = resolve_video(cwd, &name).filter(|p| p.is_file()) else {
+                    continue;
+                };
+                let shown = path.to_string_lossy().into_owned();
+                let key = shown.to_lowercase();
+                if !self.videos.insert(key.clone()) {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                out.push(MediaItem {
+                    id: format!("video:{key}"),
+                    session_id: self.session_id.clone(),
+                    path: shown.clone(),
+                    media_type: video_media_type(&ext).to_string(),
+                    source: MediaSource::Video { file_path: shown },
+                    timestamp: timestamp.to_string(),
+                });
+            }
         }
     }
 
@@ -282,6 +336,85 @@ fn extension(media_type: &str) -> &'static str {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Video extensions the webview plays without extra codecs.
+const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "webm", "mov", "m4v"];
+
+fn video_media_type(ext: &str) -> &'static str {
+    match ext {
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "video/mp4",
+    }
+}
+
+/// Every string in `value`, except image data. The base64 `data` of an image
+/// block can be megabytes and never names a file.
+fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::String(s) => out.push(s),
+        Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+        Value::Object(map) => {
+            for (key, v) in map {
+                if key != "source" && key != "data" {
+                    collect_strings(v, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The words in `text` that end in a video extension. Words are split at
+/// whitespace and at quotes, backticks, brackets, `=`, `,`, `|` and `*`.
+/// Trailing sentence punctuation and a `file:` prefix are removed. A path
+/// that contains a space is not found.
+fn video_names(text: &str) -> Vec<String> {
+    let is_break = |c: char| c.is_whitespace() || "\"'`()[]{}<>=,|*".contains(c);
+    text.split(is_break)
+        .map(|w| w.trim_end_matches(['.', ':', ';', '!', '?']))
+        .map(|w| w.trim_start_matches("file:///").trim_start_matches("file://"))
+        .filter(|w| {
+            let lower = w.to_ascii_lowercase();
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|ext| lower.len() > ext.len() + 1 && lower.ends_with(&format!(".{ext}")))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a path names a network share or a device namespace.
+fn is_unc(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
+/// The absolute path for a video `name` found in a record whose working
+/// folder was `cwd`. A UNC path is refused, because checking whether it
+/// exists makes Windows contact that host.
+fn resolve_video(cwd: &str, name: &str) -> Option<PathBuf> {
+    if is_unc(name) || is_unc(cwd) {
+        return None;
+    }
+    // One separator, so `clips/a.mp4` and `clips\a.mp4` name the same file
+    // and are reported once.
+    let name = name.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+    let name = name.as_str();
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    if cwd.is_empty() {
+        return None;
+    }
+    let rel = name.trim_start_matches(&format!(".{}", std::path::MAIN_SEPARATOR));
+    Some(Path::new(cwd).join(rel))
 }
 
 #[cfg(test)]
@@ -429,6 +562,57 @@ mod tests {
         let items = reader.poll().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "u11-0");
+    }
+
+    fn assistant_text(uuid: &str, cwd: &str, text: &str) -> String {
+        let record = serde_json::json!({
+            "type": "assistant", "uuid": uuid, "cwd": cwd,
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] }
+        });
+        record.to_string() + "\n"
+    }
+
+    #[test]
+    fn an_existing_video_named_in_text_is_reported_once() {
+        let fx = Fixture::new("video");
+        let clips = fx.root.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::write(clips.join("demo.mp4"), b"x").unwrap();
+        let cwd = fx.root.to_string_lossy().into_owned();
+        fx.append(&assistant_text("v1", &cwd, "Rendered `clips/demo.mp4`. Also missing.mp4."));
+        // A second mention, here as an absolute path, is the same file.
+        let abs = clips.join("demo.mp4").to_string_lossy().into_owned();
+        fx.append(&assistant_text("v2", &cwd, &format!("See {abs}")));
+        let items = fx.reader().poll().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_type, "video/mp4");
+        assert_eq!(items[0].source, MediaSource::Video { file_path: items[0].path.clone() });
+        assert!(Path::new(&items[0].path).is_absolute());
+    }
+
+    #[test]
+    fn a_user_prompt_given_as_a_plain_string_is_scanned() {
+        let fx = Fixture::new("video-prompt");
+        std::fs::write(fx.root.join("Clip.WEBM"), b"x").unwrap();
+        let record = serde_json::json!({
+            "type": "user", "uuid": "p1", "cwd": fx.root.to_string_lossy(),
+            "message": { "role": "user", "content": "play Clip.WEBM please" }
+        });
+        fx.append(&(record.to_string() + "\n"));
+        let items = fx.reader().poll().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_type, "video/webm");
+    }
+
+    #[test]
+    fn video_names_split_words_and_trim_punctuation() {
+        assert_eq!(
+            video_names(r#"saved to "out/a.mp4", then b.MOV. (c.m4v) d.mp4x e.mp4:"#),
+            vec!["out/a.mp4", "b.MOV", "c.m4v", "e.mp4"]
+        );
+        assert!(video_names(".mp4 alone").is_empty());
+        assert_eq!(resolve_video(r"\\host\share", "a.mp4"), None);
+        assert_eq!(resolve_video("", r"\\host\a.mp4"), None);
     }
 
     #[test]

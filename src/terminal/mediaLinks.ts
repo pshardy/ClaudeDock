@@ -63,6 +63,13 @@ function pasteItem(items: MediaItem[], n: number): MediaItem | undefined {
   return undefined;
 }
 
+/** The video item whose file `shown`, a file link's text, names. A trailing
+ *  `:line` suffix is ignored. */
+export function videoItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
+  const path = shown.replace(/:\d+(?:[-:]\d+)?$/, "");
+  return items.find((i) => i.source.kind === "video" && readPathMatches(path, i.source.filePath, cwd));
+}
+
 /** The newest Read item whose path matches `shown`. */
 function readItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
   for (let i = items.length - 1; i >= 0; i--) {
@@ -151,6 +158,13 @@ export function findMediaLine(term: Terminal, item: MediaItem): { first: number;
     const needle = `[Image #${s.n}]`;
     for (let y = buf.length - 1; y >= stop; y--) {
       if (text(y).includes(needle)) return { first: y, last: y };
+    }
+    return null;
+  }
+  if (s.kind === "video") {
+    const name = basename(s.filePath).toLowerCase();
+    for (let y = buf.length - 1; y >= stop; y--) {
+      if (text(y).toLowerCase().includes(name)) return { first: y, last: y };
     }
     return null;
   }

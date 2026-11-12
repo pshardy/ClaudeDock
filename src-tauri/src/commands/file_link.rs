@@ -80,6 +80,41 @@ pub async fn media_preview_src(app: tauri::AppHandle, cwd: String, target: Strin
     Some(path.to_string_lossy().into_owned())
 }
 
+/// Opens a media strip image in its Windows default program, or with `reveal`,
+/// selects it in Explorer. `original` is the file Claude read, when there is
+/// one. It is used if it still exists, and otherwise `cached` is, the copy
+/// decoded from the transcript. Only image and video files are accepted (see
+/// `preview_kind`), so a path taken from a transcript can never run a program.
+/// UNC paths are refused, for the reason in the module comment. Returns the
+/// path that was opened.
+#[tauri::command]
+pub async fn media_open(cached: String, original: Option<String>, reveal: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = original
+            .filter(|p| !is_unc(p))
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(&cached));
+        if is_unc(&path.to_string_lossy()) || !path.is_file() {
+            return Err(format!("No such file: {}", path.display()));
+        }
+        if preview_kind(&path).is_none() {
+            return Err(format!("Not an image or video: {}", path.display()));
+        }
+        crate::logging::log(&format!("MEDIA {} {}", if reveal { "reveal" } else { "open" }, path.display()));
+        let result = if reveal {
+            tauri_plugin_opener::reveal_item_in_dir(&path)
+        } else {
+            tauri_plugin_opener::open_path(&path, None::<&str>)
+        };
+        result
+            .map(|_| path.to_string_lossy().into_owned())
+            .map_err(|e| format!("Couldn't open {}: {e}", path.display()))
+    })
+    .await
+    .map_err(|e| format!("Couldn't open the file: {e}"))?
+}
+
 /// Whether the webview can preview the file, judged by its extension:
 /// `"image"`, `"video"`, or `None`. The video formats are the ones WebView2
 /// plays without extra codecs.

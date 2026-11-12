@@ -1,6 +1,7 @@
 // Short and long labels for a transcript image, shared by the strip and the
 // viewer.
 
+import { invoke } from "@tauri-apps/api/core";
 import { basename } from "@/lib/format";
 import type { MediaItem } from "@/types";
 
@@ -20,7 +21,14 @@ export function mediaLabel(item: MediaItem): string {
       return basename(s.filePath);
     case "tool":
       return toolName(s.name);
+    case "video":
+      return basename(s.filePath);
   }
+}
+
+/** Whether `item` is a video file rather than an image. */
+export function isVideo(item: MediaItem): boolean {
+  return item.source.kind === "video";
 }
 
 /** The full description, for a tooltip or the viewer header. */
@@ -33,11 +41,16 @@ export function mediaTitle(item: MediaItem): string {
       return `Read(${s.filePath})`;
     case "tool":
       return `Result of ${toolName(s.name)}`;
+    case "video":
+      return `Video: ${s.filePath}`;
   }
 }
 
-/** The file "Open" hands to the default app: the original file for a Read
- *  result, which is the file Claude looked at, and the cached copy otherwise. */
-export function mediaOpenTarget(item: MediaItem): string {
-  return item.source.kind === "read" ? item.source.filePath : item.path;
+/** Opens `item` in its Windows default program, or with `reveal`, selects it
+ *  in Explorer. For a Read result this is the file Claude looked at, if it
+ *  still exists; otherwise it is the copy cached from the transcript. */
+export function openMedia(item: MediaItem, reveal = false): void {
+  const s = item.source;
+  const original = s.kind === "read" || s.kind === "video" ? s.filePath : null;
+  void invoke("media_open", { cached: item.path, original, reveal }).catch(() => {});
 }

@@ -26,6 +26,8 @@ const VIDEO_EXT = /\.(mp4|webm|m4v|mov)$/i;
 const LINE_SUFFIX = /:\d+(?:[-:]\d+)?$/;
 
 interface Preview {
+  /** The link text the preview was opened for. */
+  text: string;
   src: string;
   kind: "image" | "video";
   x: number;
@@ -49,15 +51,19 @@ export function previewEnter(event: MouseEvent, text: string, cwd: string) {
   const path = text.replace(LINE_SUFFIX, "");
   const kind = IMAGE_EXT.test(path) ? "image" : VIDEO_EXT.test(path) ? "video" : null;
   if (!kind) return;
-  window.clearTimeout(openTimer);
   window.clearTimeout(closeTimer);
+  // When Claude Code redraws the rows that hold the link, xterm sends a leave
+  // and then a new hover for the same link. Keep the open preview instead of
+  // closing and reopening it, which would restart the video.
+  if (usePreview.getState().preview?.text === text) return;
+  window.clearTimeout(openTimer);
   const mine = ++generation;
   const { clientX: x, clientY: y } = event;
   openTimer = window.setTimeout(() => {
     void invoke<string | null>("media_preview_src", { cwd, target: text })
       .then((abs) => {
         if (abs && mine === generation) {
-          usePreview.setState({ preview: { src: convertFileSrc(abs), kind, x, y } });
+          usePreview.setState({ preview: { text, src: convertFileSrc(abs), kind, x, y } });
         }
       })
       .catch(() => {});

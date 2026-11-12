@@ -176,14 +176,17 @@ export interface AppSettings {
   mediaStrip: "expanded" | "collapsed" | "off";
 }
 
-/** Where a transcript image came from — mirrors the Rust `MediaSource`.
+/** Where a transcript image or video came from — mirrors the Rust
+ *  `MediaSource`. "video": a video file named in the session's text;
+ *  `filePath` is absolute.
  *  "paste": pasted by the user; `n` is the number the TUI shows as
  *  `[Image #N]`. "read": returned by the Read tool for `filePath`.
  *  "tool": returned by any other tool, such as an MCP screenshot tool. */
 export type MediaSource =
   | { kind: "paste"; n: number | null }
   | { kind: "read"; filePath: string }
-  | { kind: "tool"; name: string };
+  | { kind: "tool"; name: string }
+  | { kind: "video"; filePath: string };
 
 /** One image from a session transcript — mirrors the Rust `MediaItem`.
  *  `path` is the cached image file, loaded through the asset protocol. */
