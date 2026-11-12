@@ -36,6 +36,7 @@ import type { TermInfo } from "@/types";
 import { useMedia } from "@/store/media";
 import { filePathLinks } from "./fileLinks";
 import { findMediaLine, mediaLinks } from "./mediaLinks";
+import { previewEnter, previewLeave } from "./MediaPreview";
 
 /** Background of the terminal rows that refer to the hovered thumbnail. The
  *  decoration API takes only #RRGGBB, so this is a fixed dark blue that keeps
@@ -212,6 +213,10 @@ export function XtermPane({
           term,
           (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
           (event, text) => openLink(event, text, info.cwd),
+          {
+            enter: (event, text) => previewEnter(event, text, info.cwd),
+            leave: previewLeave,
+          },
         ),
       );
       term.open(host);

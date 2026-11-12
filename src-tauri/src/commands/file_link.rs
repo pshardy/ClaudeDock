@@ -59,6 +59,39 @@ pub async fn file_link_open(cwd: String, target: String) -> Result<(), String> {
         .map_err(|e| format!("Couldn't open the link: {e}"))?
 }
 
+/// Returns the absolute path of the image or video that `target` names, for
+/// the viewport's hover preview, and adds that one file to the asset protocol
+/// scope so the webview can load it. `target` is resolved like a link to open.
+/// Returns `None` for a missing file, a folder, or a file whose extension is
+/// not in `preview_kind`. The scope grows only by files the user hovered.
+#[tauri::command]
+pub async fn media_preview_src(app: tauri::AppHandle, cwd: String, target: String) -> Option<String> {
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        let (path, _) = resolve(&cwd, &target)?;
+        (path.is_file() && preview_kind(&path).is_some()).then_some(path)
+    })
+    .await
+    .ok()??;
+    use tauri::Manager;
+    if let Err(e) = app.asset_protocol_scope().allow_file(&path) {
+        crate::logging::log(&format!("PREVIEW scope refused {}: {e}", path.display()));
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Whether the webview can preview the file, judged by its extension:
+/// `"image"`, `"video"`, or `None`. The video formats are the ones WebView2
+/// plays without extra codecs.
+fn preview_kind(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif" => Some("image"),
+        "mp4" | "webm" | "m4v" | "mov" => Some("video"),
+        _ => None,
+    }
+}
+
 fn open_target(cwd: &str, target: &str) -> Result<(), String> {
     let (path, fref) =
         resolve(cwd, target).ok_or_else(|| format!("No such file or folder: {target}"))?;
@@ -320,6 +353,14 @@ fn open_in_vscode(_path: &Path, _fref: &FileRef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_kind_accepts_only_images_and_videos() {
+        assert_eq!(preview_kind(Path::new(r"D:\x\Shot.PNG")), Some("image"));
+        assert_eq!(preview_kind(Path::new("clip.mp4")), Some("video"));
+        assert_eq!(preview_kind(Path::new("notes.md")), None);
+        assert_eq!(preview_kind(Path::new("no_extension")), None);
+    }
 
     fn fr(path: &str, line: Option<u32>, col: Option<u32>) -> FileRef {
         FileRef {

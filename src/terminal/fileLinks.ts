@@ -207,6 +207,10 @@ export function filePathLinks(
   term: Terminal,
   exists: (candidates: string[]) => Promise<boolean[]>,
   activate: (event: MouseEvent, text: string) => void,
+  hover?: {
+    enter: (event: MouseEvent, text: string) => void;
+    leave: () => void;
+  },
 ): ILinkProvider {
   return {
     provideLinks(y, callback) {
@@ -228,6 +232,8 @@ export function filePathLinks(
             text: c.text,
             range: { start: c.start, end: c.end },
             activate,
+            hover: hover && ((event: MouseEvent, text: string) => hover.enter(event, text)),
+            leave: hover && (() => hover.leave()),
           }));
           callback(links.length > 0 ? links : undefined);
         })

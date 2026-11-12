@@ -22,6 +22,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { XtermPane } from "./XtermPane";
 import { MediaStrip } from "./MediaStrip";
 import { MediaViewer } from "./MediaViewer";
+import { MediaPreview } from "./MediaPreview";
 import { useTerminals } from "@/store/terminals";
 import { useMediaSync } from "@/store/media";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
@@ -149,6 +150,7 @@ export default function TerminalApp() {
       </div>
       {current && <MediaStrip terminalId={current.id} mode={mediaStrip} />}
       {current && <MediaViewer cwd={current.cwd} />}
+      <MediaPreview />
     </main>
   );
 }

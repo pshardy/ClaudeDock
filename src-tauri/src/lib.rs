@@ -168,6 +168,7 @@ pub fn run() {
             commands::dismiss_ended::dismiss_ended,
             commands::file_link::file_link_open,
             commands::file_link::file_links_exist,
+            commands::file_link::media_preview_src,
             commands::focus_window::focus_window,
             commands::get_sessions::get_sessions,
             commands::get_usage::get_usage,
