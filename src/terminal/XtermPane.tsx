@@ -31,8 +31,16 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
+import type { IDecoration, IMarker } from "@xterm/xterm";
 import type { TermInfo } from "@/types";
+import { useMedia } from "@/store/media";
 import { filePathLinks } from "./fileLinks";
+import { findMediaLine, mediaLinks } from "./mediaLinks";
+
+/** Background of the terminal rows that refer to the hovered thumbnail. The
+ *  decoration API takes only #RRGGBB, so this is a fixed dark blue that keeps
+ *  Campbell's text readable. */
+const MEDIA_LINE_BG = "#1E3550";
 
 /** Cascadia Mono ships with Windows 11 and covers the braille spinner glyphs
  *  Claude Code animates with; Consolas is the everywhere-fallback. */
@@ -166,6 +174,9 @@ export function XtermPane({
         fontSize,
         scrollback: SCROLLBACK_ROWS,
         theme: THEME,
+        // registerDecoration is still a proposed API in xterm 6. The media
+        // strip uses it to highlight the row that refers to a thumbnail.
+        allowProposedApi: true,
         // OSC 8 hyperlinks. allowNonHttpProtocols is required for file links:
         // without it xterm drops any URI that `new URL()` rejects or that is
         // not http(s), which includes a bare relative path. openLink filters
@@ -178,6 +189,24 @@ export function XtermPane({
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.loadAddon(new WebLinksAddon((event, uri) => openLink(event, uri, info.cwd)));
+      // Before filePathLinks: xterm prefers the earlier provider's link, so
+      // `Read(shot.png)` opens the viewer rather than the file.
+      term.registerLinkProvider(
+        mediaLinks(
+          term,
+          () => useMedia.getState().byTerminal[info.id]?.items ?? [],
+          info.cwd,
+          {
+            hover: (item) => useMedia.getState().setHoveredFromText(item.id),
+            leave: () => useMedia.getState().setHoveredFromText(null),
+            open: (item) => {
+              const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
+              const index = items.findIndex((i) => i.id === item.id);
+              if (index >= 0) useMedia.getState().openViewer(info.id, index);
+            },
+          },
+        ),
+      );
       term.registerLinkProvider(
         filePathLinks(
           term,
@@ -310,6 +339,33 @@ export function XtermPane({
       window.clearTimeout(debounceRef.current);
     };
   }, [selected, info.id, fontSize]);
+
+  // A hovered thumbnail highlights the newest terminal row that refers to it.
+  // The pane does not scroll to the row, because that would move the user's
+  // scroll position on every hover.
+  const hoveredThumb = useMedia((s) => s.hoveredThumb);
+  useEffect(() => {
+    const h = handlesRef.current;
+    if (!selected || !hoveredThumb || !h) return;
+    const item = useMedia.getState().byTerminal[info.id]?.items.find((i) => i.id === hoveredThumb);
+    if (!item) return;
+    const found = findMediaLine(h.term, item);
+    if (!found) return;
+    const buf = h.term.buffer.active;
+    const marker: IMarker = h.term.registerMarker(found.first - (buf.baseY + buf.cursorY));
+    const decoration: IDecoration | undefined = h.term.registerDecoration({
+      marker,
+      x: 0,
+      width: h.term.cols,
+      height: found.last - found.first + 1,
+      backgroundColor: MEDIA_LINE_BG,
+      layer: "bottom",
+    });
+    return () => {
+      decoration?.dispose();
+      marker.dispose();
+    };
+  }, [selected, hoveredThumb, info.id]);
 
   // Terminal removed from the list (closed): release the emulator.
   useEffect(() => {

@@ -109,7 +109,7 @@ function continues(prev: Row, next: Row, cols: number): boolean {
 
 /** Text assembled from one or more rows, with the 1-based cell of each code
  *  unit, the form xterm's link ranges use. */
-interface Span {
+export interface Span {
   text: string;
   at: { x: number; y: number }[];
 }
@@ -138,10 +138,10 @@ export interface Candidate {
   end: { x: number; y: number };
 }
 
-/** The path candidates that cover row `y` (1-based, as provideLinks gives
- *  it): those in the hovered row joined with the rows that continue it, and
- *  those in the hovered row alone. */
-export function candidatesAt(term: Terminal, y: number): Candidate[] {
+/** The text around row `y` (1-based, as provideLinks gives it): first the
+ *  hovered row joined with the rows that continue it, when there are any,
+ *  then the hovered row alone. */
+export function spansAt(term: Terminal, y: number): Span[] {
   const cache = new Map<number, Row | null>();
   const row = (i: number) => {
     if (!cache.has(i)) cache.set(i, i < 0 ? null : readRow(term, i));
@@ -169,7 +169,14 @@ export function candidatesAt(term: Terminal, y: number): Candidate[] {
     for (let i = top; i <= bottom; i++) rows.push(row(i)!);
     spans.unshift(joinRows(rows, top));
   }
+  return spans;
+}
 
+/** The path candidates that cover row `y` (1-based, as provideLinks gives
+ *  it): those in the hovered row joined with the rows that continue it, and
+ *  those in the hovered row alone. */
+export function candidatesAt(term: Terminal, y: number): Candidate[] {
+  const spans = spansAt(term, y);
   const found = new Map<string, Candidate>();
   for (const span of spans) {
     for (const m of span.text.matchAll(PATH_CANDIDATE)) {
