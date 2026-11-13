@@ -51,7 +51,9 @@ base64 = "0.22"
 # own tokio so `tauri::async_runtime::spawn` runs these futures.
 # `sync` + `time` were added for the plan-decision round trip: the pipe handler
 # parks on a `oneshot` until the plan window answers, bounded by `timeout`.
-tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
+# `rt` + `macros` are for the PTY host (src/bin/claude-dock-pty-host.rs), which
+# runs its own current-thread runtime and `select!` loop outside Tauri.
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

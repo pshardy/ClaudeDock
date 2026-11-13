@@ -99,11 +99,12 @@ pub fn settings_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     crate::paths::claude_dir(app).map(|dir| dir.join("settings.json"))
 }
 
-/// The helper exe sits beside the tray exe — `target/debug/` in dev, the install
-/// directory once bundled — so a single `current_exe()` lookup resolves both.
+/// The hook helper the installed hooks run. In a build folder it sits beside
+/// the dock's exe. An installed dock uses the copy in the install root's `bin`
+/// folder, whose path stays the same across upgrades (see
+/// `upgrade::helper_exe`).
 pub fn helper_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join(HELPER_EXE))
+    crate::upgrade::helper_exe(HELPER_EXE)
 }
 
 /// The exact hook command string we install for `event`.

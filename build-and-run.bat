@@ -1,41 +1,31 @@
 @echo off
 setlocal
-title ClaudeDock release build and run
+title ClaudeDock release build and upgrade
 
-REM Build ClaudeDock in RELEASE mode and launch it.
-REM   - Embeds the frontend (no Vite / localhost:1420, no dev terminal).
-REM   - Release binary is GUI-subsystem, so no console window appears.
-REM   - Uses --no-bundle (fast: just the exe, no MSI/NSIS installer).
-REM     To also produce installers, remove --no-bundle below.
+REM Build ClaudeDock in RELEASE mode and replace the running dock with it,
+REM without closing its terminals.
+REM   - The dock's shells run in a separate process (the PTY host), so only the
+REM     dock's own process is replaced. Claude sessions keep running.
+REM   - The build is installed under %LOCALAPPDATA%\ClaudeDock\app\<version>\,
+REM     so nothing runs from src-tauri\target and nothing has to be stopped
+REM     before the build.
+REM   - The first time, the running dock is an older build whose shells live
+REM     inside it. The script then lists its terminals, asks once, ends it, and
+REM     reopens each terminal in the new dock. Claude sessions continue with
+REM     `claude --resume`. Pass -Yes to skip the question, -DryRun to only see
+REM     the list.
+REM   - The work is done by scripts\upgrade-release.ps1, which documents every
+REM     step. Arguments are passed through, for example -SkipBuild.
 REM
 REM Run by double-clicking, or from a terminal: build-and-run.bat
 
-REM Always operate from this script's folder (the repo root).
 cd /d "%~dp0"
 
-set "EXE=src-tauri\target\release\claudedock.exe"
-
-echo === Stopping any running ClaudeDock (release exe is locked while running) ===
-taskkill /IM claudedock.exe /F >nul 2>&1
-
-echo === Building release (this can take a few minutes the first time) ===
-call pnpm tauri build --no-bundle
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\upgrade-release.ps1" %*
 if errorlevel 1 (
   echo.
-  echo BUILD FAILED ^- see the output above.
+  echo UPGRADE STOPPED ^- see the output above.
   pause
   exit /b 1
 )
-
-if not exist "%EXE%" (
-  echo.
-  echo Build succeeded but "%EXE%" was not found ^- check the build output.
-  pause
-  exit /b 1
-)
-
-echo === Launching ClaudeDock ===
-start "" "%EXE%"
-echo.
-echo ClaudeDock is starting - the panel opens, and the tray icon toggles it.
 endlocal

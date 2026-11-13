@@ -11,35 +11,36 @@
 // types the line an external caller sent through the control API
 // (`ipc::control`, documented in docs/terminal-api.md).
 //
-// Shape: `TermManager` (managed state) owns every live PTY. Per terminal:
-//   - a reader thread pumps PTY output into a bounded replay ring and, when the
-//     viewport has attached a Channel, streams the same bytes to xterm.js;
-//   - a waiter thread blocks on the shell child's exit for instant, poll-free
-//     death detection (the scrollback stays visible; the row reads "exited").
+// Shape: the shells do not run in this process. They run in the PTY host,
+// `claude-dock-pty-host.exe` (see `crate::ptyhost`), so they keep running while
+// this process restarts, which is how the release build is upgraded. The host
+// keeps each terminal's replay ring, answers cursor queries while no viewport
+// is attached, and reports exits. `TermManager` keeps what the dock shows:
+// titles, order, selection, link flags and viewport geometry. It copies that
+// into each terminal's `meta` on the host, so a restarted UI gets it back
+// through `reattach`.
+//
 // `ShellPids` is a tiny shared pid→terminal-id map (same pattern as
 // `state::SessionRegistry`): the watcher reads it at session discovery to tag
 // sessions running inside dock terminals, without ever touching the manager's
-// lock. PIDs leave the map the moment the shell is reaped, so a recycled PID
-// can never mis-associate.
+// lock. PIDs leave the map the moment the shell's exit is reported, so a
+// recycled PID can never mis-associate.
 //
-// Lock discipline: PTY spawn/teardown happen OUTSIDE the `TermState` lock;
-// `TermIo` (ring + channel) and `ShellPids` are leaf locks. Replay-then-live
-// ordering on attach is guaranteed by doing both under the `TermIo` lock the
-// reader also takes.
+// Lock discipline: requests to the host are made OUTSIDE the `TermState` lock,
+// except the fire-and-forget sends (input, resize, meta, attach), which only
+// queue a frame. `ShellPids` is a leaf lock.
 //
 // One event, whole payload: every mutation emits `terminals-update` with the
 // full list + current selection (mirroring the `sessions-update` philosophy);
 // `term_list` seeds the same shape. Selection lives here in Rust so it
 // survives webview reloads.
 
-pub mod dsr;
 pub mod placement;
 
 use crate::logging;
-use dsr::DsrScanner;
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
-use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
+use crate::ptyhost::client::{HostConn, HostEvent, Hosts};
+use portable_pty::CommandBuilder;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,16 +49,13 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// Visual gutter between the panel and the viewport, physical px.
 const GAP: i32 = 8;
-/// Replay ring capacity per terminal — enough to redraw a reloaded viewport's
-/// scrollback without holding unbounded history in Rust. This is also all the
-/// history a terminal has when it is FIRST looked at: the pane builds xterm
-/// lazily on first selection, so anything that ran before that exists only
-/// here. Real terminal output carries colour escapes, so 256 KB was only a few
-/// hundred lines — far short of the pane's own scrollback.
-const RING_CAP: usize = 4 * 1024 * 1024;
-/// How far into the ring to look for a `\n` after an overflow trim, so replay
-/// rarely starts mid-line / mid-escape-sequence.
-const TRIM_SCAN: usize = 4 * 1024;
+/// The size a new terminal starts at. The viewport resizes it to fit as soon
+/// as it shows the terminal.
+const START_ROWS: u16 = 30;
+const START_COLS: u16 = 120;
+/// How long "Quit and close terminals" waits for each host to close its
+/// terminals and exit.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// pid → terminal id for every *live* dock shell. Written by this module
 /// (insert on create, remove on exit/close), read by the watcher at session
@@ -127,75 +125,53 @@ pub struct TerminalsPayload {
     pub selected: Option<String>,
 }
 
-/// Bounded byte ring holding the most recent PTY output for attach-time replay
-/// (viewport reloads, HMR, late first selection).
-struct RingBuf {
-    buf: VecDeque<u8>,
-}
-
-impl RingBuf {
-    fn new() -> Self {
-        RingBuf { buf: VecDeque::new() }
-    }
-
-    fn append(&mut self, chunk: &[u8]) {
-        if chunk.len() >= RING_CAP {
-            self.buf.clear();
-            self.buf.extend(&chunk[chunk.len() - RING_CAP..]);
-            self.trim_to_line();
-            return;
-        }
-        self.buf.extend(chunk);
-        if self.buf.len() > RING_CAP {
-            let excess = self.buf.len() - RING_CAP;
-            self.buf.drain(..excess);
-            self.trim_to_line();
-        }
-    }
-
-    /// Drop the (now partial) first line so a replay starts at a line boundary.
-    /// Bounded scan: if no newline appears within `TRIM_SCAN`, keep as-is — a
-    /// mid-sequence start is self-correcting once the app redraws.
-    fn trim_to_line(&mut self) {
-        if let Some(pos) = self.buf.iter().take(TRIM_SCAN).position(|&b| b == b'\n') {
-            self.buf.drain(..=pos);
-        }
-    }
-
-    fn snapshot(&self) -> Vec<u8> {
-        self.buf.iter().copied().collect()
-    }
-}
-
-/// Reader-thread ↔ attach shared state. Lock order: leaf (never taken while
-/// holding `TermState`... except via the `io.clone()` handle *after* releasing).
-/// The reader may take the terminal's `SharedWriter` while holding this lock;
-/// nothing takes the two in the reverse order.
-struct TermIo {
-    ring: RingBuf,
-    /// Live output channel into the viewport webview, if attached. Nulled on
-    /// the first failed send (webview reloaded) — replay restores on re-attach.
-    channel: Option<Channel<InvokeResponseBody>>,
-    /// Finds cursor-position queries while no channel is attached, so the
-    /// reader can answer them itself (see `dsr`). Reset on attach, because
-    /// from then on xterm.js answers.
-    dsr: DsrScanner,
-}
-
-/// The PTY's single input handle (`take_writer` is once-only), shared by
-/// keystroke writes and the reader thread's cursor-query answers. `close`
-/// takes the writer out (`None`) before anything else, so ConPTY can flush and
-/// tear down even while the reader still holds a clone of the `Arc`.
-type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
-
 struct Term {
     info: TermInfo,
-    master: Box<dyn MasterPty + Send>,
-    writer: SharedWriter,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    io: Arc<Mutex<TermIo>>,
+    /// The PTY host that runs this terminal's shell.
+    host: Arc<HostConn>,
     /// `None` until the viewport is first shown for this terminal.
     geometry: Option<ViewportMemory>,
+    /// The `meta` last sent to the host, so `sync_meta` sends only changes.
+    sent_meta: Option<serde_json::Value>,
+}
+
+/// What the dock stores with each terminal on its PTY host, so a restarted UI
+/// can show the terminal as it was. The host never reads it. Every field has a
+/// default, so meta written by an older UI, or none at all, still loads.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct TermMeta {
+    cwd: String,
+    title: String,
+    repo_root: Option<String>,
+    created_at: i64,
+    linked: bool,
+    /// The viewport and panel rects of `ViewportMemory`, each as x, y, w, h.
+    geometry: Option<[[i32; 4]; 2]>,
+    /// The terminal's position in the panel's row order.
+    order: usize,
+    selected: bool,
+}
+
+impl TermMeta {
+    fn of(t: &Term, order: usize, selected: bool) -> Self {
+        let rect = |r: placement::Rect| [r.x, r.y, r.w, r.h];
+        TermMeta {
+            cwd: t.info.cwd.clone(),
+            title: t.info.title.clone(),
+            repo_root: t.info.repo_root.clone(),
+            created_at: t.info.created_at,
+            linked: t.info.linked,
+            geometry: t.geometry.map(|g| [rect(g.vp), rect(g.panel)]),
+            order,
+            selected,
+        }
+    }
+
+    fn geometry(&self) -> Option<ViewportMemory> {
+        let rect = |a: [i32; 4]| placement::Rect { x: a[0], y: a[1], w: a[2], h: a[3] };
+        self.geometry.map(|[vp, panel]| ViewportMemory { vp: rect(vp), panel: rect(panel) })
+    }
 }
 
 /// What a new terminal types into its shell once the shell is up. The line is
@@ -221,19 +197,247 @@ struct TermState {
     selected: Option<String>,
 }
 
-pub struct TermManager(Mutex<TermState>);
+pub struct TermManager {
+    state: Mutex<TermState>,
+    hosts: Hosts,
+    /// Hosts whose terminal list could not be read at startup. Their terminals
+    /// are unknown to the dock, so the dock never ends those hosts: not when
+    /// retiring drained hosts, and not on "Close terminals".
+    unlisted: Mutex<HashSet<String>>,
+    /// Exits a host reported for a terminal the manager had not registered
+    /// yet. A shell can exit before its `Spawned` reply arrives, or between
+    /// `reattach` reading the list and registering the terminal. Applied and
+    /// removed when the terminal is registered. Lock order: after `state`.
+    early_exits: Mutex<HashMap<String, u32>>,
+}
 
 impl TermManager {
-    pub fn new() -> Self {
-        TermManager(Mutex::new(TermState {
-            terms: HashMap::new(),
-            order: Vec::new(),
-            selected: None,
-        }))
+    /// The manager, with no terminals yet. `reattach` then picks up the
+    /// terminals of PTY hosts that are already running. Host events, such as a
+    /// shell exiting, reach the manager through `app`'s managed state.
+    pub fn new<R: Runtime>(app: &AppHandle<R>, pids: &ShellPids) -> Self {
+        let log_path = app
+            .path()
+            .app_data_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("pty-host.log");
+        let handle = app.clone();
+        let pids = pids.clone();
+        let hosts = Hosts::new(log_path, move |event| {
+            if let Some(mgr) = handle.try_state::<TermManager>() {
+                mgr.on_host_event(&handle, &pids, event);
+            }
+        });
+        TermManager {
+            state: Mutex::new(TermState { terms: HashMap::new(), order: Vec::new(), selected: None }),
+            hosts,
+            unlisted: Mutex::new(HashSet::new()),
+            early_exits: Mutex::new(HashMap::new()),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TermState> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Marks `term` as exited if its host already reported its exit, or if its
+    /// host is gone. Called with the `state` lock held, as the terminal is
+    /// registered, so no exit report can fall between the check and the insert.
+    fn settle_new(&self, term: &mut Term) {
+        let early = self.early_exits.lock().unwrap_or_else(|p| p.into_inner()).remove(&term.info.id);
+        if let Some(code) = early {
+            term.info.alive = false;
+            term.info.exit_code = Some(code);
+        } else if !term.host.is_alive() {
+            term.info.alive = false;
+        }
+    }
+
+    fn is_unlisted(&self, build: &str) -> bool {
+        self.unlisted.lock().unwrap_or_else(|p| p.into_inner()).contains(build)
+    }
+
+    /// Adds the terminals of every PTY host that is already running, as they
+    /// were when the previous UI process ended: titles, order, selection,
+    /// link flags and viewport geometry come from each terminal's `meta`.
+    /// Called once at startup, before the watcher starts, so `ShellPids` is
+    /// complete when the watcher first links sessions to terminals.
+    pub fn reattach<R: Runtime>(&self, app: &AppHandle<R>, pids: &ShellPids) {
+        let mut found: Vec<(TermMeta, Term)> = Vec::new();
+        for host in self.hosts.connect_running() {
+            let entries = match host.list() {
+                Ok(e) => e,
+                Err(e) => {
+                    logging::log(&format!(
+                        "TERM reattach build={} failed: {e}; its terminals stay running but hidden",
+                        host.build
+                    ));
+                    self.unlisted.lock().unwrap_or_else(|p| p.into_inner()).insert(host.build.clone());
+                    continue;
+                }
+            };
+            for e in entries {
+                let meta: TermMeta = serde_json::from_value(e.meta.clone()).unwrap_or_default();
+                let title = if meta.title.is_empty() { e.id.clone() } else { meta.title.clone() };
+                let info = TermInfo {
+                    id: e.id.clone(),
+                    cwd: meta.cwd.clone(),
+                    title,
+                    repo_root: meta.repo_root.clone(),
+                    shell_pid: e.shell_pid,
+                    created_at: meta.created_at,
+                    alive: e.alive,
+                    exit_code: e.exit_code,
+                    linked: meta.linked,
+                };
+                let term = Term { info, host: host.clone(), geometry: meta.geometry(), sent_meta: Some(e.meta) };
+                found.push((meta, term));
+            }
+        }
+        if found.is_empty() {
+            self.retire_drained_hosts();
+            return;
+        }
+        found.sort_by(|(a, ta), (b, tb)| {
+            a.order.cmp(&b.order).then_with(|| ta.info.created_at.cmp(&tb.info.created_at))
+        });
+        {
+            let mut st = self.lock();
+            let mut map = pids.lock().unwrap_or_else(|p| p.into_inner());
+            for (meta, mut term) in found {
+                let id = term.info.id.clone();
+                self.settle_new(&mut term);
+                if term.info.alive {
+                    map.insert(term.info.shell_pid, id.clone());
+                }
+                if meta.selected && st.selected.is_none() {
+                    st.selected = Some(id.clone());
+                }
+                logging::log(&format!(
+                    "TERM reattach id={id} host={} pid={} alive={}",
+                    term.host.build, term.info.shell_pid, term.info.alive
+                ));
+                st.order.push(id.clone());
+                st.terms.insert(id, term);
+            }
+        }
+        self.retire_drained_hosts();
+        self.emit(app);
+    }
+
+    /// Tells each host from an older build to exit once no terminal the dock
+    /// shows runs on it. New terminals always go to this build's own host, so
+    /// an older host only ever loses terminals. Its own idle rule cannot end it
+    /// while this UI is connected, so the UI ends it. This build's own host
+    /// stays, ready for the next terminal.
+    fn retire_drained_hosts(&self) {
+        let in_use: Vec<String> = self.lock().terms.values().map(|t| t.host.build.clone()).collect();
+        for host in self.hosts.all() {
+            if host.build != crate::ptyhost::proto::BUILD_ID
+                && !in_use.contains(&host.build)
+                && !self.is_unlisted(&host.build)
+            {
+                logging::log(&format!("PTYHOST retire build={} pid={}: no terminals left", host.build, host.pid));
+                host.retire();
+            }
+        }
+    }
+
+    /// Acts on a report from a PTY host.
+    fn on_host_event<R: Runtime>(&self, app: &AppHandle<R>, pids: &ShellPids, event: HostEvent) {
+        match event {
+            HostEvent::Exited { build, id, code } => {
+                let pid = {
+                    let mut st = self.lock();
+                    match st.terms.get_mut(&id).filter(|t| t.host.build == build) {
+                        Some(t) => {
+                            t.info.alive = false;
+                            t.info.exit_code = Some(code);
+                            Some(t.info.shell_pid)
+                        }
+                        None => {
+                            // Not registered yet: the reply that registers it
+                            // may still be on its way. It can also be a
+                            // terminal the dock is closing right now, whose exit
+                            // the host saw first (`close` removes that entry),
+                            // or one on a host the dock could not list. Each
+                            // terminal exits once, so the map stays small.
+                            self.early_exits
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(id.clone(), code);
+                            None
+                        }
+                    }
+                };
+                // Nothing to mark yet, so nothing to emit.
+                if let Some(pid) = pid {
+                    pids.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
+                    logging::log(&format!("TERM exit id={id} code={code}"));
+                    self.emit(app);
+                }
+            }
+            HostEvent::Lost { build } => {
+                // Every shell on that host died with it. Keep the rows, marked
+                // as exited, so the user sees what happened.
+                let dead: Vec<u32> = {
+                    let mut st = self.lock();
+                    st.terms
+                        .values_mut()
+                        .filter(|t| t.host.build == build && t.info.alive)
+                        .map(|t| {
+                            t.info.alive = false;
+                            t.info.shell_pid
+                        })
+                        .collect()
+                };
+                if !dead.is_empty() {
+                    let mut map = pids.lock().unwrap_or_else(|p| p.into_inner());
+                    for pid in &dead {
+                        map.remove(pid);
+                    }
+                    drop(map);
+                    logging::log(&format!("TERM host lost build={build}, {} terminal(s) ended", dead.len()));
+                    self.emit(app);
+                }
+            }
+        }
+    }
+
+    /// Closes every terminal and stops every PTY host. "Quit and close
+    /// terminals" calls this before the app exits. A host whose terminals the
+    /// dock could not list may hold terminals the user never saw, so it is not
+    /// stopped. Only the terminals the dock itself registered on it are closed.
+    /// Blocks until each host has gone or `SHUTDOWN_WAIT` has passed.
+    pub fn shutdown_hosts(&self) {
+        let known: Vec<(String, Arc<HostConn>)> =
+            self.lock().terms.iter().map(|(id, t)| (id.clone(), t.host.clone())).collect();
+        for host in self.hosts.all() {
+            if self.is_unlisted(&host.build) {
+                for (id, _) in known.iter().filter(|(_, h)| Arc::ptr_eq(h, &host)) {
+                    let _ = host.close(id);
+                }
+            } else {
+                host.shutdown(SHUTDOWN_WAIT);
+            }
+        }
+    }
+
+    /// Makes sure every host holds the latest `meta` before this process exits
+    /// and leaves the terminals running, as on a takeover or "Keep running".
+    /// Records the viewport's current place first, because a move that skips
+    /// the drag loop, such as Aero Snap, is not recorded otherwise. `SetMeta`
+    /// frames are written by an async task, so one `List` round trip per host
+    /// then confirms that they arrived: a host handles frames in order. Blocks
+    /// for up to the reply timeout per host, so it must not run on an async task.
+    pub fn flush_before_exit<R: Runtime>(&self, app: &AppHandle<R>) {
+        self.remember_geometry(app);
+        self.sync_meta();
+        for host in self.hosts.all() {
+            if let Err(e) = host.list() {
+                logging::log(&format!("TERM flush build={}: {e}", host.build));
+            }
+        }
     }
 
     /// Spawn a shell in `cwd`, type the `startup` line into it, and register
@@ -260,103 +464,22 @@ impl TermManager {
         // Minted before the spawn so the shell can carry its own id.
         let ts = chrono::Utc::now().timestamp_millis();
         let id = next_id(ts);
-
-        let pair = native_pty_system()
-            .openpty(PtySize { rows: 30, cols: 120, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| format!("Couldn't open a pseudo-terminal: {e}"))?;
-        let mut cmd = CommandBuilder::new(&shell);
-        cmd.cwd(&cwd);
-        clear_parent_session_env(&mut cmd);
-        // Tell Claude Code (and anything else using the supports-hyperlinks
-        // check) that this terminal renders OSC 8 hyperlinks. Without it, a dock
-        // launched from Explorer has no TERM_PROGRAM or WT_SESSION, so Claude
-        // prints URLs as plain text. Its renderer then breaks a long URL across
-        // rows with real line breaks, and only the first row is clickable. An
-        // OSC 8 link carries the whole URL however it wraps. XtermPane opens it.
-        cmd.env("FORCE_HYPERLINK", "1");
-        // The control API's handle for this terminal, so a script or session
-        // running inside it can close or report its own terminal. Documented
-        // in docs/terminal-api.md.
-        cmd.env("CLAUDE_DOCK_TERMINAL_ID", &id);
-        // The control CLI's full path, so scripts inside a dock terminal can
-        // find it without PATH. Only set when the exe really sits beside ours.
-        if let Some(ctl) = ctl_path() {
-            cmd.env("CLAUDE_DOCK_CTL", ctl);
-        }
-        // The pipe this dock serves, so a script that speaks the raw protocol
-        // reaches this dock. A debug build serves a different pipe from the
-        // release build. Documented in docs/terminal-api.md.
-        #[cfg(windows)]
-        cmd.env("CLAUDE_DOCK_PIPE", crate::ipc::PIPE_NAME);
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("Couldn't start {shell}: {e}"))?;
-        // Drop the slave NOW: a lingering slave handle keeps the ConPTY pipe
-        // writable and the reader would never see EOF after the shell exits.
-        drop(pair.slave);
-
-        let shell_pid = child
-            .process_id()
-            .ok_or_else(|| "Shell started but reported no PID.".to_string())?;
-        let killer = child.clone_killer();
-        let reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("Couldn't read from the terminal: {e}"))?;
-        let mut writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("Couldn't write to the terminal: {e}"))?;
-        let line = startup_line(app, &cwd, &startup);
-        if let Some(line) = &line {
-            // The console input buffer holds the line until the shell reads it,
-            // so writing immediately after spawn is race-free.
-            let _ = writer.write_all(format!("{line}\r").as_bytes());
-            let _ = writer.flush();
-        }
-        let writer: SharedWriter = Arc::new(Mutex::new(Some(writer)));
-
         let mut info = TermInfo {
             id: id.clone(),
             cwd: cwd.clone(),
             title: default_title(&cwd),
             repo_root: crate::repo::root_of_path(&cwd),
-            shell_pid,
+            shell_pid: 0,
             created_at: ts,
             alive: true,
             exit_code: None,
             linked: true,
         };
-        let io = Arc::new(Mutex::new(TermIo {
-            ring: RingBuf::new(),
-            channel: None,
-            dsr: DsrScanner::default(),
-        }));
-
         {
-            let io = io.clone();
-            let writer = writer.clone();
-            let id = id.clone();
-            std::thread::spawn(move || reader_loop(reader, io, writer, id));
-        }
-        {
-            // The waiter owns the child and blocks on wait() — instant, poll-free
-            // exit detection. Kill requests go through the cloned killer instead.
-            let app = app.clone();
-            let pids = pids.clone();
-            let id = id.clone();
-            std::thread::spawn(move || {
-                let code = child.wait().map(|s| s.exit_code()).unwrap_or(0);
-                on_child_exit(&app, &pids, &id, shell_pid, code);
-            });
-        }
-
-        {
-            let mut st = self.lock();
             // Same-folder terminals (the common quick-session pattern) get a
             // " (2)" suffix so the list stays tellable apart. A caller-chosen
             // title is kept exactly as given.
+            let st = self.lock();
             match title.map(str::trim).filter(|t| !t.is_empty()) {
                 Some(t) => info.title = t.to_string(),
                 None => {
@@ -365,20 +488,45 @@ impl TermManager {
                     info.title = dedup_title(&existing, &info.title);
                 }
             }
-            st.terms.insert(
-                id.clone(),
-                Term {
-                    info: info.clone(),
-                    master: pair.master,
-                    writer,
-                    killer,
-                    io,
-                    geometry: None,
-                },
-            );
+        }
+
+        let host = self.hosts.own()?;
+        // The meta goes with the spawn, so even a UI that dies right after
+        // this call leaves the next UI enough to show the terminal.
+        let meta = TermMeta {
+            cwd: cwd.clone(),
+            title: info.title.clone(),
+            repo_root: info.repo_root.clone(),
+            created_at: ts,
+            linked: true,
+            geometry: None,
+            order: usize::MAX,
+            selected: false,
+        };
+        let meta = serde_json::to_value(&meta).unwrap_or_default();
+        let shell_pid = host.spawn(&id, &shell, &cwd, shell_env(&id), START_ROWS, START_COLS, meta.clone())?;
+        info.shell_pid = shell_pid;
+        let line = startup_line(app, &cwd, &startup);
+        if let Some(line) = &line {
+            // The console input buffer holds the line until the shell reads it,
+            // so writing immediately after spawn is race-free.
+            let _ = host.input(&id, format!("{line}\r").as_bytes());
+        }
+
+        {
+            // The pid goes into `ShellPids` under the same lock as the
+            // registration, so an exit report cannot slip in between and
+            // leave a dead shell's pid behind.
+            let mut st = self.lock();
+            let mut term = Term { info: info.clone(), host, geometry: None, sent_meta: Some(meta) };
+            self.settle_new(&mut term);
+            if term.info.alive {
+                pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
+            }
+            info = term.info.clone();
+            st.terms.insert(id.clone(), term);
             st.order.push(id.clone());
         }
-        pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
 
         // A caller's command can carry a secret (an env value set inline), so
         // only its length reaches debug.log. The dock's own lines are logged.
@@ -427,15 +575,15 @@ impl TermManager {
         };
         pids.lock().unwrap_or_else(|p| p.into_inner()).remove(&term.info.shell_pid);
 
-        // Teardown order matters: writer first (lets ConPTY flush), then the
-        // master (closes the pseudoconsole → reader EOFs → console clients are
-        // terminated), then a best-effort kill for stragglers. The writer is
-        // taken out of its slot rather than dropped with the `Arc`, because the
-        // reader thread holds a clone of that `Arc` until EOF.
-        let Term { writer, master, mut killer, .. } = term;
-        drop(writer.lock().unwrap_or_else(|p| p.into_inner()).take());
-        drop(master);
-        let _ = killer.kill();
+        // The host closes the pseudoconsole, which terminates its console
+        // clients, a running `claude` included. A host that is already gone
+        // took the shell with it, so the row is removed either way.
+        if let Err(e) = term.host.close(id) {
+            logging::log(&format!("TERM close id={id}: host said: {e}"));
+        }
+        // The host may have reported this shell's exit just before the close
+        // reached it. No row is left to apply that report to.
+        self.early_exits.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
 
         if was_selected {
             if let Some(vp) = app.get_webview_window("terminal") {
@@ -444,6 +592,7 @@ impl TermManager {
             set_link_enabled(false);
         }
         logging::log(&format!("TERM close id={id}"));
+        self.retire_drained_hosts();
         self.emit(app);
         Ok(())
     }
@@ -510,52 +659,26 @@ impl TermManager {
     /// Keystrokes from xterm.js, verbatim. Never translate `\r` → `\r\n`:
     /// ConPTY cooks input itself and a doubled newline double-executes.
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
-        let st = self.lock();
-        let t = st
-            .terms
-            .get(id)
-            .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-        let mut slot = t.writer.lock().unwrap_or_else(|p| p.into_inner());
-        let w = slot
-            .as_mut()
-            .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-        w.write_all(data.as_bytes())
-            .and_then(|()| w.flush())
-            .map_err(|e| format!("Terminal write failed: {e}"))
+        self.host_of(id)?.input(id, data.as_bytes())
     }
 
     pub fn resize(&self, id: &str, rows: u16, cols: u16) -> Result<(), String> {
-        let st = self.lock();
-        let t = st
-            .terms
-            .get(id)
-            .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-        t.master
-            .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| format!("Terminal resize failed: {e}"))
+        self.host_of(id)?.resize(id, rows, cols)
     }
 
-    /// Bind the viewport's output channel. Replay-then-live with no gap or
-    /// duplication: both happen under the `TermIo` lock the reader also takes.
+    /// Bind the viewport's output channel. The host sends the replay ring
+    /// first and then live output, with no gap and no duplicate. From then on
+    /// the viewport's xterm.js answers the shell's cursor queries.
     pub fn attach(&self, id: &str, channel: Channel<InvokeResponseBody>) -> Result<(), String> {
-        let io = {
-            let st = self.lock();
-            st.terms
-                .get(id)
-                .ok_or_else(|| "That terminal is no longer open.".to_string())?
-                .io
-                .clone()
-        };
-        let mut g = io.lock().unwrap_or_else(|p| p.into_inner());
-        let snap = g.ring.snapshot();
-        if !snap.is_empty() {
-            let _ = channel.send(InvokeResponseBody::Raw(snap));
-        }
-        g.channel = Some(channel);
-        // xterm.js answers cursor queries from here on. A partial query carried
-        // from before the attach must not be completed and answered again.
-        g.dsr.reset();
-        Ok(())
+        self.host_of(id)?.attach(id, channel)
+    }
+
+    fn host_of(&self, id: &str) -> Result<Arc<HostConn>, String> {
+        self.lock()
+            .terms
+            .get(id)
+            .map(|t| t.host.clone())
+            .ok_or_else(|| "That terminal is no longer open.".to_string())
     }
 
     /// Select a terminal (show + position the viewport) or deselect (hide it).
@@ -751,12 +874,15 @@ impl TermManager {
         let Some(mem) = current_geometry(app) else {
             return;
         };
-        let mut st = self.lock();
-        if let Some(id) = st.selected.clone() {
-            if let Some(t) = st.terms.get_mut(&id) {
-                t.geometry = Some(mem);
+        {
+            let mut st = self.lock();
+            if let Some(id) = st.selected.clone() {
+                if let Some(t) = st.terms.get_mut(&id) {
+                    t.geometry = Some(mem);
+                }
             }
         }
+        self.sync_meta();
     }
 
     /// Shows the viewport for the selected terminal, placed from that
@@ -778,17 +904,31 @@ impl TermManager {
             if let Some(t) = self.lock().terms.get_mut(&id) {
                 t.geometry = Some(mem);
             }
+            self.sync_meta();
         }
     }
 
     fn emit<R: Runtime>(&self, app: &AppHandle<R>) {
+        self.sync_meta();
         let _ = app.emit("terminals-update", self.payload());
     }
-}
 
-impl Default for TermManager {
-    fn default() -> Self {
-        Self::new()
+    /// Sends each terminal's current `TermMeta` to its host, if it changed
+    /// since the last send. Runs after every change the dock shows, so a UI
+    /// that restarts at any moment gets the state back through `reattach`.
+    fn sync_meta(&self) {
+        let mut st = self.lock();
+        let selected = st.selected.clone();
+        let order = st.order.clone();
+        for (id, t) in st.terms.iter_mut() {
+            let pos = order.iter().position(|o| o == id).unwrap_or(order.len());
+            let meta = TermMeta::of(t, pos, selected.as_deref() == Some(id.as_str()));
+            let value = serde_json::to_value(&meta).unwrap_or_default();
+            if t.sent_meta.as_ref() != Some(&value) {
+                t.host.set_meta(id, value.clone());
+                t.sent_meta = Some(value);
+            }
+        }
     }
 }
 
@@ -921,102 +1061,6 @@ fn set_link_enabled(on: bool) {
     let _ = on;
 }
 
-/// Pump PTY output into the ring + the attached channel until EOF. A failed
-/// channel send means the viewport webview went away (reload) — null it and
-/// let the next attach replay from the ring.
-///
-/// While no channel is attached, the reader stands in for xterm.js and answers
-/// cursor-position queries itself (see `dsr`). The viewport builds a pane's
-/// xterm only when that terminal is first selected, so a terminal created
-/// without selection, or selected and then replaced before the viewport
-/// rendered it, would otherwise never boot its shell.
-fn reader_loop(
-    mut reader: Box<dyn Read + Send>,
-    io: Arc<Mutex<TermIo>>,
-    writer: SharedWriter,
-    id: String,
-) {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut answered_once = false;
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let chunk = &buf[..n];
-                let mut g = io.lock().unwrap_or_else(|p| p.into_inner());
-                if g.channel.is_none() {
-                    let answered = answer_queries(&mut g.dsr, chunk, &writer);
-                    if answered > 0 && !answered_once {
-                        // First one only — a TUI that re-queries would flood the log.
-                        logging::log(&format!("TERM dsr-answer id={id}"));
-                        answered_once = true;
-                    }
-                    let stored = if answered > 0 { dsr::strip_queries(chunk) } else { chunk.to_vec() };
-                    g.ring.append(&stored);
-                    continue;
-                }
-                g.ring.append(chunk);
-                if let Some(ch) = &g.channel {
-                    if ch.send(InvokeResponseBody::Raw(chunk.to_vec())).is_err() {
-                        g.channel = None;
-                    }
-                }
-            }
-        }
-    }
-    logging::log(&format!("TERM reader-eof id={id}"));
-}
-
-/// Answer every cursor-position query in `chunk` with `dsr::DSR_ANSWER`, and
-/// return how many were answered. A closed terminal (writer already taken)
-/// answers nothing.
-fn answer_queries(scanner: &mut DsrScanner, chunk: &[u8], writer: &SharedWriter) -> usize {
-    let queries = scanner.scan(chunk);
-    if queries == 0 {
-        return 0;
-    }
-    let mut slot = writer.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(w) = slot.as_mut() else {
-        return 0;
-    };
-    for _ in 0..queries {
-        let _ = w.write_all(dsr::DSR_ANSWER).and_then(|()| w.flush());
-    }
-    queries
-}
-
-/// Waiter-thread callback: mark the terminal dead (keeping its scrollback) and
-/// release its PID so the watcher can never mis-associate a recycled one.
-fn on_child_exit<R: Runtime>(
-    app: &AppHandle<R>,
-    pids: &ShellPids,
-    id: &str,
-    shell_pid: u32,
-    exit_code: u32,
-) {
-    pids.lock().unwrap_or_else(|p| p.into_inner()).remove(&shell_pid);
-    // The manager may already have dropped the entry (explicit close) — then
-    // there's nothing to mark and nothing to emit.
-    let Some(mgr) = app.try_state::<TermManager>() else {
-        return;
-    };
-    let marked = {
-        let mut st = mgr.lock();
-        match st.terms.get_mut(id) {
-            Some(t) => {
-                t.info.alive = false;
-                t.info.exit_code = Some(exit_code);
-                true
-            }
-            None => false,
-        }
-    };
-    if marked {
-        logging::log(&format!("TERM exit id={id} code={exit_code}"));
-        mgr.emit(app);
-    }
-}
-
 /// The line `create` types into a fresh shell, without the trailing `\r`, or
 /// `None` for a bare shell.
 ///
@@ -1064,12 +1108,11 @@ pub(crate) fn check_command_line(line: &str) -> Result<(), String> {
 /// Filename of the control-API command-line client, built beside the app exe.
 pub(crate) const CTL_EXE: &str = "claude-dock-ctl.exe";
 
-/// Full path of `claude-dock-ctl.exe` if it sits beside the running app exe —
-/// `target/debug/` in dev, the install directory once bundled.
+/// Full path of `claude-dock-ctl.exe`, if it exists: beside the running exe in
+/// a build folder, or in the install root's `bin` folder for an installed dock,
+/// whose path outlives each version's own folder (see `upgrade::helper_exe`).
 fn ctl_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let ctl = exe.parent()?.join(CTL_EXE);
-    ctl.is_file().then_some(ctl)
+    crate::upgrade::helper_exe(CTL_EXE).filter(|p| p.is_file())
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1126,12 +1169,61 @@ const PARENT_SESSION_VARS: &[&str] = &[
 ];
 
 /// Remove `PARENT_SESSION_VARS` from a shell's environment before it spawns,
-/// so a `claude` started in it is an independent session. Shared with the
-/// hidden usage-refresh session (`crate::refresh`), which starts `claude` too.
+/// so a `claude` started in it is an independent session. Used by the hidden
+/// usage-refresh session (`crate::refresh`), which starts `claude` in its own
+/// pseudo-terminal. Dock terminals get the same rule through `shell_env`.
 pub(crate) fn clear_parent_session_env(cmd: &mut CommandBuilder) {
     for var in PARENT_SESSION_VARS {
         cmd.env_remove(var);
     }
+}
+
+/// The whole environment for dock terminal `id`'s shell. The PTY host adds
+/// nothing to it, so every rule about a dock shell's environment lives here.
+/// It is this process's environment without `PARENT_SESSION_VARS`, plus the
+/// dock's own variables, which are documented in docs/terminal-api.md.
+/// Windows compares variable names without case, and so does this function.
+fn shell_env(id: &str) -> Vec<(String, String)> {
+    let base = std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()));
+    let mut extra: Vec<(String, String)> = vec![
+        // Tell Claude Code (and anything else using the supports-hyperlinks
+        // check) that this terminal renders OSC 8 hyperlinks. Without it, a dock
+        // launched from Explorer has no TERM_PROGRAM or WT_SESSION, so Claude
+        // prints URLs as plain text. Its renderer then breaks a long URL across
+        // rows with real line breaks, and only the first row is clickable. An
+        // OSC 8 link carries the whole URL however it wraps. XtermPane opens it.
+        ("FORCE_HYPERLINK".into(), "1".into()),
+        // The control API's handle for this terminal, so a script or session
+        // running inside it can close or report its own terminal.
+        ("CLAUDE_DOCK_TERMINAL_ID".into(), id.to_string()),
+    ];
+    // The control CLI's full path, so scripts inside a dock terminal can find
+    // it without PATH. Only set when the exe really sits beside ours.
+    if let Some(ctl) = ctl_path() {
+        extra.push(("CLAUDE_DOCK_CTL".into(), ctl.to_string_lossy().into_owned()));
+    }
+    // The pipe this dock serves, so a script that speaks the raw protocol
+    // reaches this dock. A debug build serves a different pipe from the
+    // release build.
+    #[cfg(windows)]
+    extra.push(("CLAUDE_DOCK_PIPE".into(), crate::ipc::PIPE_NAME.to_string()));
+    build_env(base, extra)
+}
+
+/// `base` without `PARENT_SESSION_VARS` and without any variable `extra` sets,
+/// followed by `extra`. Names are compared without case. Pure, for tests.
+fn build_env(
+    base: impl Iterator<Item = (String, String)>,
+    extra: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let dropped = |k: &str| {
+        PARENT_SESSION_VARS.iter().any(|v| v.eq_ignore_ascii_case(k))
+            || extra.iter().any(|(e, _)| e.eq_ignore_ascii_case(k))
+    };
+    let mut env: Vec<(String, String)> = base.filter(|(k, _)| !dropped(k)).collect();
+    env.extend(extra);
+    env
 }
 
 pub(crate) fn find_in_path(path_var: &str, exe: &str) -> Option<PathBuf> {
@@ -1282,51 +1374,6 @@ mod tests {
         assert_eq!(got, ids(&["b", "a", "new1", "new2"]));
     }
 
-    // -- RingBuf ------------------------------------------------------------
-
-    #[test]
-    fn ring_keeps_everything_under_cap() {
-        let mut r = RingBuf::new();
-        r.append(b"hello\nworld\n");
-        assert_eq!(r.snapshot(), b"hello\nworld\n");
-    }
-
-    #[test]
-    fn ring_overflow_trims_the_front_to_a_line_boundary() {
-        let mut r = RingBuf::new();
-        // After the overflow drain, line1's newline sits within TRIM_SCAN of
-        // the new front, so the rest of line1 is dropped too and the replay
-        // starts cleanly at line2.
-        let line1 = [b"a".repeat(2000), b"\n".to_vec()].concat();
-        let line2 = [b"b".repeat(RING_CAP - 1000), b"\n".to_vec()].concat();
-        r.append(&line1);
-        r.append(&line2);
-        let snap = r.snapshot();
-        assert!(snap.len() <= RING_CAP);
-        assert_eq!(snap.first(), Some(&b'b'), "must start at the line2 boundary");
-        assert!(snap.ends_with(b"\n"));
-    }
-
-    #[test]
-    fn ring_giant_single_chunk_keeps_only_the_tail() {
-        let mut r = RingBuf::new();
-        let mut giant = b"x".repeat(RING_CAP * 2);
-        giant.extend_from_slice(b"\nfinal\n");
-        r.append(&giant);
-        let snap = r.snapshot();
-        assert!(snap.len() <= RING_CAP);
-        assert!(snap.ends_with(b"final\n"));
-    }
-
-    #[test]
-    fn ring_without_a_nearby_newline_keeps_the_mid_line_cut() {
-        // No newline within TRIM_SCAN: the trim gives up rather than scanning
-        // the whole ring (a mid-sequence start is self-correcting on redraw).
-        let mut r = RingBuf::new();
-        r.append(&b"y".repeat(RING_CAP + 100));
-        assert_eq!(r.snapshot().len(), RING_CAP);
-    }
-
     // -- attended (toast-suppression core) -----------------------------------
 
     #[test]
@@ -1420,43 +1467,60 @@ mod tests {
         assert!(cmd.get_env("CLAUDE_CODE_USE_BEDROCK").is_some());
     }
 
-    // -- headless cursor-query answers ------------------------------------------
+    // -- shell environment ------------------------------------------------------
 
-    /// A `Write` that records everything written, readable after the writer
-    /// has been moved into a `SharedWriter`.
-    #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Recorder {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
     #[test]
-    fn answer_queries_replies_once_per_query_even_when_split() {
-        let rec = Recorder::default();
-        let writer: SharedWriter = Arc::new(Mutex::new(Some(Box::new(rec.clone()))));
-        let mut scanner = DsrScanner::default();
-        assert_eq!(answer_queries(&mut scanner, b"PowerShell \x1b[6n", &writer), 1);
-        assert_eq!(answer_queries(&mut scanner, b"\x1b[", &writer), 0);
-        assert_eq!(answer_queries(&mut scanner, b"6n", &writer), 1);
-        assert_eq!(answer_queries(&mut scanner, b"prompt> ", &writer), 0);
-        assert_eq!(*rec.0.lock().unwrap(), [dsr::DSR_ANSWER, dsr::DSR_ANSWER].concat());
+    fn build_env_drops_session_vars_and_overridden_names_without_case() {
+        let base = pairs(&[
+            ("Path", r"C:\bin"),
+            ("claudecode", "1"),
+            ("CLAUDE_CODE_SESSION_ID", "abc"),
+            ("force_hyperlink", "0"),
+            ("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome"),
+        ]);
+        let extra = pairs(&[("FORCE_HYPERLINK", "1"), ("CLAUDE_DOCK_TERMINAL_ID", "t1-0")]);
+        let env = build_env(base.into_iter(), extra);
+        assert_eq!(
+            env,
+            pairs(&[
+                ("Path", r"C:\bin"),
+                ("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome"),
+                ("FORCE_HYPERLINK", "1"),
+                ("CLAUDE_DOCK_TERMINAL_ID", "t1-0"),
+            ])
+        );
     }
 
+    // -- meta stored on the PTY host ---------------------------------------------
+
     #[test]
-    fn answer_queries_writes_nothing_after_close_took_the_writer() {
-        let rec = Recorder::default();
-        let writer: SharedWriter = Arc::new(Mutex::new(Some(Box::new(rec.clone()))));
-        drop(writer.lock().unwrap().take());
-        let mut scanner = DsrScanner::default();
-        assert_eq!(answer_queries(&mut scanner, b"\x1b[6n", &writer), 0);
-        assert!(rec.0.lock().unwrap().is_empty());
+    fn term_meta_round_trips_and_tolerates_missing_fields() {
+        let meta = TermMeta {
+            cwd: r"D:\Dev\ClaudeDock".into(),
+            title: "ClaudeDock (2)".into(),
+            repo_root: Some(r"D:\Dev\ClaudeDock".into()),
+            created_at: 1_700_000_000_000,
+            linked: false,
+            geometry: Some([[10, 20, 800, 600], [0, 0, 300, 900]]),
+            order: 3,
+            selected: true,
+        };
+        let back: TermMeta = serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
+        assert_eq!(back, meta);
+        let g = back.geometry().unwrap();
+        assert_eq!((g.vp.x, g.vp.w, g.panel.h), (10, 800, 900));
+
+        // Meta from a host whose UI died before it wrote any, or from a later
+        // UI that added fields, still loads.
+        let empty: TermMeta = serde_json::from_value(serde_json::Value::Null).unwrap_or_default();
+        assert_eq!(empty, TermMeta::default());
+        let newer: TermMeta =
+            serde_json::from_value(serde_json::json!({"title": "x", "added_later": 1})).unwrap();
+        assert_eq!(newer.title, "x");
     }
 
     #[test]

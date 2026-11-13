@@ -7,15 +7,30 @@ use crate::term::{ShellPids, Startup, TermInfo, TermManager, TerminalsPayload};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
 
+/// Runs `f` on a blocking worker and returns its result. Creating, closing and
+/// promoting a terminal wait for the PTY host's reply, and the first terminal
+/// also starts the host, which can take a few seconds. A sync command would
+/// run on the main thread and freeze every window while it waits.
+async fn off_main<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&AppHandle, &TermManager, &ShellPids) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mgr = app.state::<TermManager>();
+        let pids = app.state::<ShellPids>();
+        f(&app, mgr.inner(), pids.inner())
+    })
+    .await
+    .map_err(|e| format!("Terminal request failed: {e}"))?
+}
+
 /// Spawn a new dock terminal in `cwd`. `run_claude` (default true) types
 /// `claude` into the fresh shell — the user's launch, not an app AI call.
 /// `resume_session_id`, when given, launches `claude --resume <id>` instead —
 /// how a recently-ended dock session is reopened in its original folder.
 #[tauri::command]
-pub fn term_create(
+pub async fn term_create(
     app: AppHandle,
-    mgr: State<'_, TermManager>,
-    pids: State<'_, ShellPids>,
     cwd: String,
     run_claude: Option<bool>,
     resume_session_id: Option<String>,
@@ -23,22 +38,20 @@ pub fn term_create(
     // The caller may force it (e.g. a resume always runs claude); otherwise the
     // user's "auto-run claude in new terminals" setting decides.
     let run_claude = run_claude.unwrap_or_else(|| crate::settings::read(&app).auto_run_claude);
-    let startup = if run_claude {
-        Startup::Claude { resume: resume_session_id.as_deref() }
-    } else {
-        Startup::Shell
-    };
-    mgr.create(&app, pids.inner(), &cwd, startup, None, true)
+    off_main(app, move |app, mgr, pids| {
+        let startup = if run_claude {
+            Startup::Claude { resume: resume_session_id.as_deref() }
+        } else {
+            Startup::Shell
+        };
+        mgr.create(app, pids, &cwd, startup, None, true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn term_close(
-    app: AppHandle,
-    mgr: State<'_, TermManager>,
-    pids: State<'_, ShellPids>,
-    id: String,
-) -> Result<(), String> {
-    mgr.close(&app, pids.inner(), &id)
+pub async fn term_close(app: AppHandle, id: String) -> Result<(), String> {
+    off_main(app, move |app, mgr, pids| mgr.close(app, pids, &id)).await
 }
 
 #[tauri::command]
@@ -105,14 +118,12 @@ pub fn term_set_order(app: AppHandle, mgr: State<'_, TermManager>, ids: Vec<Stri
 /// live session the panel sees inside this terminal, if any (null/absent → a
 /// plain terminal opens in the folder).
 #[tauri::command]
-pub fn term_promote(
+pub async fn term_promote(
     app: AppHandle,
-    mgr: State<'_, TermManager>,
-    pids: State<'_, ShellPids>,
     id: String,
     resume_session_id: Option<String>,
 ) -> Result<(), String> {
-    mgr.promote(&app, pids.inner(), &id, resume_session_id.as_deref())
+    off_main(app, move |app, mgr, pids| mgr.promote(app, pids, &id, resume_session_id.as_deref())).await
 }
 
 /// Link or unlink the viewport and the dock panel for terminal `id`. Linked,
@@ -158,11 +169,7 @@ const BADGE_OFFSET: i32 = 14;
 /// over one of our own windows cancels silently. The click-through badge
 /// window rides the cursor for the duration as the drag's visual.
 #[tauri::command]
-pub async fn term_drag_create(
-    app: AppHandle,
-    mgr: State<'_, TermManager>,
-    pids: State<'_, ShellPids>,
-) -> Result<(), String> {
+pub async fn term_drag_create(app: AppHandle, pids: State<'_, ShellPids>) -> Result<(), String> {
     // Our own top-level windows, so a release there reads as "never mind".
     #[cfg(windows)]
     let excluded: Vec<isize> = ["main", "terminal"]
@@ -206,13 +213,22 @@ pub async fn term_drag_create(
     match outcome {
         crate::win::DropResult::Folder(path) => {
             crate::logging::log(&format!("TERM drag-create -> {path}"));
-            let startup = if crate::settings::read(&app).auto_run_claude {
-                Startup::Claude { resume: None }
-            } else {
-                Startup::Shell
-            };
-            mgr.create(&app, pids.inner(), &path, startup, None, true)
-                .map(|_| ())
+            let run_claude = crate::settings::read(&app).auto_run_claude;
+            // `create` waits for the PTY host's reply, which must not happen on
+            // one of the async runtime's own threads.
+            let (app, pids) = (app.clone(), pids.inner().clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                let startup = if run_claude {
+                    Startup::Claude { resume: None }
+                } else {
+                    Startup::Shell
+                };
+                app.state::<TermManager>()
+                    .create(&app, &pids, &path, startup, None, true)
+                    .map(|_| ())
+            })
+            .await
+            .map_err(|e| format!("Couldn't open the terminal: {e}"))?
         }
         crate::win::DropResult::OurWindow => Ok(()),
         crate::win::DropResult::Cancelled => {

@@ -22,7 +22,7 @@ Rules that follow from this:
 - **The shell is `pwsh.exe` if it is on the dock's PATH, otherwise `powershell.exe`.** The shell loads the user's normal profile.
 - **A Claude session started in a dock terminal shows up in the dock as dock-hosted.** Its row links to the terminal, exactly as for sessions started from the dock itself.
 - **Closing a terminal ends the shell and everything running in it,** including a Claude session. The conversation itself is saved on disk and can be resumed later with `claude --resume <session-id>`.
-- **Claude Dock exiting closes all of its terminals.**
+- **Terminals outlive Claude Dock's own process.** The shells run in a separate process, the terminal host (`claude-dock-pty-host.exe`), so they keep running while the dock restarts, crashes or is upgraded, and the dock shows them again when it starts. Quitting the dock from the tray asks whether to keep the terminals running or close them.
 
 ## The command-line program
 
@@ -32,6 +32,7 @@ Rules that follow from this:
 claude-dock-ctl term open --cwd <folder> [--command "<line>"] [--title <name>] [--no-focus]
 claude-dock-ctl term open --cwd <folder> [--title <name>] [--no-focus] -- <program> [args...]
 claude-dock-ctl term close <id>
+claude-dock-ctl app info
 claude-dock-ctl --help
 ```
 
@@ -58,6 +59,26 @@ Keep `id`, because it is the handle that `term close` takes. `shell_pid` is the 
 ### `term close`
 
 `term close <id>` closes the terminal with that handle. It prints nothing on success.
+
+### `app info`
+
+`app info` prints one JSON line that describes the running dock, and exits with 0:
+
+```json
+{"debug":false,"exe":"C:\\Users\\me\\AppData\\Local\\ClaudeDock\\app\\20261113-115953\\claudedock.exe","live_terminals":3,"pending_plans":0,"pid":35816,"pty_host_build":"d473c7ab1d4c8237","takeover":true}
+```
+
+| Field | Meaning |
+|---|---|
+| `pid` | The dock's process id. |
+| `exe` | The full path of the running `claudedock.exe`. |
+| `debug` | Whether this is a debug build. |
+| `pty_host_build` | The build id of the terminal host that this dock starts for new terminals. |
+| `takeover` | Whether the dock can hand over to a newer build without closing its terminals. It is always true when the dock answers. |
+| `live_terminals` | Dock terminals whose shell is still running. |
+| `pending_plans` | Plan approvals waiting in the dock's plan window. |
+
+`scripts/upgrade-release.ps1` uses it to tell whether the running dock can hand over. A dock built before this command existed rejects it with exit code 1.
 
 ### Exit codes
 
@@ -135,6 +156,8 @@ The same pipe also carries Claude Code hook events from Claude Dock's hook helpe
 
 Give at most one of `command` and `argv`. With neither, the shell opens with nothing typed.
 
+`app_info` describes the running dock. It has no fields besides `op` and `request_id`. Its reply carries an `app` object with the fields listed under `app info` above.
+
 `term_close` closes a terminal:
 
 | Field | Type | Meaning |
@@ -151,6 +174,12 @@ A successful `term_open`:
 
 ```json
 {"api_version":1,"request_id":"r1","ok":true,"terminal":{"id":"t1792940491458-1","cwd":"D:\\Dev\\MyRepo","title":"MyRepo","shell_pid":64428}}
+```
+
+A successful `app_info`:
+
+```json
+{"api_version":1,"request_id":"r4","ok":true,"app":{"pid":35816,"exe":"C:\\...\\claudedock.exe","debug":false,"pty_host_build":"d473c7ab1d4c8237","takeover":true,"live_terminals":3,"pending_plans":0}}
 ```
 
 A successful `term_close` carries no `terminal`:
@@ -228,7 +257,7 @@ $pipe.Dispose()
 
 ## Handles
 
-A handle is the terminal id, a string such as `t1792940491458-1`. Treat it as opaque. It stays valid until the terminal is closed, whether by `term_close`, by the user in the dock, or by Claude Dock exiting. Handles do not survive a dock restart. Any handle can close any dock terminal, including one the user opened from the dock.
+A handle is the terminal id, a string such as `t1792940491458-1`. Treat it as opaque. It stays valid until the terminal is closed, whether by `term_close`, by the user in the dock, or by quitting the dock with "Close terminals". Handles survive a restart or an upgrade of the dock, because the terminals do. While the dock is restarting, which takes a few seconds, requests fail with exit code 2 and should be retried. Any handle can close any dock terminal, including one the user opened from the dock.
 
 A terminal whose shell has exited, for example after `exit`, stays in the dock list with its output until it is closed. Its handle stays valid until then, and `term_close` removes it.
 
@@ -239,7 +268,7 @@ Every dock terminal's shell, and everything started in it, has these variables:
 | Variable | Value |
 |---|---|
 | `CLAUDE_DOCK_TERMINAL_ID` | The terminal's own handle. |
-| `CLAUDE_DOCK_CTL` | The full path of `claude-dock-ctl.exe`. It is set only when that program sits beside the dock's own executable. |
+| `CLAUDE_DOCK_CTL` | The full path of `claude-dock-ctl.exe`. For a dock installed by `scripts/upgrade-release.ps1`, this is the copy in `%LOCALAPPDATA%\ClaudeDock\bin\`, whose path stays the same across upgrades. For a dock run from a build folder, it is the copy beside the dock's executable, and it is set only when that copy exists. |
 | `CLAUDE_DOCK_PIPE` | The full name of the pipe this dock serves, such as `\\.\pipe\claude-dock`. |
 | `FORCE_HYPERLINK` | `1`, which tells Claude Code that the terminal can show clickable links. |
 

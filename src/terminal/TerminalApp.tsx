@@ -25,6 +25,7 @@ import { MediaStrip } from "./MediaStrip";
 import { MediaViewer } from "./MediaViewer";
 import { MediaPreview } from "./MediaPreview";
 import { useTerminals } from "@/store/terminals";
+import { seedWithRetry } from "@/lib/seed";
 import { useMediaSync } from "@/store/media";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { shortPath } from "@/lib/format";
@@ -63,10 +64,13 @@ export default function TerminalApp() {
     const pending = listen<TerminalsPayload>("terminals-update", (e) => {
       setPayload(e.payload);
     });
-    void invoke<TerminalsPayload>("term_list").then((p) => {
+    // Retried, because after a restart or an upgrade the backend may still
+    // be picking up running terminals when this page loads (see seedWithRetry).
+    const stopSeed = seedWithRetry<TerminalsPayload>("term_list", (p) => {
       if (!useTerminals.getState().ready) setPayload(p);
     });
     return () => {
+      stopSeed();
       void pending.then((unlisten) => unlisten());
     };
   }, [setPayload]);

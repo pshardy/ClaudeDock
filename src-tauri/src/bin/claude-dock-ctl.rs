@@ -46,6 +46,7 @@ USAGE
   claude-dock-ctl term open --cwd <folder> [--command "<line>"] [--title <name>] [--no-focus]
   claude-dock-ctl term open --cwd <folder> [--title <name>] [--no-focus] -- <program> [args...]
   claude-dock-ctl term close <id>
+  claude-dock-ctl app info
   claude-dock-ctl --help
 
 term open
@@ -82,11 +83,19 @@ term close <id>
   running in it, including a Claude session; the conversation itself can
   still be resumed later with `claude --resume`. Prints nothing on success.
 
+app info
+  Prints one JSON line describing the running dock: its pid, its exe path,
+  whether it is a debug build, the build id of its terminal host, whether it
+  can hand over to a newer build (`takeover`), and how many terminals and
+  plan approvals it holds. scripts/upgrade-release.ps1 uses it. A dock built
+  before this command existed rejects it with exit code 1.
+
 HANDLES
-  A handle is valid until the terminal is closed, by you, by the user, or by
-  Claude Dock exiting. Handles do not survive a dock restart. Closing a
-  handle that is no longer open exits with code 3, which a caller can treat
-  as "already closed".
+  A handle is valid until the terminal is closed, by you or by the user.
+  Terminals run in Claude Dock's terminal host, so they and their handles
+  survive the dock restarting or being upgraded. Quitting the dock with
+  "Close terminals" closes them. Closing a handle that is no longer open
+  exits with code 3, which a caller can treat as "already closed".
 
 ENVIRONMENT
   Every dock terminal's shell has these variables:
@@ -122,6 +131,7 @@ enum Cli {
     Close {
         id: String,
     },
+    AppInfo,
 }
 
 fn main() -> ExitCode {
@@ -158,6 +168,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     match it.next() {
         None | Some("--help" | "-h" | "help") => return Ok(Cli::Help),
         Some("term") => {}
+        Some("app") => {
+            let rest: Vec<&str> = it.collect();
+            return match rest.as_slice() {
+                ["info"] => Ok(Cli::AppInfo),
+                ["--help" | "-h"] | [] => Ok(Cli::Help),
+                _ => Err("the only app command is `app info`".to_string()),
+            };
+        }
         Some(other) => return Err(format!("unknown command `{other}`")),
     }
     match it.next() {
@@ -236,6 +254,10 @@ fn build_request(cli: &Cli, request_id: &str) -> serde_json::Value {
             "request_id": request_id,
             "id": id,
         }),
+        Cli::AppInfo => serde_json::json!({
+            "op": "app_info",
+            "request_id": request_id,
+        }),
         Cli::Help => serde_json::Value::Null,
     }
 }
@@ -296,6 +318,9 @@ fn report(cli: &Cli, reply: &serde_json::Value) -> ExitCode {
         if let (Cli::Open { .. }, Some(terminal)) = (cli, reply.get("terminal")) {
             println!("{terminal}");
         }
+        if let (Cli::AppInfo, Some(app)) = (cli, reply.get("app")) {
+            println!("{app}");
+        }
         return ExitCode::SUCCESS;
     }
     let code = reply.pointer("/error/code").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -329,6 +354,16 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_app_info_and_builds_its_request() {
+        assert_eq!(parse_args(&args(&["app", "info"])).unwrap(), Cli::AppInfo);
+        assert!(parse_args(&args(&["app", "other"])).is_err());
+        assert_eq!(
+            build_request(&Cli::AppInfo, "r1"),
+            serde_json::json!({"op": "app_info", "request_id": "r1"})
+        );
     }
 
     #[test]

@@ -5,27 +5,31 @@
 // conhost's first act is to emit `ESC[6n` and block every console client until
 // the hosting terminal replies `ESC[<row>;<col>R`. There is no timeout. When
 // xterm.js is attached it answers the query itself. When nothing is attached
-// (the hidden usage-refresh session, or a dock terminal nobody has selected
-// yet), the PTY's reader must answer, or the shell never boots.
+// (the hidden usage-refresh session, a dock terminal nobody has selected yet,
+// or any dock terminal while the UI process restarts), the PTY's reader must
+// answer, or the shell never boots.
+//
+// This file is compiled into both the UI and the PTY host (see
+// `ptyhost/proto.rs` for why), so it uses only std.
 
 /// The query conhost (and some TUIs) send to ask where the cursor is.
-pub(crate) const DSR_QUERY: &[u8] = b"\x1b[6n";
+pub const DSR_QUERY: &[u8] = b"\x1b[6n";
 
 /// The reply sent for every query when no terminal emulator is attached. The
 /// position is a white lie: nothing lays out against it.
-pub(crate) const DSR_ANSWER: &[u8] = b"\x1b[1;1R";
+pub const DSR_ANSWER: &[u8] = b"\x1b[1;1R";
 
 /// Finds `ESC[6n` in a byte stream, robust to the sequence landing split across
 /// reads: the last few bytes of each chunk are carried into the next scan. Kept
 /// pure for tests.
 #[derive(Default)]
-pub(crate) struct DsrScanner {
+pub struct DsrScanner {
     carry: Vec<u8>,
 }
 
 impl DsrScanner {
     /// How many complete queries this chunk (plus any carried prefix) contains.
-    pub(crate) fn scan(&mut self, chunk: &[u8]) -> usize {
+    pub fn scan(&mut self, chunk: &[u8]) -> usize {
         self.carry.extend_from_slice(chunk);
         let count = self
             .carry
@@ -42,7 +46,7 @@ impl DsrScanner {
     /// Forget any carried partial query. Called when a terminal emulator takes
     /// over answering, so a prefix seen before it attached is not completed and
     /// answered a second time later.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.carry.clear();
     }
 }
@@ -53,7 +57,7 @@ impl DsrScanner {
 /// again and the reply arrives in the shell as typed input. A query split
 /// across two reads is not removed, which is rare and only costs one stray
 /// reply.
-pub(crate) fn strip_queries(chunk: &[u8]) -> Vec<u8> {
+pub fn strip_queries(chunk: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(chunk.len());
     let mut i = 0;
     while i < chunk.len() {

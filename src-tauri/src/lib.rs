@@ -16,6 +16,8 @@ mod notify;
 mod paths;
 mod plan;
 mod projects;
+// Public so the integration test in tests/pty_host.rs can speak the protocol.
+pub mod ptyhost;
 mod repo;
 // Public so `examples/usage_probe.rs` can drive the production refresh path
 // end-to-end (a costly-to-fake ConPTY + real-claude flow; see that file).
@@ -24,6 +26,7 @@ mod settings;
 mod state;
 mod term;
 mod tray;
+mod upgrade;
 mod watcher;
 mod win;
 
@@ -38,6 +41,33 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// Geometry we persist for the panel. Not visibility — the tray owns show/hide.
 const PANEL_STATE_FLAGS: StateFlags = StateFlags::POSITION.union(StateFlags::SIZE);
+
+/// Labels of the quit dialog's buttons when dock terminals are running.
+const QUIT_KEEP: &str = "Keep running";
+const QUIT_CLOSE: &str = "Close terminals";
+
+/// What the user chose in the quit dialog.
+#[derive(Debug, PartialEq)]
+enum QuitChoice {
+    /// Quit, and leave the terminals running in the PTY host.
+    Keep,
+    /// Quit, and close every terminal first.
+    Close,
+}
+
+/// The quit dialog's answer, or `None` for Cancel or a closed dialog. Windows
+/// reports a custom button by its label. Another platform may report the
+/// standard Yes or No for the first two buttons instead.
+fn quit_choice(result: &tauri_plugin_dialog::MessageDialogResult) -> Option<QuitChoice> {
+    use tauri_plugin_dialog::MessageDialogResult as R;
+    match result {
+        R::Custom(label) if label == QUIT_KEEP => Some(QuitChoice::Keep),
+        R::Custom(label) if label == QUIT_CLOSE => Some(QuitChoice::Close),
+        R::Yes => Some(QuitChoice::Keep),
+        R::No => Some(QuitChoice::Close),
+        _ => None,
+    }
+}
 
 /// Show (and focus) the standalone Settings window, creating nothing — it's a
 /// static window declared in tauri.conf.json that starts hidden.
@@ -121,6 +151,9 @@ fn handle_focus_request<R: Runtime>(app: &AppHandle<R>, session_id: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A dock started by a takeover waits here for the dock it replaces to
+    // exit, before the single-instance plugin below looks for a running dock.
+    upgrade::wait_for_previous();
     tauri::Builder::default()
         // Every menu event in the app lands here, the tray's included. Session
         // context-menu ids carry a `sess:` prefix and repo-group ones a `grp:`
@@ -129,8 +162,17 @@ pub fn run() {
         .on_menu_event(|app, event| menu::handle_event(app, event.id.as_ref()))
         // Only one ClaudeDock should run. A normal second launch reveals the
         // panel; a launch carrying our claudedock://focus/<id> URI (a clicked
-        // toast) focuses that session's window instead.
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        // toast) focuses that session's window instead. A launch carrying
+        // `--takeover` is a newer build asking this dock to hand over to it
+        // (see `upgrade`).
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            if let Some(exe) = upgrade::takeover_target(&argv, &cwd) {
+                logging::log(&format!("takeover: requested by {}", exe.display()));
+                upgrade::hand_over(app, &exe, || {
+                    let _ = app.save_window_state(PANEL_STATE_FLAGS);
+                });
+                return;
+            }
             match parse_focus_url(&argv) {
                 Some(session_id) => handle_focus_request(app, session_id),
                 None => show_panel(app),
@@ -308,11 +350,17 @@ pub fn run() {
             win::topmost::set_mode(&loaded_settings.pin_mode);
             app.manage(settings::SettingsStore::new(loaded_settings));
 
-            // Embedded terminals: the PTY manager and the shell-pid map the
-            // watcher reads at session discovery to tag dock-hosted sessions.
+            // Embedded terminals: the terminal manager and the shell-pid map
+            // the watcher reads at session discovery to tag dock-hosted
+            // sessions. The shells run in the PTY host, which outlives this
+            // process, so terminals from before a restart or an upgrade are
+            // picked up here. That must finish before the watcher starts:
+            // the watcher links a session to its terminal only when it first
+            // sees the session, and it needs the shell pids for that.
             let shell_pids = term::new_shell_pids();
-            app.manage(term::TermManager::new());
+            app.manage(term::TermManager::new(app.handle(), &shell_pids));
             app.manage(shell_pids.clone());
+            app.state::<term::TermManager>().reattach(app.handle(), &shell_pids);
 
             // Hidden usage-refresh session: the manager the `refresh_usage`
             // command drives, plus the registry of its session ids the watcher
@@ -398,6 +446,14 @@ pub fn run() {
             )?;
             // Reflect the real OS autostart state in the checkbox.
             let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+            // The login entry names an exe path. After an upgrade the dock runs
+            // from a new folder, so enabling again points the entry at this exe
+            // instead of the old one.
+            if autostart_on {
+                if let Err(e) = app.autolaunch().enable() {
+                    logging::log(&format!("autostart: could not refresh the login entry: {e}"));
+                }
+            }
             let autostart_item = CheckMenuItem::with_id(
                 app,
                 "autostart",
@@ -448,10 +504,11 @@ pub fn run() {
                         );
                     }
                     "quit" => {
-                        // Embedded shells are child processes: quitting kills
-                        // them and any Claude session inside. Confirm first
-                        // when any are alive (callback form — a blocking dialog
-                        // on the main thread would deadlock the event loop).
+                        // The shells run in the PTY host, so they can outlive
+                        // this process. When any are alive, ask whether to
+                        // close them or leave them running for the next launch
+                        // to pick up (callback form — a blocking dialog on the
+                        // main thread would deadlock the event loop).
                         let live = app
                             .try_state::<term::TermManager>()
                             .map(|m| m.live_count())
@@ -460,27 +517,54 @@ pub fn run() {
                             let app2 = app.clone();
                             app.dialog()
                                 .message(format!(
-                                    "{live} dock terminal{} still running and will be \
-                                     closed.\nClaude sessions can be resumed later with \
-                                     `claude --resume`.",
+                                    "{live} dock terminal{} still running.\n\n\
+                                     Keep them running, and Claude Dock shows them again \
+                                     the next time it starts. Or close them, which ends \
+                                     any Claude session inside; those can be resumed later \
+                                     with `claude --resume`.",
                                     if live == 1 { " is" } else { "s are" },
                                 ))
                                 .title("Quit Claude Dock?")
-                                .buttons(MessageDialogButtons::OkCancelCustom(
-                                    "Quit".into(),
+                                .buttons(MessageDialogButtons::YesNoCancelCustom(
+                                    QUIT_KEEP.into(),
+                                    QUIT_CLOSE.into(),
                                     "Cancel".into(),
                                 ))
-                                .show(move |confirmed| {
-                                    if confirmed {
-                                        let _ = app2.save_window_state(PANEL_STATE_FLAGS);
-                                        app2.exit(0);
+                                .show_with_result(move |choice| {
+                                    match quit_choice(&choice) {
+                                        Some(QuitChoice::Keep) => {
+                                            logging::log("quit: keeping terminals running");
+                                            if let Some(mgr) = app2.try_state::<term::TermManager>() {
+                                                mgr.flush_before_exit(&app2);
+                                            }
+                                        }
+                                        Some(QuitChoice::Close) => {
+                                            logging::log("quit: closing terminals");
+                                            if let Some(mgr) = app2.try_state::<term::TermManager>() {
+                                                mgr.shutdown_hosts();
+                                            }
+                                        }
+                                        None => return,
                                     }
+                                    let _ = app2.save_window_state(PANEL_STATE_FLAGS);
+                                    app2.exit(0);
                                 });
                         } else {
                             // Persist geometry before tearing down (CloseRequested
                             // is intercepted to hide, so this is the real save point).
                             let _ = app.save_window_state(PANEL_STATE_FLAGS);
-                            app.exit(0);
+                            // No shell is running, but exited rows keep their
+                            // host alive, holding their scrollback. End the
+                            // hosts too, so nothing outlives the dock for them.
+                            // That waits on each host, so it runs off the main
+                            // thread, which then exits the app.
+                            let app = app.clone();
+                            std::thread::spawn(move || {
+                                if let Some(mgr) = app.try_state::<term::TermManager>() {
+                                    mgr.shutdown_hosts();
+                                }
+                                app.exit(0);
+                            });
                         }
                     }
                     _ => {}

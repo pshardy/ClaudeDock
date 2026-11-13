@@ -48,6 +48,11 @@ enum Op {
     },
     /// Close the dock terminal whose id `term_open` returned.
     TermClose { id: String },
+    /// Describe the running dock. scripts/upgrade-release.ps1 uses this to
+    /// find out whether the dock can hand over to a new build without closing
+    /// its terminals. A dock built before this op existed answers
+    /// `invalid_request`, which tells the script it cannot.
+    AppInfo,
 }
 
 /// Why a request failed. Serialized as the `error.code` string.
@@ -79,8 +84,28 @@ pub struct TerminalRef {
     pub shell_pid: u32,
 }
 
-/// One reply line. `terminal` is present only on a successful `term_open`;
-/// `error` only when `ok` is false.
+/// What `app_info` reports about the running dock.
+#[derive(Debug, Serialize)]
+pub struct AppInfo {
+    pub pid: u32,
+    /// Full path of the running `claudedock.exe`.
+    pub exe: String,
+    /// Whether this is a debug build.
+    pub debug: bool,
+    /// The build id of the PTY host this dock starts for new terminals.
+    pub pty_host_build: String,
+    /// Whether the dock understands `--takeover`. Always true when this op is
+    /// answered at all.
+    pub takeover: bool,
+    /// Dock terminals whose shell is still running.
+    pub live_terminals: usize,
+    /// Plan approvals waiting in the dock's plan window. A takeover hands
+    /// these back to the terminal's own prompt.
+    pub pending_plans: usize,
+}
+
+/// One reply line. `terminal` is present only on a successful `term_open`,
+/// `app` only on a successful `app_info`, and `error` only when `ok` is false.
 #[derive(Debug, Serialize)]
 pub struct Reply {
     pub api_version: u32,
@@ -91,12 +116,14 @@ pub struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
 }
 
 impl Reply {
     fn ok(request_id: Option<String>, terminal: Option<TerminalRef>) -> Self {
-        Reply { api_version: API_VERSION, request_id, ok: true, terminal, error: None }
+        Reply { api_version: API_VERSION, request_id, ok: true, terminal, app: None, error: None }
     }
 
     fn err(request_id: Option<String>, code: ErrorCode, message: impl Into<String>) -> Self {
@@ -105,6 +132,7 @@ impl Reply {
             request_id,
             ok: false,
             terminal: None,
+            app: None,
             error: Some(ApiError { code, message: message.into() }),
         }
     }
@@ -190,6 +218,24 @@ fn run<R: Runtime>(app: &AppHandle<R>, request_id: Option<String>, op: Op) -> Re
             Ok(()) => Reply::ok(request_id, None),
             Err(message) => Reply::err(request_id, ErrorCode::NotFound, message),
         },
+        Op::AppInfo => {
+            let pending_plans = app
+                .try_state::<crate::plan::PlanManager>()
+                .map(|p| p.payload().plans.len())
+                .unwrap_or(0);
+            let info = AppInfo {
+                pid: std::process::id(),
+                exe: std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                debug: crate::devbuild::IS_DEBUG,
+                pty_host_build: crate::ptyhost::proto::BUILD_ID.to_string(),
+                takeover: true,
+                live_terminals: mgr.live_count(),
+                pending_plans,
+            };
+            Reply { app: Some(info), ..Reply::ok(request_id, None) }
+        }
     }
 }
 
@@ -346,5 +392,32 @@ mod tests {
                 "error": {"code": "not_found", "message": "That terminal is no longer open."}
             })
         );
+        let info = Reply {
+            app: Some(AppInfo {
+                pid: 42,
+                exe: r"C:\Dock\claudedock.exe".into(),
+                debug: false,
+                pty_host_build: "0123456789abcdef".into(),
+                takeover: true,
+                live_terminals: 3,
+                pending_plans: 0,
+            }),
+            ..Reply::ok(Some("r4".into()), None)
+        };
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            serde_json::json!({
+                "api_version": 1, "request_id": "r4", "ok": true,
+                "app": {"pid": 42, "exe": "C:\\Dock\\claudedock.exe", "debug": false,
+                        "pty_host_build": "0123456789abcdef", "takeover": true,
+                        "live_terminals": 3, "pending_plans": 0}
+            })
+        );
+    }
+
+    #[test]
+    fn app_info_parses_with_no_other_fields() {
+        let op: Op = serde_json::from_value(serde_json::json!({"op": "app_info", "request_id": "x"})).unwrap();
+        assert!(matches!(op, Op::AppInfo));
     }
 }

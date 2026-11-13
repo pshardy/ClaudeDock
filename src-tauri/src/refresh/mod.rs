@@ -65,7 +65,7 @@
 // `plan`).
 
 use crate::logging;
-use crate::term::dsr::{DsrScanner, DSR_ANSWER};
+use crate::ptyhost::dsr::{DsrScanner, DSR_ANSWER};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
