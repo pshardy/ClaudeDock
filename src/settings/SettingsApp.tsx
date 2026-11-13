@@ -29,6 +29,16 @@ const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] =
   { value: "off", label: "Off" },
 ];
 
+const SESSION_ORDERS: { value: AppSettings["sessionOrder"]; label: string }[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "manual", label: "Manual" },
+];
+
+const SESSION_ORDER_HINTS: Record<AppSettings["sessionOrder"], string> = {
+  auto: "A group with a session waiting for you moves to the top. Nothing moves while the pointer is over the list.",
+  manual: "Drag a session or a group heading to move it, or press Alt+Up/Down on it. New sessions and groups go at the end.",
+};
+
 /** What the chosen option actually means, spelled out under the picker. The
  *  labels have to be short to fit; these carry the part that matters. */
 const PLAN_REVIEW_HINTS: Record<AppSettings["planReviewScope"], string> = {
@@ -202,6 +212,18 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ hideSdkSessions: v })}
             />
           </Row>
+          <StackedRow
+            title="Session order"
+            description="How the panel orders sessions and their repo groups."
+            hint={SESSION_ORDER_HINTS[s.sessionOrder]}
+          >
+            <Segmented
+              label="Session order"
+              options={SESSION_ORDERS}
+              value={s.sessionOrder}
+              onChange={(v) => void updateSettings({ sessionOrder: v })}
+            />
+          </StackedRow>
         </Section>
 
         <Section title="Plan review">

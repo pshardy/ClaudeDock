@@ -14,10 +14,11 @@
 // terminal at the repo root.
 //
 // Rows can be dragged to rearrange them inside their group, or moved with
-// Alt+Up/Down. The drag itself is driven by TerminalSection, which owns the
-// list and measures the rows; a row only marks itself with `data-term-id` so
-// the drag can name it, and hands Alt+Up/Down to `onMove`. The section also
-// swallows the click that ends a drag, so `toggle` never sees it.
+// Alt+Up/Down. The drag itself is driven by `@/lib/useReorder`, which
+// TerminalSection attaches to the list; it measures the rows and swallows the
+// click that ends a drag, so `toggle` never sees it. A row only marks itself
+// with `data-reorder-item` so the drag can name it, and hands Alt+Up/Down to
+// `onMove`.
 
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -134,7 +135,7 @@ export function TerminalRow({
     <div
       role="button"
       tabIndex={0}
-      data-term-id={term.id}
+      data-reorder-item={term.id}
       onClick={toggle}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {

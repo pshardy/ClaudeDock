@@ -62,7 +62,7 @@ function App() {
     // The backend emits the full canonical list on every change, so we just
     // replace the store contents each time.
     const pending = listen<Session[]>("sessions-update", (e) => {
-      setSessions(e.payload);
+      setSessions(e.payload, true);
     });
     // Seed immediately so the panel isn't blank until the next poll emit (~2.5s).
     // Subscribe first, then seed; skip the seed if a live event already arrived,

@@ -25,6 +25,11 @@
 // place of the live badge; they stay clickable (the IDE window may still be
 // open) but lose the mute menu.
 //
+// When the "Session order" setting is "manual", SessionList passes `reorder`.
+// The row then marks itself with `data-reorder-item` so the list's drag can name
+// it, and hands Alt+Up/Down to `reorder.onMove`. The list owns the drag itself
+// and swallows the click that ends one, so `activate` never sees it.
+//
 // Right-click opens a native Windows menu, built in `crate::menu` — an HTML menu
 // can only paint inside the panel window, which is too narrow to hold one. Every
 // item acts in Rust except Rename, which needs the inline input below: Rust
@@ -73,10 +78,21 @@ function ctxColor(pct: number): string | null {
   return null;
 }
 
+/** What a row needs when the user can move it (manual session order). */
+export interface RowReorder {
+  /** True while this row is the one being dragged to a new position. */
+  dragging: boolean;
+  /** The heading's label, for the tooltip. */
+  groupLabel: string;
+  /** Move this row `delta` places inside its group (Alt+Up/Down). */
+  onMove: (delta: number) => void;
+}
+
 export function SessionRow({
   session,
   now,
   relativeTo,
+  reorder,
 }: {
   session: Session;
   now: number;
@@ -86,6 +102,8 @@ export function SessionRow({
    *  Left out for the flat "Recently ended" list, which has no heading, so
    *  those rows keep the two-segment path they always showed. */
   relativeTo?: string;
+  /** Set when the row can be dragged or moved with Alt+Up/Down. */
+  reorder?: RowReorder;
 }) {
   const ended = session.ended_at != null;
   // Dock-hosted sessions are "focusable" too — the backend routes the same
@@ -159,6 +177,7 @@ export function SessionRow({
         : session.dock_terminal_id
           ? "Click to show its dock terminal"
           : null,
+    reorder ? `Drag to reorder within ${reorder.groupLabel} (or Alt+↑/↓)` : null,
   ]
     .filter(Boolean)
     .join("\n");
@@ -250,27 +269,35 @@ export function SessionRow({
   const row = (
     <div
       role={clickable ? "button" : undefined}
-      tabIndex={clickable ? 0 : undefined}
+      // A row that only moves still takes focus, so Alt+Up/Down can reach it.
+      tabIndex={clickable || reorder ? 0 : undefined}
+      data-reorder-item={reorder ? session.session_id : undefined}
       onClick={clickable ? activate : undefined}
       onContextMenu={openMenu}
-      onKeyDown={
-        clickable
-          ? (e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                activate();
-              }
-            }
-          : undefined
-      }
+      onKeyDown={(e) => {
+        if (clickable && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          activate();
+          return;
+        }
+        // Alt+Up/Down moves the row, the keyboard route to what dragging does.
+        if (reorder && e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+          e.preventDefault();
+          reorder.onMove(e.key === "ArrowUp" ? -1 : 1);
+        }
+      }}
       title={tooltip}
       className={cn(
         "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
         clickable
-          ? "cursor-pointer hover:border-border hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          ? "cursor-pointer hover:border-border hover:bg-accent"
           : "cursor-default",
+        (clickable || reorder) &&
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        reorder && "touch-none select-none",
         // Muted and ended rows read as dialed-down at a glance.
         (session.muted || ended) && "opacity-60",
+        reorder?.dragging && "border-ring bg-accent opacity-80 shadow-lg",
       )}
     >
       {/* The row is `items-center`, which would float a lone icon between the

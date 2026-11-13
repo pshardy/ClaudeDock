@@ -223,6 +223,25 @@ export function moveItem<T>(items: T[], from: number, to: number): T[] {
   return next;
 }
 
+/** `stored` with the keys that `next` names put into `next`'s order. Each of
+ *  those keys gives up its slot in `stored`, and the slots are filled again in
+ *  `next`'s order, so a key that `next` leaves out keeps its exact index. Keys
+ *  in `next` that `stored` lacks go at the end.
+ *
+ *  The manual session order uses this because it remembers groups that are not
+ *  on screen. A drag only knows the on-screen groups, and moving those must not
+ *  shift where a hidden group will reappear. */
+export function reorderWithin(stored: string[], next: string[]): string[] {
+  const moving = new Set(next);
+  const queue = next.filter((k) => stored.includes(k));
+  const out = stored.map((k) => (moving.has(k) ? queue.shift()! : k));
+  const placed = new Set(out);
+  for (const k of next) {
+    if (!placed.has(k)) out.push(k);
+  }
+  return out;
+}
+
 /** One group's remembered rank. `shown` is what the list sorts on, `actual` is
  *  what the sessions currently say, and `changedAt` is when `actual` first
  *  became worse than `shown`.

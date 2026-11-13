@@ -181,6 +181,10 @@ export interface AppSettings {
    *  and reserves their height; "collapsed" is a thin bar with the image
    *  count; "off" hides the strip. */
   mediaStrip: "expanded" | "collapsed" | "off";
+  /** How the panel orders live sessions. "auto" sorts by urgency, so a group
+   *  with a waiting session rises to the top. "manual" keeps the order the user
+   *  drags, and appends new sessions and groups at the end. */
+  sessionOrder: "auto" | "manual";
 }
 
 /** Where a transcript image or video came from — mirrors the Rust

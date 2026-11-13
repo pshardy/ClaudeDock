@@ -31,12 +31,11 @@
 //
 // Rows can be dragged up and down inside their group, and a heading can be
 // dragged to move its whole group. Alt+Up/Down does the same from the
-// keyboard. Every move sends the whole new order (`term_set_order`), because a
-// group move shifts several terminals at once. The gestures are built from
-// pointer events, not HTML5 drag events: Tauri's native file-drop channel
-// (above) is on, and WebView2 swallows dragstart/dragover/drop while it is.
+// keyboard. The gestures live in `@/lib/useReorder`, which the session list
+// shares. Every move sends the whole new order (`term_set_order`), because a
+// group move shifts several terminals at once.
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -44,7 +43,8 @@ import { ChevronDown, ChevronRight, Plus } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { cn } from "@/lib/utils";
 import { parentPath, relativeTime } from "@/lib/format";
-import { buildTermGroups, flattenGroups, moveItem, type TermGroup } from "@/lib/grouping";
+import { buildTermGroups, flattenGroups, type TermGroup } from "@/lib/grouping";
+import { useReorder } from "@/lib/useReorder";
 import { GroupHeading } from "./GroupHeading";
 import { TerminalRow } from "./TerminalRow";
 import { useGroups } from "@/store/groups";
@@ -74,40 +74,8 @@ function sendOrder(groups: TermGroup[]) {
 }
 
 /** How far (px) the pointer must travel with the button held before a press
- *  becomes a drag instead of a click. Used by every gesture here: the [+]
- *  drag-out (Manhattan distance) and the row and group reorders (vertical
- *  only). */
+ *  on [+] becomes a drag-out instead of a click (Manhattan distance). */
 const DRAG_THRESHOLD = 8;
-
-/** A press on a row or a heading that may become a reorder drag. `from` is
- *  the item's index among the items it can move among: its group's rows for a
- *  row, all groups for a heading. */
-type Press =
-  | { kind: "row"; id: string; groupKey: string; y: number; from: number }
-  | { kind: "group"; key: string; y: number; from: number };
-
-/** A reorder in progress or about to be sent: the item moves to index `to`,
- *  counted the way `Press.from` is. The item is named by id or key, not by its
- *  old index, because a terminal can close while a drag runs and shift every
- *  index after it. */
-type Drag =
-  | { kind: "row"; id: string; groupKey: string; to: number }
-  | { kind: "group"; key: string; to: number };
-
-/** `groups` with `drag` applied, or `groups` itself when the move changes
- *  nothing or the item is gone. A row moves only inside its own group. */
-function preview(groups: TermGroup[], drag: Drag): TermGroup[] {
-  if (drag.kind === "group") {
-    const from = groups.findIndex((g) => g.key === drag.key);
-    return from < 0 || from === drag.to ? groups : moveItem(groups, from, drag.to);
-  }
-  const g = groups.find((x) => x.key === drag.groupKey);
-  const from = g ? g.terms.findIndex((t) => t.id === drag.id) : -1;
-  if (!g || from < 0 || from === drag.to) return groups;
-  return groups.map((x) =>
-    x === g ? { ...x, terms: moveItem(x.terms, from, drag.to) } : x,
-  );
-}
 
 export function TerminalSection() {
   const terminals = useTerminals((s) => s.terminals);
@@ -153,198 +121,15 @@ export function TerminalSection() {
     [terminals, names, waitingKey],
   );
 
-  // Reordering. Rows and headings are measured from this container, so the
-  // section owns both gestures; TerminalRow and GroupHeading only mark
-  // themselves with `data-term-id` and `data-term-group`.
-  const listRef = useRef<HTMLDivElement>(null);
-  // The press that may become a drag: what was pressed, where the press
-  // started, and where the item sat at that moment.
-  const pressItemRef = useRef<Press | null>(null);
-  const itemDraggedRef = useRef(false);
-  // Drop slots measured when the drag starts (see `measureSlots`).
-  const slotsRef = useRef<number[]>([]);
-  // Live drop target while a drag runs; drives the preview order below.
-  const [drag, setDrag] = useState<Drag | null>(null);
-
-  /** The vertical midpoints of the items the pressed one can move among: the
-   *  rows of its own group for a row, every group block for a heading. They
-   *  are measured once, before the preview moves anything. Groups differ in
-   *  height, so measuring the live preview would make the drop slot flip
-   *  between two positions as the blocks swap under the pointer. */
-  const measureSlots = (press: Press) => {
-    const list = listRef.current;
-    if (!list) return [];
-    const selector =
-      press.kind === "row"
-        ? `[data-term-block="${CSS.escape(press.groupKey)}"] [data-term-id]`
-        : "[data-term-block]";
-    return Array.from(list.querySelectorAll<HTMLElement>(selector)).map((el) => {
-      const r = el.getBoundingClientRect();
-      return r.top + r.height / 2;
-    });
-  };
-
-  /** The index the dragged item lands at, counted in the list without it:
-   *  how many of the other items have their midpoint above the pointer. Rows
-   *  are measured inside their own group, so a row drag stays in its group. */
-  const slotAt = (y: number, from: number) =>
-    slotsRef.current.filter((mid, i) => i !== from && mid < y).length;
-
-  // All four handlers live on the list container, not on the rows. Pointer
-  // capture has to be taken on an element that stays put: reshuffling the
-  // preview moves the dragged row's DOM node, and moving a node releases its
-  // capture, which would strand the drag after the first swap.
-  const onListPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Clear first, unconditionally: a drag that ended away from its row gets no
-    // click to consume the flag, and a stale one would eat the next real click.
-    itemDraggedRef.current = false;
-    if (e.button !== 0) return;
-    const target = e.target as HTMLElement;
-    const heading = target.closest<HTMLElement>("[data-term-group]");
-    if (heading) {
-      const key = heading.dataset.termGroup!;
-      pressItemRef.current = {
-        kind: "group",
-        key,
-        y: e.clientY,
-        from: groups.findIndex((g) => g.key === key),
-      };
-      return;
-    }
-    const row = target.closest<HTMLElement>("[data-term-id]");
-    if (!row) return;
-    // The ✕, the ↗ and the rename input own their own gestures.
-    if (target.closest("button, input")) return;
-    const id = row.dataset.termId!;
-    const group = groups.find((g) => g.terms.some((t) => t.id === id));
-    if (!group) return;
-    pressItemRef.current = {
-      kind: "row",
-      id,
-      groupKey: group.key,
-      y: e.clientY,
-      from: group.terms.findIndex((t) => t.id === id),
-    };
-  };
-
-  const onListPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const press = pressItemRef.current;
-    if (!press) return;
-    // A press released outside the list (before the threshold, so we never
-    // captured) leaves the press behind. Drop it rather than letting the next
-    // button-up hover start a phantom drag.
-    if (e.buttons === 0) {
-      pressItemRef.current = null;
-      return;
-    }
-    if (!itemDraggedRef.current) {
-      if (Math.abs(e.clientY - press.y) < DRAG_THRESHOLD) return;
-      itemDraggedRef.current = true;
-      slotsRef.current = measureSlots(press);
-      e.currentTarget.setPointerCapture(e.pointerId);
-    }
-    const to = slotAt(e.clientY, press.from);
-    // Only a new drop slot re-renders; most pointer moves stay in the same one.
-    const cur = drag;
-    if (cur && cur.kind === press.kind && cur.to === to) return;
-    setDrag(
-      press.kind === "row"
-        ? { kind: "row", id: press.id, groupKey: press.groupKey, to }
-        : { kind: "group", key: press.key, to },
-    );
-  };
-
-  const onListPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drop = drag;
-    pressItemRef.current = null;
-    setDrag(null);
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // capture may already be gone; nothing to release
-    }
-    if (!itemDraggedRef.current) return;
-    // The click the browser sends after this pointerup arrives in the same
-    // task, and `onListClickCapture` swallows it. Clearing the flag on the next
-    // task covers a release that produces no click, so a stale flag can never
-    // swallow a later keyboard Enter.
-    setTimeout(() => {
-      itemDraggedRef.current = false;
-    }, 0);
-    if (!drop) return;
-    const next = preview(groups, drop);
-    if (next !== groups) sendOrder(next);
-  };
-
-  /** The gesture was taken away (a system gesture, the window losing the
-   *  pointer). Abandon the drag; the rows snap back to the mirrored order. */
-  const onListPointerCancel = () => {
-    pressItemRef.current = null;
-    itemDraggedRef.current = false;
-    setDrag(null);
-  };
-
-  /** Swallow the click that ends a drag, so it neither toggles the viewport
-   *  nor folds a group. It runs in the capture phase on the container because
-   *  the container holds pointer capture: the click usually targets the
-   *  container itself and never reaches the row or the heading. */
-  const onListClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!itemDraggedRef.current) return;
-    itemDraggedRef.current = false;
-    e.stopPropagation();
-    e.preventDefault();
-  };
-
-  // Keyboard moves. Moving an item down makes React move its DOM node, and the
-  // webview drops focus from a node that is moved. The moved element is kept
-  // here, and the effect below gives focus back once Rust's new order renders.
-  // It expires after 2 seconds, and it refocuses only when focus fell to the
-  // body, so it never takes focus from something the user chose since.
-  const pendingFocusRef = useRef<{ el: HTMLElement; until: number } | null>(null);
-  const rememberFocus = () => {
-    const el = document.activeElement;
-    pendingFocusRef.current =
-      el instanceof HTMLElement ? { el, until: Date.now() + 2000 } : null;
-  };
-
-  /** Alt+Up/Down on a row: move it `delta` places inside its group. */
-  const moveRow = (groupKey: string, id: string, delta: number) => {
-    const g = groups.find((x) => x.key === groupKey);
-    const from = g ? g.terms.findIndex((t) => t.id === id) : -1;
-    if (!g || from < 0) return;
-    const to = from + delta;
-    if (to < 0 || to >= g.terms.length) return;
-    rememberFocus();
-    sendOrder(preview(groups, { kind: "row", id, groupKey, to }));
-  };
-
-  /** Alt+Up/Down on a heading: move the whole group `delta` places. */
-  const moveGroup = (key: string, delta: number) => {
-    const from = groups.findIndex((g) => g.key === key);
-    const to = from + delta;
-    if (from < 0 || to < 0 || to >= groups.length) return;
-    rememberFocus();
-    sendOrder(preview(groups, { kind: "group", key, to }));
-  };
-
-  // What the list shows: the mirrored order normally, the in-progress drop
-  // position while dragging. Rows and blocks keep their keys, so nothing
-  // remounts.
-  const view = useMemo(() => (drag ? preview(groups, drag) : groups), [groups, drag]);
-
-  useLayoutEffect(() => {
-    const pending = pendingFocusRef.current;
-    if (!pending) return;
-    if (Date.now() > pending.until) {
-      pendingFocusRef.current = null;
-      return;
-    }
-    const lost = document.activeElement == null || document.activeElement === document.body;
-    if (lost && pending.el.isConnected) {
-      pending.el.focus();
-      pendingFocusRef.current = null;
-    }
-  }, [view]);
+  // Reordering. The hook owns both gestures (see `@/lib/useReorder`);
+  // TerminalRow and GroupHeading only mark themselves for it.
+  const { listProps, view, drag, moveRow, moveGroup } = useReorder({
+    groups,
+    itemsOf: (g) => g.terms,
+    idOf: (t) => t.id,
+    withItems: (g, terms) => ({ ...g, terms }),
+    commit: sendOrder,
+  });
 
   // Recomputed each render, the same way the session list does it. The menu is
   // short-lived, so a captured instant would never visibly drift anyway.
@@ -547,22 +332,14 @@ export function TerminalSection() {
         </div>
       </div>
       {!collapsed && terminals.length > 0 && (
-        <div
-          ref={listRef}
-          onPointerDown={onListPointerDown}
-          onPointerMove={onListPointerMove}
-          onPointerUp={onListPointerUp}
-          onPointerCancel={onListPointerCancel}
-          onClickCapture={onListClickCapture}
-          className="flex flex-col gap-1.5"
-        >
+        <div {...listProps} className="flex flex-col gap-1.5">
           {view.map((g) => {
             const folded = groupCollapsed[g.key] === true;
             const groupDragging = drag?.kind === "group" && drag.key === g.key;
             return (
               <div
                 key={g.key}
-                data-term-block={g.key}
+                data-reorder-block={g.key}
                 className={cn("flex flex-col gap-1", groupDragging && "opacity-80")}
               >
                 <GroupHeading

@@ -14,6 +14,13 @@
 // menu says "these sessions disagree" — the panel's job here is only to hand it
 // the rows the heading covers.
 //
+// The "Session order" setting picks between two orders. "auto" is the urgency
+// order described in `@/lib/grouping`. "manual" keeps the order in
+// `@/store/sessionOrder`: rows and headings can be dragged, or moved with
+// Alt+Up/Down, through `@/lib/useReorder`, and a new session or group is
+// appended at the end. Nothing moves on its own in manual mode, so the hover
+// freeze is off there.
+//
 // Sessions that ended in the last few minutes arrive with `ended_at` set and
 // render in a flat "Recently ended" group at the bottom — so a session that
 // finished or died while you were away doesn't just vanish. They stay flat
@@ -24,12 +31,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { GroupHeading } from "./GroupHeading";
-import { SessionRow } from "./SessionRow";
+import { SessionRow, type RowReorder } from "./SessionRow";
 import { useGroups } from "@/store/groups";
 import { cn } from "@/lib/utils";
 import { moveSection, startSectionDrag, useSections } from "@/store/sections";
+import { useSessionOrder } from "@/store/sessionOrder";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
+import { useReorder } from "@/lib/useReorder";
 import {
   applyFrozenOrder,
   buildGroups,
@@ -48,11 +57,20 @@ interface FrozenOrder {
 
 export function SessionList() {
   const sessions = useSessions((s) => s.sessions);
-  const ready = useSessions((s) => s.ready);
+  const sessionsReady = useSessions((s) => s.ready);
+  const streamed = useSessions((s) => s.streamed);
+  // The list waits for settings too, because the order depends on the
+  // "Session order" setting. Drawing it before they arrive would paint one
+  // frame in automatic order and then jump to the manual one.
+  const settingsReady = useSettings((s) => s.settings != null);
+  const ready = sessionsReady && settingsReady;
   // Hide SDK-hosted agent sessions (Rider's AI Assistant, SDK scripts) when the
   // setting is on. `host === "SDK"` is what `host_from_entrypoint` derives for
   // `entrypoint:"sdk-ts"`. Default to hiding until settings load.
   const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
+  const manual = useSettings((s) => s.settings?.sessionOrder === "manual");
+  const storedGroups = useSessionOrder((s) => s.groups);
+  const storedRows = useSessionOrder((s) => s.rows);
   const collapsed = useGroups((s) => s.collapsed);
   const names = useGroups((s) => s.names);
   const toggleGroup = useGroups((s) => s.toggle);
@@ -102,16 +120,21 @@ export function SessionList() {
     return compareSessions(a.sessions[0], b.sessions[0]);
   });
 
+  // Manual mode sorts by the stored order. A group or session the stored
+  // order lacks keeps its automatic place after the known ones, and `adopt`
+  // below records it there, so switching modes keeps what is on screen.
+  // `storedRows` is one list for every group, which works because only the
+  // relative order of a group's own sessions matters.
   const ordered = applyFrozenOrder(
     groups,
     (g) => g.key,
-    frozen.current?.groups ?? null,
+    manual ? storedGroups : (frozen.current?.groups ?? null),
   );
   for (const g of ordered) {
     g.sessions = applyFrozenOrder(
       g.sessions,
       (s) => s.session_id,
-      frozen.current?.rows[g.key] ?? null,
+      manual ? storedRows : (frozen.current?.rows[g.key] ?? null),
     );
   }
   const rendered: FrozenOrder = {
@@ -126,6 +149,58 @@ export function SessionList() {
     lastOrder.current = rendered;
   });
 
+  // Manual mode: record what the stored order lacks, at the end. Session ids
+  // are pruned against every session the backend still lists, hidden SDK ones
+  // and "Recently ended" ones included, so neither loses its place. Pruning
+  // waits for the first `sessions-update` event. The `get_sessions` seed can
+  // return an empty list at startup, before the watcher's first poll, and
+  // pruning against that would erase every saved row position.
+  useEffect(() => {
+    if (!manual || !ready) return;
+    useSessionOrder.getState().adopt(
+      rendered.groups,
+      ordered.flatMap((g) => g.sessions.map((s) => s.session_id)),
+      streamed ? new Set(sessions.map((s) => s.session_id)) : null,
+    );
+  });
+
+  // Switching from auto to manual stores the order on screen at that moment,
+  // so the list does not jump to a manual order saved in an earlier stint.
+  // A zustand listener runs inside `setSettings`, before React renders the
+  // new mode, so the first manual render already reads the new order. The
+  // listener ignores the change from null at launch: that is the saved mode
+  // arriving, not the user switching, and the saved order must survive it.
+  useEffect(
+    () =>
+      useSettings.subscribe((state, prev) => {
+        if (
+          prev.settings?.sessionOrder !== "auto" ||
+          state.settings?.sessionOrder !== "manual"
+        ) {
+          return;
+        }
+        const shown = lastOrder.current;
+        useSessionOrder.getState().apply(
+          shown.groups,
+          shown.groups.flatMap((k) => shown.rows[k] ?? []),
+        );
+      }),
+    [],
+  );
+
+  const { listProps, view, drag, moveRow, moveGroup } = useReorder({
+    groups: ordered,
+    itemsOf: (g) => g.sessions,
+    idOf: (s) => s.session_id,
+    withItems: (g, sessions) => ({ ...g, sessions }),
+    commit: (next) =>
+      useSessionOrder.getState().apply(
+        next.map((g) => g.key),
+        next.flatMap((g) => g.sessions.map((s) => s.session_id)),
+      ),
+    enabled: manual,
+  });
+
   // Sessions that need an answer — the headline signal, surfaced in the section
   // header (amber) and, when the panel is closed, on the tray badge.
   const waiting = live.filter((s) => s.activity === "waiting").length;
@@ -133,11 +208,14 @@ export function SessionList() {
   const SectionChevron = sectionCollapsed ? ChevronRight : ChevronDown;
 
   const freeze = useCallback(() => {
+    // Manual mode never reorders on its own, and a freeze there would hide a
+    // drag's result until the pointer left the list.
+    if (manual) return;
     // Keep the pin taken on the way in. Re-pinning on every pointermove would
     // let it drift forward through exactly the moves it exists to prevent.
     if (frozen.current) return;
     frozen.current = lastOrder.current;
-  }, []);
+  }, [manual]);
   const thaw = useCallback(() => {
     if (!frozen.current) return;
     frozen.current = null;
@@ -218,15 +296,33 @@ export function SessionList() {
             container's padding, so padding there would let rows show above
             a stuck heading. */}
         <div className="flex flex-col gap-1.5 p-2">
-          {ordered.map((g) => (
-            <GroupBlock
-              key={g.key}
-              group={g}
-              now={now}
-              collapsed={collapsed[g.key] === true}
-              onToggle={() => toggleGroup(g.key)}
-            />
-          ))}
+          {/* The drag handlers sit on their own box, so "Recently ended",
+              which cannot be reordered, stays outside it. The box is left
+              out when there are no live groups, so it adds no gap above
+              "Recently ended". */}
+          {view.length > 0 && (
+            <div {...listProps} className="flex flex-col gap-1.5">
+              {view.map((g) => (
+                <GroupBlock
+                  key={g.key}
+                  group={g}
+                  now={now}
+                  collapsed={collapsed[g.key] === true}
+                  onToggle={() => toggleGroup(g.key)}
+                  reorder={
+                    manual
+                      ? {
+                          dragging: drag?.kind === "group" && drag.key === g.key,
+                          draggingRow: drag?.kind === "row" ? drag.id : null,
+                          onMoveGroup: (delta) => moveGroup(g.key, delta),
+                          onMoveRow: (id, delta) => moveRow(g.key, id, delta),
+                        }
+                      : undefined
+                  }
+                />
+              ))}
+            </div>
+          )}
           {ended.length > 0 && (
             <div className="mt-1 flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
@@ -322,11 +418,21 @@ function GroupBlock({
   now,
   collapsed,
   onToggle,
+  reorder,
 }: {
   group: SessionGroup;
   now: number;
   collapsed: boolean;
   onToggle: () => void;
+  /** Set in manual order, when the heading and the rows can be moved. */
+  reorder?: {
+    /** This group is the one being dragged. */
+    dragging: boolean;
+    /** The id of the row being dragged, if any. */
+    draggingRow: string | null;
+    onMoveGroup: (delta: number) => void;
+    onMoveRow: (id: string, delta: number) => void;
+  };
 }) {
   const renameRequest = useGroups((s) => s.renameRequest);
   const clearRename = useGroups((s) => s.clearRename);
@@ -363,8 +469,18 @@ function GroupBlock({
     });
   };
 
+  const rowReorder = (id: string): RowReorder | undefined =>
+    reorder && {
+      dragging: reorder.draggingRow === id,
+      groupLabel: label,
+      onMove: (delta) => reorder.onMoveRow(id, delta),
+    };
+
   return (
-    <div className="flex flex-col gap-1.5">
+    <div
+      data-reorder-block={group.key}
+      className={cn("flex flex-col gap-1.5", reorder?.dragging && "opacity-80")}
+    >
       <GroupHeading
         group={group}
         count={group.sessions.length}
@@ -374,11 +490,25 @@ function GroupBlock({
         renameRequested={renameRequest === group.key}
         onRenameRequestTaken={clearRename}
         onContextMenu={openMenu}
+        dragKey={reorder ? group.key : undefined}
+        dragging={reorder?.dragging ?? false}
+        onKeyDown={
+          reorder
+            ? (e) => {
+                if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                  e.preventDefault();
+                  reorder.onMoveGroup(e.key === "ArrowUp" ? -1 : 1);
+                }
+              }
+            : undefined
+        }
         title={`${group.path}\n${group.sessions.length} session${
           group.sessions.length === 1 ? "" : "s"
         } — click to ${
           collapsed ? "expand" : "collapse"
-        }, double-click to rename, right-click for group actions`}
+        }, double-click to rename, right-click for group actions${
+          reorder ? ", drag to move the group (or Alt+↑/↓)" : ""
+        }`}
       />
       {!collapsed && (
         <div className="flex flex-col gap-1.5">
@@ -388,6 +518,7 @@ function GroupBlock({
               session={s}
               now={now}
               relativeTo={group.path}
+              reorder={rowReorder(s.session_id)}
             />
           ))}
         </div>

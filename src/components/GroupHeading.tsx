@@ -5,8 +5,10 @@
 // The name is stored in `@/store/groups` under the group key, which is the
 // lowercased repo path in both sections, so a rename shows in both. Whatever
 // differs between the sections arrives as props: the Sessions heading adds a
-// native context menu and the rename request that menu sends, and the
-// Terminals heading adds the attributes its drag gesture looks for.
+// native context menu and the rename request that menu sends. A heading whose
+// group can be dragged gets `dragKey`, which `@/lib/useReorder` looks for. The
+// Terminals heading always has one; the Sessions heading has one only when the
+// "Session order" setting is "manual".
 
 import { useEffect, useState } from "react";
 import { BellOff, ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-react";
@@ -51,8 +53,9 @@ export function GroupHeading({
   /** Right-click handler. Left unset, the webview's default menu is not
    *  replaced. Not called while the rename box is open. */
   onContextMenu?: (e: React.MouseEvent) => void;
-  /** Set on the heading as `data-term-group`, so the Terminals section's drag
-   *  gesture can tell that a press landed on this heading. */
+  /** Set on the heading as `data-reorder-group`, so the drag gesture in
+   *  `@/lib/useReorder` can tell that a press landed on this heading. Leave it
+   *  unset when the group cannot be dragged. */
   dragKey?: string;
   /** This heading's group is the one being dragged. */
   dragging?: boolean;
@@ -113,7 +116,7 @@ export function GroupHeading({
   return (
     <button
       type="button"
-      data-term-group={dragKey}
+      data-reorder-group={dragKey}
       onClick={onToggle}
       onDoubleClick={() => {
         setDraft(label);

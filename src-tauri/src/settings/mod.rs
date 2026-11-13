@@ -54,7 +54,18 @@ pub struct Settings {
     /// terminal's Claude session. See `MEDIA_STRIP_*` below. Its height is
     /// reserved while it is expanded, so a new image never resizes the PTY.
     pub media_strip: String,
+    /// How the panel orders live sessions and their repo groups. See
+    /// `SESSION_ORDER_*` below. The manual order itself is panel view state,
+    /// kept in the panel's localStorage, so only the mode lives here.
+    pub session_order: String,
 }
+
+/// Sessions sort by urgency: a group with a waiting session rises to the top.
+/// The default.
+pub const SESSION_ORDER_AUTO: &str = "auto";
+/// Sessions keep the order the user gives them by dragging. A new session or
+/// group goes at the end, and nothing moves on its own.
+pub const SESSION_ORDER_MANUAL: &str = "manual";
 
 /// The strip shows thumbnails. The default.
 pub const MEDIA_STRIP_EXPANDED: &str = "expanded";
@@ -82,6 +93,7 @@ impl Default for Settings {
             plan_review_scope: PLAN_REVIEW_DOCK.to_string(),
             autostart: false,
             media_strip: MEDIA_STRIP_EXPANDED.to_string(),
+            session_order: SESSION_ORDER_AUTO.to_string(),
         }
     }
 }
@@ -103,6 +115,7 @@ pub struct SettingsPatch {
     pub plan_review_scope: Option<String>,
     pub autostart: Option<bool>,
     pub media_strip: Option<String>,
+    pub session_order: Option<String>,
 }
 
 /// In-memory canonical settings, written by `update` and read by commands and
@@ -209,6 +222,14 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
             MEDIA_STRIP_COLLAPSED => MEDIA_STRIP_COLLAPSED.to_string(),
             MEDIA_STRIP_OFF => MEDIA_STRIP_OFF.to_string(),
             _ => MEDIA_STRIP_EXPANDED.to_string(),
+        };
+    }
+    if let Some(v) = patch.session_order {
+        // An unknown value falls back to the default, because the panel only
+        // knows how to draw these two orders.
+        next.session_order = match v.as_str() {
+            SESSION_ORDER_MANUAL => SESSION_ORDER_MANUAL.to_string(),
+            _ => SESSION_ORDER_AUTO.to_string(),
         };
     }
 
