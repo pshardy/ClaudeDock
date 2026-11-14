@@ -212,6 +212,16 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ hideSdkSessions: v })}
             />
           </Row>
+          <Row
+            title="Show model and context"
+            description="Show the model and how full the context is under each session. A context of 90% or more always shows."
+          >
+            <Toggle
+              label="Show model and context"
+              checked={s.showSessionModel}
+              onChange={(v) => void updateSettings({ showSessionModel: v })}
+            />
+          </Row>
           <StackedRow
             title="Session order"
             description="How the panel orders sessions and their repo groups."

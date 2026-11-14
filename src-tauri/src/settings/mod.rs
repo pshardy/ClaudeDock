@@ -58,6 +58,11 @@ pub struct Settings {
     /// `SESSION_ORDER_*` below. The manual order itself is panel view state,
     /// kept in the panel's localStorage, so only the mode lives here.
     pub session_order: String,
+    /// Show the model and the context fill on each session row in the panel.
+    /// Default off, so a row at the repo root takes two lines instead of three.
+    /// A context fill of 90% or more shows either way, because that is when the
+    /// session is close to compaction.
+    pub show_session_model: bool,
 }
 
 /// Sessions sort by urgency: a group with a waiting session rises to the top.
@@ -94,6 +99,7 @@ impl Default for Settings {
             autostart: false,
             media_strip: MEDIA_STRIP_EXPANDED.to_string(),
             session_order: SESSION_ORDER_AUTO.to_string(),
+            show_session_model: false,
         }
     }
 }
@@ -116,6 +122,7 @@ pub struct SettingsPatch {
     pub autostart: Option<bool>,
     pub media_strip: Option<String>,
     pub session_order: Option<String>,
+    pub show_session_model: Option<bool>,
 }
 
 /// In-memory canonical settings, written by `update` and read by commands and
@@ -231,6 +238,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
             SESSION_ORDER_MANUAL => SESSION_ORDER_MANUAL.to_string(),
             _ => SESSION_ORDER_AUTO.to_string(),
         };
+    }
+    if let Some(v) = patch.show_session_model {
+        next.show_session_model = v;
     }
 
     // Pin mode → dock z-order. Idempotent, but only touch it on change.

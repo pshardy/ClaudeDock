@@ -185,6 +185,9 @@ export interface AppSettings {
    *  with a waiting session rises to the top. "manual" keeps the order the user
    *  drags, and appends new sessions and groups at the end. */
   sessionOrder: "auto" | "manual";
+  /** Show the model and the context fill on each session row. A context fill
+   *  of 90% or more shows even when this is off. */
+  showSessionModel: boolean;
 }
 
 /** Where a transcript image or video came from — mirrors the Rust

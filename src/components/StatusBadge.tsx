@@ -50,8 +50,49 @@ export function StatusBadge({
       </span>
       <span className={cn("text-xs font-medium", s.text)}>{s.label}</span>
       {detail && (
-        <span className="text-xs tabular-nums text-muted-foreground">{detail}</span>
+        <span className="text-xs tabular-nums text-muted-foreground">
+          <PaddedTime label={detail} />
+        </span>
       )}
+    </span>
+  );
+}
+
+/** The units `duration` and `relativeTime` can produce. */
+const UNITS = ["s", "m", "h", "d"];
+
+/** A time label from `duration` or `relativeTime` ("5m", "32s ago"), laid out
+ *  so that every label of the same shape has the same width. The number sits
+ *  in a right-aligned box at least 2 digits wide. The unit letter sits in a box
+ *  as wide as the widest unit, because in a proportional font "m" is wider than
+ *  "s". Rows that show "2m ago" and "32s ago" then line up, both at the state
+ *  word before the number and at "ago" after it. A number of 3 or more digits
+ *  widens its row. A label of any other shape renders unchanged.
+ *
+ *  The padded boxes are hidden from screen readers, and a visually hidden copy
+ *  of the label is read instead, so the boxes cannot split it into "5 m ago". */
+export function PaddedTime({ label }: { label: string }) {
+  const m = /^(\d+)([smhd])(.*)$/.exec(label);
+  if (!m) return <>{label}</>;
+  return (
+    <span className="tabular-nums">
+      <span className="sr-only">{label}</span>
+      <span aria-hidden className="inline-block min-w-[2ch] text-right">
+        {m[1]}
+      </span>
+      {/* All units stack in one grid cell, and only the real one is visible.
+          The cell takes the width of the widest one. */}
+      <span aria-hidden className="inline-grid">
+        {UNITS.map((u) => (
+          <span
+            key={u}
+            className={cn("col-start-1 row-start-1", u !== m[2] && "invisible")}
+          >
+            {u}
+          </span>
+        ))}
+      </span>
+      <span aria-hidden>{m[3]}</span>
     </span>
   );
 }

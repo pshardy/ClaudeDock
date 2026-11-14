@@ -20,12 +20,13 @@
 // with `data-reorder-item` so the drag can name it, and hands Alt+Up/Down to
 // `onMove`.
 
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { SquareArrowOutUpRight, SquareTerminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { relativePath, sessionName } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
+import { useTerminalActions } from "@/lib/useTerminalActions";
 import type { Activity, Session, TermInfo } from "@/types";
 
 /** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
@@ -99,37 +100,7 @@ export function TerminalRow({
     }
   };
 
-  const close = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    void invoke("term_close", { id: term.id }).catch(() => {});
-  };
-
-  // "Promote to full terminal": hand the terminal off to a standalone window
-  // that keeps running after Claude Dock closes, then drop this row. A live
-  // ConPTY can't be migrated between processes, so the backend resumes the
-  // running session (claude --resume) in the new window; a bare shell just
-  // reopens in its folder.
-  //
-  // A ref (not state) guards against a double-click firing two promotes — that
-  // would spawn two windows and resume the same session twice (two writers on
-  // one transcript). The row unmounts on success so the guard resets itself;
-  // on failure we clear it so a retry is possible.
-  const promoting = useRef(false);
-  const promote = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (promoting.current) return;
-    promoting.current = true;
-    void invoke("term_promote", { id: term.id, resumeSessionId: sessionId }).catch(
-      (err: unknown) => {
-        promoting.current = false;
-        useSessions
-          .getState()
-          .setFocusError(
-            typeof err === "string" ? err : "Couldn't promote that terminal.",
-          );
-      },
-    );
-  };
+  const { promote, close } = useTerminalActions(term.id, sessionId);
 
   return (
     <div
@@ -138,7 +109,9 @@ export function TerminalRow({
       data-reorder-item={term.id}
       onClick={toggle}
       onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
+        // Enter or Space on a button inside the row belongs to that button.
+        // Calling preventDefault here would cancel the button's click.
+        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
           e.preventDefault();
           toggle();
           return;
@@ -214,13 +187,42 @@ export function TerminalRow({
           />
         </span>
       )}
-      {term.alive && (
+      <TerminalActionButtons
+        alive={term.alive}
+        promote={promote}
+        close={close}
+        className="opacity-0 transition-opacity group-hover:opacity-100"
+      />
+    </div>
+  );
+}
+
+/** The hover buttons of a dock terminal: promote it to a standalone window, and
+ *  close it. A dead shell has nothing to promote, so it only gets the close
+ *  button, which then removes it from the list. `className` sets how the
+ *  buttons hide while the row is not hovered. */
+export function TerminalActionButtons({
+  alive,
+  promote,
+  close,
+  className,
+}: {
+  alive: boolean;
+  promote: (e: React.MouseEvent) => void;
+  close: (e: React.MouseEvent) => void;
+  className?: string;
+}) {
+  const button =
+    "flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground";
+  return (
+    <>
+      {alive && (
         <button
           type="button"
           onClick={promote}
           title="Promote to full terminal — reopens it in a standalone window that keeps running after Claude Dock closes (a running Claude session is resumed)"
           aria-label="Promote to full terminal"
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+          className={cn(button, className)}
         >
           <SquareArrowOutUpRight className="h-3 w-3" />
         </button>
@@ -229,15 +231,13 @@ export function TerminalRow({
         type="button"
         onClick={close}
         title={
-          term.alive
-            ? "Close terminal (ends anything running in it)"
-            : "Remove from the list"
+          alive ? "Close terminal (ends anything running in it)" : "Remove from the list"
         }
         aria-label="Close terminal"
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground group-hover:opacity-100"
+        className={cn(button, className)}
       >
         <X className="h-3 w-3" />
       </button>
-    </div>
+    </>
   );
 }

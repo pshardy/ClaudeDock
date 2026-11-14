@@ -20,7 +20,10 @@
 //     repeat it (and, at the default width, doesn't collide with it).
 //   - HOW FULL? The model + context fill from the session's status line
 //     ("Fable 5 · ctx 72%"), dimmed once the report is stale (it only ticks
-//     mid-turn). Amber/red thresholds mirror the usage strip.
+//     mid-turn). Amber/red thresholds mirror the usage strip. Both show only
+//     when the "Show model and context" setting is on, except that a context
+//     fill of 90% or more always shows. The meta line is left out when nothing
+//     remains on it, so a session at the repo root takes two lines.
 // "Recently ended" tombstones render dimmed with an "ended Xm ago" label in
 // place of the live badge; they stay clickable (the IDE window may still be
 // open) but lose the mute menu.
@@ -29,6 +32,11 @@
 // The row then marks itself with `data-reorder-item` so the list's drag can name
 // it, and hands Alt+Up/Down to `reorder.onMove`. The list owns the drag itself
 // and swallows the click that ends one, so `activate` never sees it.
+//
+// A session running in a dock terminal acts as a second row for that terminal.
+// It is highlighted while its terminal is the one shown in the viewport, and on
+// hover it shows the same promote and close buttons as the terminal row, at the
+// right end of the title line.
 //
 // Right-click opens a native Windows menu, built in `crate::menu` — an HTML menu
 // can only paint inside the panel window, which is too narrow to hold one. Every
@@ -46,7 +54,7 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
-import { StatusBadge } from "./StatusBadge";
+import { PaddedTime, StatusBadge } from "./StatusBadge";
 import { cn } from "@/lib/utils";
 import {
   duration,
@@ -56,6 +64,10 @@ import {
   shortPath,
 } from "@/lib/format";
 import { useSessions } from "@/store/sessions";
+import { useSettings } from "@/store/settings";
+import { useTerminals } from "@/store/terminals";
+import { useTerminalActions } from "@/lib/useTerminalActions";
+import { TerminalActionButtons } from "./TerminalRow";
 import type { Session } from "@/types";
 
 /** After this long without a status-line report, model/ctx read as stale and
@@ -123,6 +135,18 @@ export function SessionRow({
   // Right-click → Rename, or double-click the name. Enter/blur commits, Esc cancels.
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const showModel = useSettings((s) => s.settings?.showSessionModel ?? false);
+
+  // The dock terminal this session runs in, if it is still listed. Selected as
+  // primitives so the row re-renders only when one of them changes.
+  const termId = session.dock_terminal_id;
+  const termAlive = useTerminals((s) =>
+    termId == null ? null : (s.terminals.find((t) => t.id === termId)?.alive ?? null),
+  );
+  const termSelected = useTerminals((s) => termId != null && s.selected === termId);
+  const managed = !ended && termId != null && termAlive != null;
+  const selected = managed && termSelected;
+  const termActions = useTerminalActions(termId ?? "", session.session_id);
 
   // What the row says under the title, keyed to the state (see header comment).
   const detail = ended
@@ -153,6 +177,10 @@ export function SessionRow({
       : null;
   const statusStale =
     session.status_ts != null && now - session.status_ts > STATUS_STALE_MS;
+  // Which tokens the meta line carries (see the header comment).
+  const metaModel = showModel ? session.model : null;
+  const metaCtx = ctx != null && (showModel || ctx >= 90) ? ctx : null;
+  const metaAgents = session.agents > 0 && !ended ? session.agents : null;
 
   const tooltip = [
     session.cwd,
@@ -275,7 +303,13 @@ export function SessionRow({
       onClick={clickable ? activate : undefined}
       onContextMenu={openMenu}
       onKeyDown={(e) => {
-        if (clickable && (e.key === "Enter" || e.key === " ")) {
+        // Enter or Space on a button inside the row belongs to that button.
+        // Calling preventDefault here would cancel the button's click.
+        if (
+          clickable &&
+          e.target === e.currentTarget &&
+          (e.key === "Enter" || e.key === " ")
+        ) {
           e.preventDefault();
           activate();
           return;
@@ -297,6 +331,7 @@ export function SessionRow({
         reorder && "touch-none select-none",
         // Muted and ended rows read as dialed-down at a glance.
         (session.muted || ended) && "opacity-60",
+        selected && "border-border bg-accent",
         reorder?.dragging && "border-ring bg-accent opacity-80 shadow-lg",
       )}
     >
@@ -364,49 +399,73 @@ export function SessionRow({
               {displayName}
             </span>
           )}
-          {clickable && !editing && (
+          {managed && !editing && (
+            // The buttons are 20px tall and the title line is 16px. The -2px
+            // margins let them overlap the row's padding, so showing them on
+            // hover does not change the row's height. They also show while the
+            // row or a button has keyboard focus. Focus left on the row by a
+            // mouse click is not keyboard focus, so it does not keep them shown.
+            <div className="-my-0.5 ml-auto hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-visible:flex group-has-[:focus-visible]:flex">
+              <TerminalActionButtons
+                alive={termAlive}
+                promote={termActions.promote}
+                close={termActions.close}
+              />
+            </div>
+          )}
+          {clickable && !managed && !editing && (
             <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
           )}
         </div>
         {/* overflow-hidden is the hard stop: the path truncates (it has min-w-0,
             so it can shrink to ellipsis), and anything still over budget clips
-            at this box rather than painting across the status badge. */}
-        <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
-          {/* Under a repo heading this is the subfolder the session runs in, and
-              empty for the common case of running at the root — the space then
-              goes to the model and the context reading instead. */}
-          {where && (
-            <>
-              <span className="min-w-0 truncate">{where}</span>
-              <span aria-hidden>·</span>
-            </>
-          )}
-          {/* The host icon already names the host; once the status line tells
-              us the model, that's the more useful token in this slot. */}
-          <span className="shrink-0">{session.model ?? session.host}</span>
-          {ctx != null && (
-            <>
-              <span aria-hidden>·</span>
-              <span
-                className={cn(
-                  "shrink-0 tabular-nums",
-                  ctxColor(ctx),
-                  statusStale && "opacity-60",
-                )}
-              >
-                ctx {ctx}%
-              </span>
-            </>
-          )}
-          {session.agents > 0 && !ended && (
-            <>
-              <span aria-hidden>·</span>
-              <span className="shrink-0 text-emerald-300">
-                {session.agents} agent{session.agents === 1 ? "" : "s"}
-              </span>
-            </>
-          )}
-        </div>
+            at this box rather than painting across the status badge. Under a
+            repo heading the path is the subfolder the session runs in, and
+            empty for the common case of running at the root. */}
+        {(where || metaModel || metaCtx != null || metaAgents != null) && (
+          <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
+            {[
+              where && (
+                <span key="where" className="min-w-0 truncate">
+                  {where}
+                </span>
+              ),
+              metaModel && (
+                <span key="model" className="shrink-0">
+                  {metaModel}
+                </span>
+              ),
+              metaCtx != null && (
+                <span
+                  key="ctx"
+                  className={cn(
+                    "shrink-0 tabular-nums",
+                    ctxColor(metaCtx),
+                    statusStale && "opacity-60",
+                  )}
+                >
+                  ctx {metaCtx}%
+                </span>
+              ),
+              metaAgents != null && (
+                <span key="agents" className="shrink-0 text-emerald-300">
+                  {metaAgents} agent{metaAgents === 1 ? "" : "s"}
+                </span>
+              ),
+            ]
+              .filter(Boolean)
+              .flatMap((token, i) =>
+                i === 0
+                  ? [token]
+                  : [
+                      <span key={`sep${i}`} aria-hidden>
+                        ·
+                      </span>,
+                      token,
+                    ],
+              )}
+          </div>
+        )}
         {detail && (
           <div
             className={cn(
@@ -430,7 +489,7 @@ export function SessionRow({
       )}
       {ended ? (
         <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
-          ended {relativeTime(session.ended_at ?? now, now)}
+          ended <PaddedTime label={relativeTime(session.ended_at ?? now, now)} />
         </span>
       ) : (
         <StatusBadge activity={session.activity} detail={timeLabel} />
