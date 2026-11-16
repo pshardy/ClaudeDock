@@ -1,8 +1,9 @@
 // One dock-terminal row in the panel's Terminals section. Click shows that
 // terminal in the viewport window beside the dock (clicking the selected row
-// again hides the viewport); the hover ✕ closes the terminal outright — which
-// kills whatever runs inside, so the tooltip says so. Dead shells stay listed
-// ("exited") so their last output remains viewable until explicitly closed.
+// again hides the viewport). The hover ✕ closes the terminal, which kills
+// whatever runs inside, so it asks for confirmation first and the tooltip says
+// so. Dead shells stay listed ("exited") so their last output remains viewable
+// until explicitly closed. The ✕ on a dead shell removes the row without asking.
 //
 // When a Claude session runs inside (the watcher joins it via
 // `dock_terminal_id`), the row carries that session's live status dot — the
@@ -100,7 +101,7 @@ export function TerminalRow({
     }
   };
 
-  const { promote, close } = useTerminalActions(term.id, sessionId);
+  const { promote, close } = useTerminalActions(term.id, sessionId, displayName, term.alive);
 
   return (
     <div

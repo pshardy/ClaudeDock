@@ -146,7 +146,12 @@ export function SessionRow({
   const termSelected = useTerminals((s) => termId != null && s.selected === termId);
   const managed = !ended && termId != null && termAlive != null;
   const selected = managed && termSelected;
-  const termActions = useTerminalActions(termId ?? "", session.session_id);
+  const termActions = useTerminalActions(
+    termId ?? "",
+    session.session_id,
+    displayName,
+    termAlive === true,
+  );
 
   // What the row says under the title, keyed to the state (see header comment).
   const detail = ended

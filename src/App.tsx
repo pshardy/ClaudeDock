@@ -16,6 +16,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Check, Pin, PinOff, Settings as SettingsIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { SessionList } from "@/components/SessionList";
+import { ConfirmPopover } from "@/components/ConfirmPopover";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
@@ -323,6 +324,8 @@ function App() {
           onSkip={handleSkip}
         />
       )}
+
+      <ConfirmPopover />
     </main>
   );
 }
