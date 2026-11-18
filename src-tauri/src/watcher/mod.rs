@@ -93,11 +93,15 @@ pub struct SessionSnapshot {
     pub pid: u32,
     pub session_id: String,
     pub cwd: String,
-    /// The repo `cwd` sits in — the key the panel groups rows under. `None` when
-    /// no `.git` exists above the folder, and the panel then groups by the folder
-    /// itself. Poll-derived and refreshed each cycle like `cwd`, so the actor
-    /// doesn't re-stamp it. See `crate::repo`.
+    /// The repo `cwd` sits in — the key the panel groups rows under. For a
+    /// linked worktree this is the main checkout, so a repo's worktree sessions
+    /// share one heading. `None` when no `.git` exists above the folder, and the
+    /// panel then groups by the folder itself. Poll-derived and refreshed each
+    /// cycle like `cwd`, so the actor doesn't re-stamp it. See `crate::repo`.
     pub repo_root: Option<String>,
+    /// The linked worktree `cwd` sits in, with its branch, or `None` outside a
+    /// worktree. Refreshed each cycle with `repo_root`.
+    pub worktree: Option<crate::repo::Worktree>,
     pub host: String,
     pub name: Option<String>,
     /// The conversation's auto-generated title — the latest `aiTitle` from the
@@ -244,6 +248,7 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         cwd: raw.cwd,
         // Filled in by the poll loop, which owns the resolver's cache.
         repo_root: None,
+        worktree: None,
         // Resolved by the actor at discovery (needs the PID + Win32); the poll
         // layer only knows the session file.
         ide: None,
@@ -428,7 +433,9 @@ pub fn start<R: Runtime>(
                 // above skip busy CLI/dock ones). Throttled inside the inferencer,
                 // so this is ~one tail read per session per TITLE_REFRESH.
                 snap.ai_title = inferencer.title(&snap.session_id, &snap.cwd);
-                snap.repo_root = repos.root_of(&snap.cwd);
+                let repo = repos.root_of(&snap.cwd);
+                snap.worktree = repo.as_ref().and_then(|r| r.worktree.clone());
+                snap.repo_root = repo.map(|r| r.root);
                 alive.push(snap);
             }
 
@@ -505,6 +512,7 @@ mod tests {
             session_id: session_id.into(),
             cwd: "C:\\x".into(),
             repo_root: None,
+            worktree: None,
             host: "CLI".into(),
             name: None,
             ai_title: None,

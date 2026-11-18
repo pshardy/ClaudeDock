@@ -90,11 +90,16 @@ pub struct TermInfo {
     pub cwd: String,
     /// Display name; defaults to the cwd's folder name, renameable.
     pub title: String,
-    /// The repo `cwd` sits in, resolved once at creation because the cwd never
-    /// changes. The panel groups terminals under it, the same way it groups
-    /// sessions. `None` when no `.git` exists above the folder; the panel then
-    /// groups by the folder itself.
+    /// The repo `cwd` sits in, resolved at creation and again when a restarted
+    /// UI reattaches the terminal, because the cwd never changes. The panel
+    /// groups terminals under it, the same way it groups sessions. For a linked
+    /// worktree it is the main checkout. `None` when no `.git` exists above the
+    /// folder; the panel then groups by the folder itself.
     pub repo_root: Option<String>,
+    /// The linked worktree `cwd` sits in, with its branch, or `None` outside a
+    /// worktree. Resolved at the same times as `repo_root`, so the branch can
+    /// be out of date if the worktree switched branches since.
+    pub worktree: Option<crate::repo::Worktree>,
     pub shell_pid: u32,
     pub created_at: i64,
     /// False once the shell process has exited (scrollback stays viewable).
@@ -279,11 +284,17 @@ impl TermManager {
             for e in entries {
                 let meta: TermMeta = serde_json::from_value(e.meta.clone()).unwrap_or_default();
                 let title = if meta.title.is_empty() { e.id.clone() } else { meta.title.clone() };
+                // Resolved again rather than read from the meta. A UI from
+                // before worktree grouping stored a worktree's own folder as
+                // `repo_root`, and resolving is cheap. The stored value covers a
+                // cwd that has since been deleted, where the walk finds nothing.
+                let repo = crate::repo::root_of_path(&meta.cwd);
                 let info = TermInfo {
                     id: e.id.clone(),
                     cwd: meta.cwd.clone(),
                     title,
-                    repo_root: meta.repo_root.clone(),
+                    worktree: repo.as_ref().and_then(|r| r.worktree.clone()),
+                    repo_root: repo.map(|r| r.root).or_else(|| meta.repo_root.clone()),
                     shell_pid: e.shell_pid,
                     created_at: meta.created_at,
                     alive: e.alive,
@@ -464,11 +475,13 @@ impl TermManager {
         // Minted before the spawn so the shell can carry its own id.
         let ts = chrono::Utc::now().timestamp_millis();
         let id = next_id(ts);
+        let repo = crate::repo::root_of_path(&cwd);
         let mut info = TermInfo {
             id: id.clone(),
             cwd: cwd.clone(),
             title: default_title(&cwd),
-            repo_root: crate::repo::root_of_path(&cwd),
+            worktree: repo.as_ref().and_then(|r| r.worktree.clone()),
+            repo_root: repo.map(|r| r.root),
             shell_pid: 0,
             created_at: ts,
             alive: true,

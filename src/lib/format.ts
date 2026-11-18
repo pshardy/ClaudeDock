@@ -2,7 +2,7 @@
 // injected (rather than calling Date.now internally) so they stay trivially
 // testable and deterministic.
 
-import type { Session } from "@/types";
+import type { Session, Worktree } from "@/types";
 
 /** Last path segment of a Windows or POSIX path — the project folder name. */
 export function basename(path: string): string {
@@ -57,6 +57,29 @@ export function relativePath(cwd: string, root: string): string {
     return a.slice(prefix.length).replace(/\\/g, "/");
   }
   return shortPath(cwd);
+}
+
+/** Where a row under a repo heading runs, in two parts.
+ *
+ *  `worktree` is set when the row runs in a linked worktree. It is the
+ *  worktree's branch, or its folder name when its HEAD is detached. The heading
+ *  names only the main checkout, so this is what tells worktree rows apart.
+ *
+ *  `path` is the part of `cwd` below the worktree's top folder, or below
+ *  `groupPath` for a row outside a worktree. It is empty for a row that runs in
+ *  the top folder, which is the common case. */
+export function rowLocation(
+  cwd: string,
+  worktree: Worktree | null,
+  groupPath: string,
+): { worktree: string | null; path: string } {
+  if (worktree == null) {
+    return { worktree: null, path: relativePath(cwd, groupPath) };
+  }
+  return {
+    worktree: worktree.branch ?? basename(worktree.root),
+    path: relativePath(cwd, worktree.root),
+  };
 }
 
 /** "Wed 1:00 AM" — weekday + clock time of a reset instant (epoch SECONDS, as

@@ -7,7 +7,9 @@
 // The repo is NOT on the row: the group heading above it says which repo this
 // is (see SessionList), and the row spends that width on what differs between
 // sessions in the same repo. It shows a path only when it runs in a subfolder
-// of the repo, or when it renders outside a group ("Recently ended").
+// of the repo, or when it renders outside a group ("Recently ended"). A session
+// in a linked worktree groups under the main checkout, so its row shows the
+// worktree's branch beside a branch icon to tell the worktrees apart.
 //
 // Beyond identity (title/host), a row answers three questions at a glance:
 //   - WHAT is it on? A one-line detail keyed to the state: the ask while
@@ -55,11 +57,12 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
 import { PaddedTime, StatusBadge } from "./StatusBadge";
+import { WhereLabel } from "./WhereLabel";
 import { cn } from "@/lib/utils";
 import {
   duration,
-  relativePath,
   relativeTime,
+  rowLocation,
   sessionName,
   shortPath,
 } from "@/lib/format";
@@ -127,9 +130,13 @@ export function SessionRow({
   const reopenable = ended && session.host === "Dock";
   const clickable = focusable || reopenable;
   const Icon = hostIcon(session.host);
-  // Where this session sits, in as few characters as the context allows.
-  const where =
-    relativeTo != null ? relativePath(session.cwd, relativeTo) : shortPath(session.cwd);
+  // Where this session sits, in as few characters as the context allows. Under
+  // a heading that is the worktree's branch, if any, and the subfolder.
+  const loc =
+    relativeTo != null
+      ? rowLocation(session.cwd, session.worktree, relativeTo)
+      : { worktree: null, path: shortPath(session.cwd) };
+  const where = loc.path;
   const stamp = session.updated_at ?? session.started_at ?? null;
   const displayName = sessionName(session);
   // Right-click → Rename, or double-click the name. Enter/blur commits, Esc cancels.
@@ -189,6 +196,9 @@ export function SessionRow({
 
   const tooltip = [
     session.cwd,
+    session.worktree
+      ? `Worktree ${session.worktree.branch ? `on ${session.worktree.branch}` : "with a detached HEAD"}`
+      : null,
     [
       session.host,
       session.model,
@@ -427,13 +437,11 @@ export function SessionRow({
             at this box rather than painting across the status badge. Under a
             repo heading the path is the subfolder the session runs in, and
             empty for the common case of running at the root. */}
-        {(where || metaModel || metaCtx != null || metaAgents != null) && (
+        {(loc.worktree || where || metaModel || metaCtx != null || metaAgents != null) && (
           <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
             {[
-              where && (
-                <span key="where" className="min-w-0 truncate">
-                  {where}
-                </span>
+              (loc.worktree || where) && (
+                <WhereLabel key="where" worktree={loc.worktree} path={where} />
               ),
               metaModel && (
                 <span key="model" className="shrink-0">

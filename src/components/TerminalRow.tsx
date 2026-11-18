@@ -25,7 +25,8 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { SquareArrowOutUpRight, SquareTerminal, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { relativePath, sessionName } from "@/lib/format";
+import { rowLocation, sessionName } from "@/lib/format";
+import { WhereLabel } from "./WhereLabel";
 import { useSessions } from "@/store/sessions";
 import { useTerminalActions } from "@/lib/useTerminalActions";
 import type { Activity, Session, TermInfo } from "@/types";
@@ -161,9 +162,10 @@ export function TerminalRow({
             {displayName}
           </span>
         )}
-        <span className="min-w-0 truncate text-xs text-muted-foreground">
-          {relativePath(term.cwd, relativeTo)}
-        </span>
+        <WhereLabel
+          {...rowLocation(term.cwd, term.worktree, relativeTo)}
+          className="text-xs text-muted-foreground"
+        />
       </div>
       {!term.alive && (
         <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">

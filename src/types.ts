@@ -61,6 +61,15 @@ export interface UsageState {
   session_id: string | null;
 }
 
+/** A linked worktree that a session or terminal runs in, made by
+ *  `git worktree add`. Mirrors `repo::Worktree`. */
+export interface Worktree {
+  /** The worktree's own top folder. */
+  root: string;
+  /** The branch it has checked out, or null when its HEAD is detached. */
+  branch: string | null;
+}
+
 /** One dock-managed embedded terminal. Mirrors `term::TermInfo` (rides the
  *  `terminals-update` event / `term_list` command). */
 export interface TermInfo {
@@ -69,10 +78,14 @@ export interface TermInfo {
   cwd: string;
   /** Display name; defaults to the cwd's folder name. */
   title: string;
-  /** The repo `cwd` sits in — the key the panel groups terminals under. Null
-   *  when no `.git` exists above the folder; the panel then groups by the
-   *  folder itself. Resolved once, when the terminal is created. */
+  /** The repo `cwd` sits in — the key the panel groups terminals under. For a
+   *  linked worktree it is the main checkout. Null when no `.git` exists above
+   *  the folder; the panel then groups by the folder itself. Resolved when the
+   *  terminal is created and when a restarted panel reattaches it. */
   repo_root: string | null;
+  /** The linked worktree `cwd` sits in, or null outside a worktree. Resolved
+   *  at the same times as `repo_root`. */
+  worktree: Worktree | null;
   shell_pid: number;
   created_at: number;
   /** False once the shell exited — scrollback stays viewable until closed. */
@@ -106,9 +119,14 @@ export interface Session {
   pid: number;
   session_id: string;
   cwd: string;
-  /** The repo `cwd` sits in — the key the panel groups rows under. Null when no
-   *  `.git` exists above the folder; the list then groups by the folder itself. */
+  /** The repo `cwd` sits in — the key the panel groups rows under. For a
+   *  linked worktree it is the main checkout, so a repo's worktree sessions
+   *  share its heading. Null when no `.git` exists above the folder; the list
+   *  then groups by the folder itself. */
   repo_root: string | null;
+  /** The linked worktree `cwd` sits in, or null outside a worktree. The row
+   *  shows its branch, because the heading names only the main checkout. */
+  worktree: Worktree | null;
   host: string;
   name: string | null;
   /** Conversation's auto-generated title (Claude Code's latest `aiTitle`), or

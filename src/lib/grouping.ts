@@ -3,8 +3,11 @@
 //
 // GROUPING. Sessions group by the repo their folder is in — `repo_root`, which
 // the backend resolves by walking up for a `.git` entry (see `crate::repo`). A
-// folder with no repo above it forms a group of its own, so every session has a
-// heading and the row itself no longer has to spell out where it is.
+// linked worktree resolves to its main checkout, so a repo's worktree sessions
+// sit under the same heading as its main checkout's, and each such row names its
+// worktree's branch (`rowLocation` in `@/lib/format`). A folder with no repo
+// above it forms a group of its own, so every session has a heading and the row
+// itself no longer has to spell out where it is.
 //
 // ORDERING. Two rules, and they pull against each other, which is the whole
 // design problem here:
@@ -78,9 +81,9 @@ export interface GroupHeader {
   folderLabel: string;
   /** The user gave this group a name. */
   renamed: boolean;
-  /** Shown beside the label only when another group shows the same name —
-   *  sibling checkouts and worktrees collide constantly ("app", "app-2", both
-   *  "app"), and a rename can collide with a folder name too. */
+  /** Shown beside the label only when another group shows the same name.
+   *  Sibling checkouts collide often, such as two clones both named "app",
+   *  and a rename can collide with a folder name too. */
   qualifier: string;
   /** False when this group is a loose folder, not a repo. */
   isRepo: boolean;
