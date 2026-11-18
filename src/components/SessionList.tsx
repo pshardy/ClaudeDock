@@ -289,7 +289,11 @@ export function SessionList() {
         onPointerEnter={freeze}
         onPointerMove={freeze}
         onPointerLeave={thaw}
-        className="flex-1 overflow-y-auto"
+        // `relative` makes this scroller the containing block of absolutely
+        // positioned descendants, such as the `sr-only` labels in PaddedTime.
+        // Without it their containing block is `main`, the scroller does not
+        // clip them, and the rows below the fold make the whole page scroll.
+        className="relative flex-1 overflow-y-auto"
       >
         {/* The padding sits on this inner box, not on the scroll container.
             A sticky group heading stops at the inside of its scroll
