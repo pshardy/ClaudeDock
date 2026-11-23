@@ -958,8 +958,9 @@ fn attended(selected: Option<&str>, tid: &str, visible: bool, foreground: bool) 
 /// viewport snaps flush beside the panel on the roomier side. With it, a linked
 /// terminal gets its remembered offset from the panel's current position, and
 /// moves to the panel's other side if that offset would leave the monitor. An
-/// unlinked terminal goes back to its remembered rect, pulled onto the nearest
-/// monitor's work area if that rect is now off-screen.
+/// unlinked terminal goes back to its remembered rect unchanged while that rect
+/// lies on one monitor. A rect that sticks out of its monitor is pulled into
+/// that monitor's work area (`placement::reopen_rect`).
 fn show_viewport<R: Runtime>(
     app: &AppHandle<R>,
     focus: bool,
@@ -991,8 +992,10 @@ fn show_viewport<R: Runtime>(
                 placement::follow(panel_vis, rel, (m.vp.w, m.vp.h), work).0
             }
             Some(m) => {
-                let (x, y, w, h) = crate::win::monitor::work_area_of_rect(m.vp.x, m.vp.y, m.vp.w, m.vp.h)?;
-                placement::clamp_into(m.vp, Rect { x, y, w, h })
+                let ((mx, my, mw, mh), (wx, wy, ww, wh)) =
+                    crate::win::monitor::monitor_of_rect(m.vp.x, m.vp.y, m.vp.w, m.vp.h)?;
+                let monitor = Rect { x: mx, y: my, w: mw, h: mh };
+                placement::reopen_rect(m.vp, monitor, Rect { x: wx, y: wy, w: ww, h: wh })
             }
             // Keep the viewport's current width, which the window-state
             // plugin persists across launches.

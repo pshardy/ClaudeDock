@@ -25,11 +25,24 @@ pub fn work_area_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
 /// Used for a rect that no window occupies yet: the position a window is being
 /// dragged to, or a remembered position.
 pub fn work_area_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    monitor_of_rect(x, y, w, h).map(|(_, work)| work)
+}
+
+/// Full bounds and work area of the monitor that holds most of the rect
+/// `(x, y, width, height)`, or of the nearest monitor when the rect is on
+/// none. Both are `(x, y, width, height)` in physical pixels. The full bounds
+/// include the taskbar.
+pub fn monitor_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
     let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
-    work_area_of_monitor(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
+    monitor_info(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
 }
 
 fn work_area_of_monitor(mon: HMONITOR) -> Option<(i32, i32, i32, i32)> {
+    monitor_info(mon).map(|(_, work)| work)
+}
+
+/// The full bounds and the work area of `mon`.
+fn monitor_info(mon: HMONITOR) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         rcMonitor: RECT::default(),
@@ -39,8 +52,8 @@ fn work_area_of_monitor(mon: HMONITOR) -> Option<(i32, i32, i32, i32)> {
     if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
         return None;
     }
-    let w = mi.rcWork;
-    Some((w.left, w.top, w.right - w.left, w.bottom - w.top))
+    let xywh = |r: RECT| (r.left, r.top, r.right - r.left, r.bottom - r.top);
+    Some((xywh(mi.rcMonitor), xywh(mi.rcWork)))
 }
 
 /// Visible bounds of `hwnd` as `(x, y, width, height)` in physical pixels.

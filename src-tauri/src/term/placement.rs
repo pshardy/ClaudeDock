@@ -177,10 +177,29 @@ pub fn follow(anchor: Rect, rel: Relation, size: (i32, i32), work: Rect) -> (Rec
     (placed, rel)
 }
 
+/// Where an unlinked viewport reopens, given its remembered rect `r` and the
+/// full bounds and work area of the monitor that holds most of it.
+///
+/// A rect that lies entirely on `monitor` is returned unchanged, even if it
+/// overlaps the taskbar. The panel can reach a few pixels past the work area,
+/// such as 2 px at 150% scaling when it sits on the taskbar, and a viewport
+/// aligned with it must reopen still aligned. Only a rect that sticks out of
+/// its monitor, because a monitor was unplugged or rearranged, is pulled into
+/// the work area with `clamp_into`.
+pub fn reopen_rect(r: Rect, monitor: Rect, work: Rect) -> Rect {
+    let inside = r.x >= monitor.x
+        && r.y >= monitor.y
+        && r.x + r.w <= monitor.x + monitor.w
+        && r.y + r.h <= monitor.y + monitor.h;
+    if inside {
+        r
+    } else {
+        clamp_into(r, work)
+    }
+}
+
 /// Moves `r` horizontally and vertically into `work`, keeping its size. A rect
-/// larger than `work` is aligned to the work area's left or top edge. Used to
-/// reopen an unlinked viewport at its remembered spot, which may now lie on a
-/// monitor that was unplugged or rearranged.
+/// larger than `work` is aligned to the work area's left or top edge.
 pub fn clamp_into(r: Rect, work: Rect) -> Rect {
     let x = r.x.min(work.x + work.w - r.w).max(work.x);
     let y = r.y.min(work.y + work.h - r.h).max(work.y);
@@ -296,6 +315,27 @@ mod tests {
         assert_eq!(clamp_into(r, WORK), Rect { x: 2560 - 720, y: 0, w: 720, h: 540 });
         let inside = Rect { x: 100, y: 100, w: 720, h: 540 };
         assert_eq!(clamp_into(inside, WORK), inside);
+    }
+
+    #[test]
+    fn reopen_keeps_a_rect_that_overlaps_only_the_taskbar() {
+        // Measured on a 7680 x 2160 monitor at 150% scaling with a 72 px
+        // taskbar. The viewport is aligned with the panel, whose bottom edge
+        // is at 2090, 2 px below the work area. Clamping into the work area
+        // used to move it to y = 1041, 2 px above the panel.
+        let monitor = Rect { x: 0, y: 0, w: 7680, h: 2160 };
+        let work = Rect { x: 0, y: 0, w: 7680, h: 2088 };
+        let vp = Rect { x: 545, y: 1043, w: 1849, h: 1047 };
+        assert_eq!(reopen_rect(vp, monitor, work), vp);
+    }
+
+    #[test]
+    fn reopen_pulls_a_rect_that_leaves_its_monitor_into_the_work_area() {
+        let monitor = Rect { x: 0, y: 0, w: 2560, h: 1440 };
+        let off_right = Rect { x: 2200, y: 100, w: 720, h: 540 };
+        assert_eq!(reopen_rect(off_right, monitor, WORK), Rect { x: 2560 - 720, ..off_right });
+        let off_bottom = Rect { x: 100, y: 1000, w: 720, h: 540 };
+        assert_eq!(reopen_rect(off_bottom, monitor, WORK), Rect { y: 1400 - 540, ..off_bottom });
     }
 
     #[test]
