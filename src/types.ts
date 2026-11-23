@@ -206,6 +206,25 @@ export interface AppSettings {
   /** Show the model and the context fill on each session row. A context fill
    *  of 90% or more shows even when this is off. */
   showSessionModel: boolean;
+  /** The saved default position and size of the panel and the terminal
+   *  viewport, or null until one is saved. Written only by the
+   *  `save_default_layout` command, never through `set_settings`. */
+  defaultLayout: DefaultLayout | null;
+}
+
+/** A window rectangle in physical pixels. Mirrors the Rust `placement::Rect`. */
+export interface PixelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Visible rects of the panel and the terminal viewport, as saved by
+ *  "Set Default Position and Size". */
+export interface DefaultLayout {
+  panel: PixelRect;
+  terminal: PixelRect;
 }
 
 /** Where a transcript image or video came from — mirrors the Rust

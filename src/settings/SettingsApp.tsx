@@ -5,8 +5,10 @@
 // change made here or in the tray (autostart) or the header (pin) reflects
 // everywhere immediately.
 
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
-import type { AppSettings } from "@/types";
+import type { AppSettings, DefaultLayout, PixelRect } from "@/types";
 
 const FONT_MIN = 9;
 const FONT_MAX = 28;
@@ -182,6 +184,82 @@ function Toggle({
   );
 }
 
+/** "1230 × 695 px at (545, 1043)". The numbers are physical pixels, the same
+ *  ones the backend saved. */
+function describeRect(r: PixelRect): string {
+  return `${r.w} × ${r.h} px at (${r.x}, ${r.y})`;
+}
+
+/** Which side of the panel the terminal sits on, from the centres of the two
+ *  rects along the axis on which they are further apart. */
+function terminalSide(l: DefaultLayout): string {
+  const p = l.panel;
+  const t = l.terminal;
+  const dx = t.x + t.w / 2 - (p.x + p.w / 2);
+  const dy = t.y + t.h / 2 - (p.y + p.h / 2);
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? "right of the dock" : "left of the dock";
+  return dy >= 0 ? "below the dock" : "above the dock";
+}
+
+/** The "Set Default Position and Size" and "Reset to Default Position and
+ *  Size" buttons, with what is saved and the last error under them. */
+function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const run = async (command: "save_default_layout" | "reset_layout") => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await invoke<AppSettings | null>(command);
+      // The save returns the new settings. The backend also broadcasts them,
+      // but adopting them here shows the saved layout without waiting.
+      if (result) useSettings.getState().setSettings(result);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const button =
+    "flex-1 rounded-md border border-border px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-40 disabled:hover:bg-transparent";
+
+  return (
+    <StackedRow
+      title="Default position and size"
+      description="Where the dock and its terminal open."
+      hint={
+        layout
+          ? `Dock: ${describeRect(layout.panel)}. Terminal: ${describeRect(layout.terminal)}, ${terminalSide(layout)}.`
+          : "No default is saved yet."
+      }
+    >
+      <div className="flex w-full gap-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run("save_default_layout")}
+          className={button}
+          title="Save the current position and size of the dock and the open terminal. New terminals open at the saved position."
+        >
+          Set Default Position and Size
+        </button>
+        <button
+          type="button"
+          disabled={busy || !layout}
+          title="Move the dock and the terminal back to the saved position. Every terminal uses it and is linked to the dock again."
+          onClick={() => void run("reset_layout")}
+          className={button}
+        >
+          Reset to Default Position and Size
+        </button>
+      </div>
+      {error && <span className="text-xs text-destructive">{error}</span>}
+    </StackedRow>
+  );
+}
+
 export default function SettingsApp() {
   useSettingsSync();
   const settings = useSettings((s) => s.settings);
@@ -296,6 +374,7 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ autostart: v })}
             />
           </Row>
+          <DefaultLayoutControls layout={s.defaultLayout} />
         </Section>
 
         <Section title="Terminal">

@@ -13,7 +13,7 @@
 // again, and `win::link_drag` uses them while either window is dragged.
 
 /// A window rectangle in physical pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -198,6 +198,21 @@ pub fn reopen_rect(r: Rect, monitor: Rect, work: Rect) -> Rect {
     }
 }
 
+/// Where a saved rect goes when it is restored, given the full bounds and work
+/// area of the monitor that holds most of it.
+///
+/// Like `reopen_rect`, a rect that lies entirely on `monitor` is returned
+/// unchanged. A rect that sticks out of its monitor is first shrunk to fit
+/// `work`, then moved into it. Shrinking matters when the rect was saved on a
+/// larger monitor that is no longer connected; `clamp_into` alone would leave
+/// the rect's far edge off screen.
+pub fn fit_onto(r: Rect, monitor: Rect, work: Rect) -> Rect {
+    if reopen_rect(r, monitor, work) == r {
+        return r;
+    }
+    clamp_into(Rect { w: r.w.min(work.w), h: r.h.min(work.h), ..r }, work)
+}
+
 /// Moves `r` horizontally and vertically into `work`, keeping its size. A rect
 /// larger than `work` is aligned to the work area's left or top edge.
 pub fn clamp_into(r: Rect, work: Rect) -> Rect {
@@ -336,6 +351,25 @@ mod tests {
         assert_eq!(reopen_rect(off_right, monitor, WORK), Rect { x: 2560 - 720, ..off_right });
         let off_bottom = Rect { x: 100, y: 1000, w: 720, h: 540 };
         assert_eq!(reopen_rect(off_bottom, monitor, WORK), Rect { y: 1400 - 540, ..off_bottom });
+    }
+
+    #[test]
+    fn fit_onto_keeps_a_rect_on_its_monitor_and_shrinks_one_too_large() {
+        let monitor = Rect { x: 0, y: 0, w: 2560, h: 1440 };
+        // On the monitor and overlapping only the taskbar: unchanged.
+        let on = Rect { x: 100, y: 900, w: 380, h: 540 };
+        assert_eq!(fit_onto(on, monitor, WORK), on);
+        // Saved 2000 px tall on a larger monitor: shrunk to the work area's
+        // height and aligned to its top.
+        let tall = Rect { x: 100, y: 50, w: 380, h: 2000 };
+        assert_eq!(fit_onto(tall, monitor, WORK), Rect { x: 100, y: 0, w: 380, h: 1400 });
+        // Small enough but off the right edge: moved, not resized.
+        let off = Rect { x: 2400, y: 100, w: 380, h: 540 };
+        assert_eq!(fit_onto(off, monitor, WORK), Rect { x: 2560 - 380, ..off });
+        // Covering the whole monitor height, taskbar included: still on the
+        // monitor, so not shrunk to the work area.
+        let full = Rect { x: 0, y: 0, w: 380, h: 1440 };
+        assert_eq!(fit_onto(full, monitor, WORK), full);
     }
 
     #[test]

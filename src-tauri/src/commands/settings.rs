@@ -38,3 +38,19 @@ pub fn get_settings(app: AppHandle) -> Settings {
 pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> Settings {
     settings::update(&app, patch)
 }
+
+/// Save the panel's and the open terminal viewport's current position and
+/// size as the default. Fails when no terminal viewport is open. Synchronous,
+/// so it runs on the main thread like the window moves it measures.
+#[tauri::command]
+pub fn save_default_layout(app: AppHandle) -> Result<Settings, String> {
+    crate::layout::save_default(&app)
+}
+
+/// Move the panel and the viewport to the saved default, and make it every
+/// terminal's remembered position. Synchronous for the same reason as
+/// `save_default_layout`.
+#[tauri::command]
+pub fn reset_layout(app: AppHandle) -> Result<(), String> {
+    crate::layout::reset(&app)
+}

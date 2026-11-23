@@ -898,9 +898,53 @@ impl TermManager {
         self.sync_meta();
     }
 
+    /// Applies the saved default layout to every terminal and to the viewport.
+    ///
+    /// Each terminal's remembered geometry becomes the default, and each
+    /// terminal is linked again, so the viewport keeps the default offset when
+    /// the panel is dragged later. `panel_at` is the visible rect the panel was
+    /// just moved to, as `layout::reset` read it back. With `None`, placement
+    /// reads the panel's rect itself. The viewport is shown only if the panel
+    /// is visible and a terminal is selected.
+    pub fn apply_layout<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        layout: &crate::settings::DefaultLayout,
+        panel_at: Option<placement::Rect>,
+    ) {
+        let mem = ViewportMemory { vp: layout.terminal, panel: layout.panel };
+        let any_selected = {
+            let mut st = self.lock();
+            for t in st.terms.values_mut() {
+                t.geometry = Some(mem);
+                t.info.linked = true;
+            }
+            st.selected.is_some()
+        };
+        let panel_visible = app
+            .get_webview_window("main")
+            .and_then(|p| p.is_visible().ok())
+            .unwrap_or(false);
+        if any_selected && panel_visible {
+            self.show_selected_at(app, false, panel_at);
+        }
+        logging::log("TERM layout reset to the default");
+        self.emit(app);
+    }
+
     /// Shows the viewport for the selected terminal, placed from that
     /// terminal's link flag and remembered geometry, and records where it went.
     fn show_selected<R: Runtime>(&self, app: &AppHandle<R>, focus: bool) {
+        self.show_selected_at(app, focus, None);
+    }
+
+    /// `show_selected`, with `panel_at` as the panel's visible rect instead of
+    /// its current one when it is `Some`. A terminal with no remembered
+    /// geometry uses the saved default layout, if there is one. The default
+    /// is always placed relative to the panel, even for an unlinked terminal,
+    /// because its viewport rect only makes sense beside the panel it was
+    /// saved with.
+    fn show_selected_at<R: Runtime>(&self, app: &AppHandle<R>, focus: bool, panel_at: Option<placement::Rect>) {
         let (id, linked, memory) = {
             let st = self.lock();
             let Some(id) = st.selected.clone() else {
@@ -911,7 +955,18 @@ impl TermManager {
             };
             (id, t.info.linked, t.geometry)
         };
-        let placed = show_viewport(app, focus, linked, memory);
+        // Read after the terminal lock is released, so the two locks are never
+        // held together.
+        let (memory, place_linked) = match memory {
+            Some(m) => (Some(m), linked),
+            None => {
+                let default = crate::settings::read(app)
+                    .default_layout
+                    .map(|l| ViewportMemory { vp: l.terminal, panel: l.panel });
+                (default, true)
+            }
+        };
+        let placed = show_viewport(app, focus, place_linked, memory, panel_at);
         set_link_enabled(linked);
         if let Some(mem) = placed {
             if let Some(t) = self.lock().terms.get_mut(&id) {
@@ -961,11 +1016,15 @@ fn attended(selected: Option<&str>, tid: &str, visible: bool, foreground: bool) 
 /// unlinked terminal goes back to its remembered rect unchanged while that rect
 /// lies on one monitor. A rect that sticks out of its monitor is pulled into
 /// that monitor's work area (`placement::reopen_rect`).
+///
+/// `panel_at`, when given, is used as the panel's visible rect instead of the
+/// panel's current one, and its monitor's work area is used for placement.
 fn show_viewport<R: Runtime>(
     app: &AppHandle<R>,
     focus: bool,
     linked: bool,
     memory: Option<ViewportMemory>,
+    panel_at: Option<placement::Rect>,
 ) -> Option<ViewportMemory> {
     let (Some(panel), Some(vp)) = (
         app.get_webview_window("main"),
@@ -976,12 +1035,17 @@ fn show_viewport<R: Runtime>(
     #[cfg(windows)]
     let placed = (|| {
         use placement::Rect;
-        let (_, panel_vis) = window_rects(&panel)?;
         let (vp_outer, vp_vis) = window_rects(&vp)?;
         let inner = vp.inner_size().ok()?;
         let inner = (inner.width as i32, inner.height as i32);
-        let hwnd = panel.hwnd().ok()?.0 as isize;
-        let (wx, wy, ww, wh) = crate::win::monitor::work_area_of(hwnd)?;
+        let (panel_vis, (wx, wy, ww, wh)) = match panel_at {
+            Some(r) => (r, crate::win::monitor::work_area_of_rect(r.x, r.y, r.w, r.h)?),
+            None => {
+                let (_, vis) = window_rects(&panel)?;
+                let hwnd = panel.hwnd().ok()?.0 as isize;
+                (vis, crate::win::monitor::work_area_of(hwnd)?)
+            }
+        };
         let work = Rect { x: wx, y: wy, w: ww, h: wh };
         // All placement math runs on visible rects, and `to_window_coords`
         // adds the frame back. Mixing outer and inner sizes made the viewport
@@ -1018,7 +1082,7 @@ fn show_viewport<R: Runtime>(
     })();
     #[cfg(not(windows))]
     let placed = {
-        let _ = (&panel, linked, memory);
+        let _ = (&panel, linked, memory, panel_at);
         None
     };
     let _ = vp.show();
@@ -1031,7 +1095,7 @@ fn show_viewport<R: Runtime>(
 /// Outer rect of a window, and its visible rect (DWM extended frame bounds),
 /// falling back to the outer rect if the DWM query fails.
 #[cfg(windows)]
-fn window_rects<R: Runtime>(w: &tauri::WebviewWindow<R>) -> Option<(placement::Rect, placement::Rect)> {
+pub(crate) fn window_rects<R: Runtime>(w: &tauri::WebviewWindow<R>) -> Option<(placement::Rect, placement::Rect)> {
     let pos = w.outer_position().ok()?;
     let size = w.outer_size().ok()?;
     let outer = placement::Rect { x: pos.x, y: pos.y, w: size.width as i32, h: size.height as i32 };
@@ -1040,6 +1104,13 @@ fn window_rects<R: Runtime>(w: &tauri::WebviewWindow<R>) -> Option<(placement::R
         .map(|(x, y, w, h)| placement::Rect { x, y, w, h })
         .unwrap_or(outer);
     Some((outer, visible))
+}
+
+/// The panel and viewport rects right now, in the form the default layout is
+/// saved in. `None` under the same conditions as `current_geometry`, which in
+/// practice means no terminal viewport is open.
+pub fn current_layout<R: Runtime>(app: &AppHandle<R>) -> Option<crate::settings::DefaultLayout> {
+    current_geometry(app).map(|m| crate::settings::DefaultLayout { panel: m.panel, terminal: m.vp })
 }
 
 /// The visible rects of the viewport and the panel right now. `None` unless

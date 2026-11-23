@@ -63,6 +63,21 @@ pub struct Settings {
     /// A context fill of 90% or more shows either way, because that is when the
     /// session is close to compaction.
     pub show_session_model: bool,
+    /// The default position and size of the panel and the terminal viewport,
+    /// saved by "Set Default Position and Size" and restored by "Reset to
+    /// Default Position and Size". `None` until the user saves one. A terminal
+    /// with no remembered geometry of its own, such as a new one, also opens
+    /// at this viewport's offset from the panel. Not part of `SettingsPatch`,
+    /// because `set_default_layout` is its only writer.
+    pub default_layout: Option<DefaultLayout>,
+}
+
+/// The visible rects (DWM extended frame bounds) of the panel and the terminal
+/// viewport, in physical pixels on the monitor layout they were saved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultLayout {
+    pub panel: crate::term::placement::Rect,
+    pub terminal: crate::term::placement::Rect,
 }
 
 /// Sessions sort by urgency: a group with a waiting session rises to the top.
@@ -100,6 +115,7 @@ impl Default for Settings {
             media_strip: MEDIA_STRIP_EXPANDED.to_string(),
             session_order: SESSION_ORDER_AUTO.to_string(),
             show_session_model: false,
+            default_layout: None,
         }
     }
 }
@@ -281,10 +297,56 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     next
 }
 
+/// Replaces the saved default layout, persists the settings, and broadcasts
+/// `settings-update` to all windows. Returns the new settings. Before `setup`
+/// manages the store, nothing is saved and the settings on disk are returned.
+pub fn set_default_layout<R: Runtime>(app: &AppHandle<R>, layout: Option<DefaultLayout>) -> Settings {
+    let Some(store) = app.try_state::<SettingsStore>() else {
+        return load(app);
+    };
+    let next = {
+        let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        guard.default_layout = layout;
+        guard.clone()
+    };
+    save(app, &next);
+    let _ = app.emit("settings-update", &next);
+    next
+}
+
 /// Reconcile the tray "Start at login" checkmark, if the item is managed.
 fn set_autostart_checked<R: Runtime>(app: &AppHandle<R>, checked: bool) {
     if let Some(item) = app.try_state::<AutostartItem>() {
         let guard = item.0.lock().unwrap_or_else(|p| p.into_inner());
         let _ = guard.set_checked(checked);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::placement::Rect;
+
+    #[test]
+    fn settings_without_default_layout_load_with_none() {
+        // A settings.json written before `defaultLayout` existed.
+        let s: Settings = serde_json::from_str(r#"{"pinMode":"always"}"#).unwrap();
+        assert_eq!(s.pin_mode, "always");
+        assert_eq!(s.default_layout, None);
+    }
+
+    #[test]
+    fn default_layout_round_trips_in_the_frontend_shape() {
+        let layout = DefaultLayout {
+            panel: Rect { x: -7, y: 695, w: 363, h: 695 },
+            terminal: Rect { x: 364, y: 695, w: 1230, h: 695 },
+        };
+        let s = Settings { default_layout: Some(layout), ..Settings::default() };
+        let json = serde_json::to_value(&s).unwrap();
+        // The field names `src/types.ts` reads.
+        assert_eq!(json["defaultLayout"]["panel"]["x"], -7);
+        assert_eq!(json["defaultLayout"]["terminal"]["w"], 1230);
+        let back: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(back.default_layout, Some(layout));
     }
 }

@@ -9,6 +9,7 @@ mod commands;
 mod devbuild;
 mod hooks;
 mod ipc;
+mod layout;
 mod logging;
 mod media;
 mod menu;
@@ -232,6 +233,8 @@ pub fn run() {
             commands::set_session_name::set_session_name,
             commands::settings::get_settings,
             commands::settings::set_settings,
+            commands::settings::save_default_layout,
+            commands::settings::reset_layout,
             commands::settings::toggle_settings,
             commands::term::term_create,
             commands::term::term_drag_create,
@@ -462,11 +465,27 @@ pub fn run() {
                 autostart_on,
                 None::<&str>,
             )?;
+            // Also reachable from Settings. It is in the tray too because the
+            // dock may be off screen, such as after a monitor is unplugged.
+            let reset_layout_item = MenuItem::with_id(
+                app,
+                "reset_layout",
+                "Reset to Default Position",
+                true,
+                None::<&str>,
+            )?;
             let quit_item =
                 MenuItem::with_id(app, "quit", "Quit Claude Dock", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &settings_item, &install_item, &autostart_item, &quit_item],
+                &[
+                    &show_item,
+                    &reset_layout_item,
+                    &settings_item,
+                    &install_item,
+                    &autostart_item,
+                    &quit_item,
+                ],
             )?;
 
             // Park the autostart checkbox in managed state so the Settings window
@@ -483,6 +502,14 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => toggle_panel(app),
                     "settings" => show_settings(app),
+                    "reset_layout" => {
+                        // With no default saved, just bring the panel up where
+                        // it is, and log why nothing moved.
+                        if let Err(e) = layout::reset(app) {
+                            logging::log(&format!("layout: tray reset: {e}"));
+                            show_panel(app);
+                        }
+                    }
                     "install_hooks" => {
                         // Surface the panel and let the frontend show the consent
                         // dialog (the exact entries + Install/Skip), rather than
