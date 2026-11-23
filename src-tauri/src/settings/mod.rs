@@ -166,11 +166,19 @@ pub fn save<R: Runtime>(app: &AppHandle<R>, settings: &Settings) {
     }
 }
 
-/// Current settings from the managed store (defaults if not yet managed).
+/// Current settings from the managed store. Before `setup` manages the store,
+/// this reads `settings.json` from disk instead.
+///
+/// Tauri creates the windows before `setup` runs, so a webview can call
+/// `get_settings` while the store does not exist yet. Returning defaults then
+/// was a bug: the panel kept the default "auto" session order for the whole
+/// run, because no `settings-update` event follows to correct it. Switching
+/// back to "manual" afterwards then saved the automatic order over the user's.
 pub fn read<R: Runtime>(app: &AppHandle<R>) -> Settings {
-    app.try_state::<SettingsStore>()
-        .map(|s| s.read().unwrap_or_else(|p| p.into_inner()).clone())
-        .unwrap_or_default()
+    match app.try_state::<SettingsStore>() {
+        Some(s) => s.read().unwrap_or_else(|p| p.into_inner()).clone(),
+        None => load(app),
+    }
 }
 
 /// Apply a partial update: merge the patch into the current settings, run side
