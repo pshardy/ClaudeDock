@@ -15,6 +15,9 @@ dist-ssr
 # Local-only Claude preview/dev launch config (machine-specific)
 /.claude/launch.json
 
+# Claude Code's per-user permission allowlist (machine-specific)
+/.claude/settings.local.json
+
 # Ad-hoc debug screenshots (repo root only; real icons live under src-tauri/icons)
 /*.png
 
