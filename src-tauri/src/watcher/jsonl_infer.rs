@@ -373,6 +373,7 @@ fn extract_ai_title(lines: &[&str]) -> Option<String> {
 ///   - `user` (with no assistant/boundary yet) → Busy: the prompt you just
 ///     submitted lands before Claude's first assistant record, so keying on it
 ///     makes "Working" appear within a poll cycle instead of lagging.
+///
 /// Returns `None` (honestly Unknown — never a guess) if nothing decisive is in
 /// the tail.
 fn classify_activity(lines: &[&str]) -> Option<Activity> {
@@ -709,24 +710,24 @@ mod tests {
         };
 
         // Launched, no notification yet → outstanding.
-        let lines = vec![launch("bru9t4nm2")];
+        let lines = [launch("bru9t4nm2")];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         assert!(scan_outstanding_bg(&refs));
 
         // A `running` (interim) notification does not finish it.
-        let lines = vec![launch("bru9t4nm2"), notify("bru9t4nm2", "running")];
+        let lines = [launch("bru9t4nm2"), notify("bru9t4nm2", "running")];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         assert!(scan_outstanding_bg(&refs));
 
         // Each terminal status clears its task.
         for status in ["completed", "failed", "killed"] {
-            let lines = vec![launch("bru9t4nm2"), notify("bru9t4nm2", status)];
+            let lines = [launch("bru9t4nm2"), notify("bru9t4nm2", status)];
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
             assert!(!scan_outstanding_bg(&refs), "{status} should finish the task");
         }
 
         // One of two launches still running → outstanding.
-        let lines = vec![
+        let lines = [
             launch("aaa"),
             launch("bbb"),
             notify("aaa", "completed"),

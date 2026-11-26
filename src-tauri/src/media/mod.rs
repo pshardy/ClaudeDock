@@ -191,7 +191,7 @@ fn tick<R: Runtime>(
         for s in sessions.iter().filter(|s| s.ended_at.is_none()) {
             let Some(term) = &s.dock_terminal_id else { continue };
             let started = s.started_at.unwrap_or(0);
-            if best.get(term).map_or(true, |(t, _, _)| started > *t) {
+            if best.get(term).is_none_or(|(t, _, _)| started > *t) {
                 best.insert(term.clone(), (started, s.session_id.clone(), s.cwd.clone()));
             }
         }
@@ -202,7 +202,7 @@ fn tick<R: Runtime>(
         // Rebind when a different session now runs in the terminal. A terminal
         // whose session ended keeps its binding, so the strip keeps its images.
         if let Some((session_id, cwd)) = live.get(terminal_id) {
-            let changed = bindings.get(terminal_id).map_or(true, |b| &b.session_id != session_id);
+            let changed = bindings.get(terminal_id).is_none_or(|b| &b.session_id != session_id);
             if changed {
                 bindings.insert(
                     terminal_id.clone(),
@@ -253,7 +253,7 @@ fn poll_binding(
         let path = match hint {
             Some(h) => Some(h.clone()),
             None => {
-                let scan_due = binding.last_scan.map_or(true, |t| t.elapsed() >= SCAN_RETRY);
+                let scan_due = binding.last_scan.is_none_or(|t| t.elapsed() >= SCAN_RETRY);
                 if scan_due {
                     binding.last_scan = Some(Instant::now());
                 }

@@ -71,6 +71,7 @@ impl Activity {
     ///   `BLOCKING_TOOLS`), which is `Waiting` — surfacing it the instant it's
     ///   asked rather than waiting for the transcript poll to notice.
     /// - `Stop` → the turn finished (`Idle`).
+    ///
     /// `SessionStart` is discovery-only and `SessionEnd` is handled as a removal
     /// by the actor, not here; both (and any unknown event) assert nothing.
     fn from_hook(event: &str, tool_name: Option<&str>) -> Option<Activity> {

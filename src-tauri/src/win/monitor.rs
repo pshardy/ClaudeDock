@@ -13,9 +13,12 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 
+/// A screen rectangle as `(x, y, width, height)` in physical pixels.
+pub type PixelRect = (i32, i32, i32, i32);
+
 /// Work area (taskbar excluded) of the monitor hosting `hwnd`, as
 /// `(x, y, width, height)` in physical pixels. `None` if the lookup fails.
-pub fn work_area_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+pub fn work_area_of(hwnd: isize) -> Option<PixelRect> {
     let h = HWND(hwnd as *mut core::ffi::c_void);
     work_area_of_monitor(unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) })
 }
@@ -24,7 +27,7 @@ pub fn work_area_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
 /// height)`, or the nearest monitor when the rect is on none. Physical pixels.
 /// Used for a rect that no window occupies yet: the position a window is being
 /// dragged to, or a remembered position.
-pub fn work_area_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+pub fn work_area_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<PixelRect> {
     monitor_of_rect(x, y, w, h).map(|(_, work)| work)
 }
 
@@ -32,17 +35,17 @@ pub fn work_area_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i3
 /// `(x, y, width, height)`, or of the nearest monitor when the rect is on
 /// none. Both are `(x, y, width, height)` in physical pixels. The full bounds
 /// include the taskbar.
-pub fn monitor_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+pub fn monitor_of_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(PixelRect, PixelRect)> {
     let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
     monitor_info(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) })
 }
 
-fn work_area_of_monitor(mon: HMONITOR) -> Option<(i32, i32, i32, i32)> {
+fn work_area_of_monitor(mon: HMONITOR) -> Option<PixelRect> {
     monitor_info(mon).map(|(_, work)| work)
 }
 
 /// The full bounds and the work area of `mon`.
-fn monitor_info(mon: HMONITOR) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+fn monitor_info(mon: HMONITOR) -> Option<(PixelRect, PixelRect)> {
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         rcMonitor: RECT::default(),
@@ -62,7 +65,7 @@ fn monitor_info(mon: HMONITOR) -> Option<((i32, i32, i32, i32), (i32, i32, i32, 
 /// scaling it is 0 px at the top and about 9 to 11 px on the other sides, so
 /// `outer_position`/`outer_size` do not match what the user sees. `None` if
 /// the DWM query fails.
-pub fn visible_bounds_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+pub fn visible_bounds_of(hwnd: isize) -> Option<PixelRect> {
     let h = HWND(hwnd as *mut core::ffi::c_void);
     let mut r = RECT::default();
     unsafe {

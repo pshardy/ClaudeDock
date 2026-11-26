@@ -80,8 +80,7 @@ pub fn find_ide_host(session_pid: u32) -> Option<(u32, String)> {
 
     // 2. Keep climbing while the parent is the same IDE exe; the last one is the
     //    window-owning (main) process.
-    loop {
-        let Some(p) = map.get(&ide_pid) else { break };
+    while let Some(p) = map.get(&ide_pid) {
         match map.get(&p.parent) {
             Some(parent) if parent.name.eq_ignore_ascii_case(&ide_exe) => ide_pid = p.parent,
             _ => break,
