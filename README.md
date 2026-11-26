@@ -1,12 +1,32 @@
 # Claude Dock
 
-Claude Dock is a Windows desktop panel, built with Tauri, React and TypeScript, that lists the Claude Code sessions running anywhere on the machine and hosts embedded terminals for them.
+Claude Dock is a small Windows panel that shows every Claude Code session on your machine and what each one is doing. It can also run Claude in terminals that open beside the panel.
 
-## Terminal control API
+![Claude Dock: the session list on the left and an embedded terminal on the right](ClaudeDockImage.png)
 
-Scripts and Claude sessions can open and close Claude Dock terminals through `claude-dock-ctl.exe`, which is built beside `claudedock.exe`, or through a JSON protocol on the named pipe `\\.\pipe\claude-dock`. The reference is [docs/terminal-api.md](docs/terminal-api.md). Run `claude-dock-ctl --help` for a summary.
+## What it does
 
-## Building and running
+- Lists your Claude Code sessions, grouped by project. Each one shows whether it is working, idle or waiting for you.
+- Counts how many sessions need your attention, and can send a Windows notification when one does.
+- Opens Claude in embedded terminals beside the panel. These terminals keep running when the dock is upgraded.
+- Shows your weekly plan usage and when it resets.
+- Shows the images and videos a session produces, and can open a session's plan in its own window for review.
+- Lives in the system tray. The panel can stay on top of other windows, or not.
 
-- `dev.bat` builds every binary in debug mode and starts `pnpm tauri dev`. It also opens a window that shows the watcher log. A debug build uses the identifier `com.claudedock.devbuild`, so it can run beside the release build.
-- `build-and-run.bat` builds the release version and replaces the running dock with it. The dock's terminals keep running, because their shells live in the separate `claude-dock-pty-host` process. `scripts/upgrade-release.ps1` does the work and documents each step.
+The first time it runs, Claude Dock asks before it adds its hooks to your Claude Code `settings.json`. It backs up that file before changing it.
+
+## Requirements
+
+- Windows 10 or 11
+- [Claude Code](https://claude.com/claude-code)
+- To build it: [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/)
+
+## Build and run
+
+1. Run `pnpm install` once.
+2. Run `build-and-run.bat` to build the release version and start it. Run it again later to upgrade a running dock in place.
+3. For development, run `dev.bat` instead. It starts a debug build that can run beside the release build.
+
+## Scripting
+
+Scripts and Claude sessions can open and close dock terminals with `claude-dock-ctl.exe`, or through the named pipe `\\.\pipe\claude-dock`. See [docs/terminal-api.md](docs/terminal-api.md), or run `claude-dock-ctl --help`.
