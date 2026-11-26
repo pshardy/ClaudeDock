@@ -853,6 +853,64 @@ impl TermManager {
         }
     }
 
+    /// Hides the viewport for the drag-from-[+] gesture, so the user can reach
+    /// an Explorer window that sits behind it. The selection is kept. Returns
+    /// the id of the terminal that was showing, which `restore_after_drag`
+    /// takes, or `None` if the viewport was hidden or minimized.
+    pub fn hide_for_drag<R: Runtime>(&self, app: &AppHandle<R>) -> Option<String> {
+        let vp = app.get_webview_window("terminal")?;
+        // A minimized window still counts as visible to Windows, but it
+        // covers nothing, so there is nothing to hide.
+        if !vp.is_visible().unwrap_or(false) || vp.is_minimized().unwrap_or(false) {
+            return None;
+        }
+        let id = self.lock().selected.clone()?;
+        // Recorded now, because `current_geometry` reads nothing from a hidden
+        // viewport. A later `select` of this terminal places it from here.
+        self.remember_geometry(app);
+        let _ = vp.hide();
+        set_link_enabled(false);
+        Some(id)
+    }
+
+    /// Shows the viewport again after a drag-from-[+] that created no
+    /// terminal. `id` is what `hide_for_drag` returned.
+    ///
+    /// The window is shown as it is, without the placement `show_selected`
+    /// runs. The mouse button was held for the whole drag, so neither window
+    /// can have moved, and placing it again would un-maximize a maximized
+    /// viewport. Showing the window activates it, so focus goes back to the
+    /// panel, where the gesture started.
+    ///
+    /// It does nothing if the panel is hidden, because the viewport only shows
+    /// beside a visible panel. It also does nothing if the selection changed
+    /// during the drag. A closed terminal clears the selection, and a new
+    /// selection has already shown its own viewport.
+    pub fn restore_after_drag<R: Runtime>(&self, app: &AppHandle<R>, id: &str) {
+        let (Some(panel), Some(vp)) = (
+            app.get_webview_window("main"),
+            app.get_webview_window("terminal"),
+        ) else {
+            return;
+        };
+        if !panel.is_visible().unwrap_or(false) {
+            return;
+        }
+        let linked = {
+            let st = self.lock();
+            if st.selected.as_deref() != Some(id) {
+                return;
+            }
+            match st.terms.get(id) {
+                Some(t) => t.info.linked,
+                None => return,
+            }
+        };
+        let _ = vp.show();
+        set_link_enabled(linked);
+        let _ = panel.set_focus();
+    }
+
     /// Link or unlink the viewport and the panel for terminal `id`. Neither
     /// window moves: turning the link on adopts the offset they have now.
     pub fn set_linked<R: Runtime>(&self, app: &AppHandle<R>, id: &str, linked: bool) -> Result<(), String> {

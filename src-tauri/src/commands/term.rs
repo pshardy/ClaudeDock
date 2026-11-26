@@ -167,7 +167,10 @@ const BADGE_OFFSET: i32 = 14;
 /// released, resolve the folder under the cursor — an Explorer window, a
 /// folder icon, or the desktop — and open a Claude terminal there. Releasing
 /// over one of our own windows cancels silently. The click-through badge
-/// window rides the cursor for the duration as the drag's visual.
+/// window rides the cursor for the duration as the drag's visual. The terminal
+/// viewport is hidden during the drag so it cannot cover the drop target. It
+/// is shown again after a cancel, a release over our own window, a release
+/// that names no folder, or a failed create.
 #[tauri::command]
 pub async fn term_drag_create(app: AppHandle, pids: State<'_, ShellPids>) -> Result<(), String> {
     // Our own top-level windows, so a release there reads as "never mind".
@@ -196,6 +199,16 @@ pub async fn term_drag_create(app: AppHandle, pids: State<'_, ShellPids>) -> Res
     #[cfg(not(windows))]
     let badge_hwnd: Option<isize> = None;
 
+    // The viewport is hidden for the whole drag, because it often covers the
+    // Explorer window the user wants to drop on. It comes back unless a new
+    // terminal opens, because creating one selects and shows it anyway.
+    let hidden = app.state::<TermManager>().hide_for_drag(&app);
+    let restore = |app: &AppHandle| {
+        if let Some(id) = &hidden {
+            app.state::<TermManager>().restore_after_drag(app, id);
+        }
+    };
+
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let result = crate::win::wait_for_drop_folder(&excluded, |x, y| {
             if let Some(h) = badge_hwnd {
@@ -207,28 +220,40 @@ pub async fn term_drag_create(app: AppHandle, pids: State<'_, ShellPids>) -> Res
         }
         result
     })
-    .await
-    .map_err(|e| format!("Drag tracking failed: {e}"))?;
+    .await;
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            restore(&app);
+            return Err(format!("Drag tracking failed: {e}"));
+        }
+    };
 
-    match outcome {
+    let result = match outcome {
         crate::win::DropResult::Folder(path) => {
             crate::logging::log(&format!("TERM drag-create -> {path}"));
             let run_claude = crate::settings::read(&app).auto_run_claude;
             // `create` waits for the PTY host's reply, which must not happen on
             // one of the async runtime's own threads.
-            let (app, pids) = (app.clone(), pids.inner().clone());
-            tauri::async_runtime::spawn_blocking(move || {
+            let (app2, pids) = (app.clone(), pids.inner().clone());
+            let created = tauri::async_runtime::spawn_blocking(move || {
                 let startup = if run_claude {
                     Startup::Claude { resume: None }
                 } else {
                     Startup::Shell
                 };
-                app.state::<TermManager>()
-                    .create(&app, &pids, &path, startup, None, true)
+                app2.state::<TermManager>()
+                    .create(&app2, &pids, &path, startup, None, true)
                     .map(|_| ())
             })
             .await
-            .map_err(|e| format!("Couldn't open the terminal: {e}"))?
+            .map_err(|e| format!("Couldn't open the terminal: {e}"))
+            .and_then(|r| r);
+            // A successful create selected and showed the new terminal.
+            if created.is_ok() {
+                return Ok(());
+            }
+            created
         }
         crate::win::DropResult::OurWindow => Ok(()),
         crate::win::DropResult::Cancelled => {
@@ -239,5 +264,7 @@ pub async fn term_drag_create(app: AppHandle, pids: State<'_, ShellPids>) -> Res
             "Release over a folder — an Explorer window, a folder icon, or the desktop."
                 .to_string(),
         ),
-    }
+    };
+    restore(&app);
+    result
 }
