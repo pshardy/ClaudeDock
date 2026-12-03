@@ -46,6 +46,7 @@
 // emits `session-rename`, App stores the id, and the matching row opens its box.
 
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
 import {
   AppWindow,
   BellOff,
@@ -233,6 +234,13 @@ export function SessionRow({
     // foreground, or a closed terminal) it returns a user-facing message we
     // surface as a transient banner.
     const { setFocusError } = useSessions.getState();
+    // A dock session selects its terminal, and the media viewer closes if that
+    // is another terminal. Any other session leaves the selection as it is, so
+    // the viewer has to be told to close. The click alone closes it, even if
+    // focusing the session's window then fails.
+    if (session.dock_terminal_id == null) {
+      void emit("media-viewer-close").catch(() => {});
+    }
     void invoke("focus_window", { sessionId: session.session_id })
       .then(() => setFocusError(null))
       .catch((err: unknown) => {

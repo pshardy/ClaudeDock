@@ -84,7 +84,8 @@ export function useTerminalMedia(id: string | null): MediaItem[] {
   return useMedia((s) => (id ? s.byTerminal[id]?.items ?? EMPTY : EMPTY));
 }
 
-/** Subscribes to `term-media` and seeds every terminal the window knows about.
+/** Subscribes to `term-media` and `media-viewer-close`, and seeds every terminal
+ *  the window knows about.
  *  Mount once, in the terminal window. */
 export function useMediaSync(): void {
   const terminalIds = useTerminals((s) => s.terminals.map((t) => t.id).join("\n"));
@@ -93,6 +94,19 @@ export function useMediaSync(): void {
     listening ??= listen<TermMediaEvent>("term-media", (e) => {
       useMedia.getState().apply(e.payload);
     });
+  }, []);
+
+  // The panel sends this event when the user clicks a session outside the dock,
+  // which does not change the selected terminal. The listener is here and not
+  // in MediaViewer, because MediaViewer unmounts while no terminal is selected
+  // and the viewer state outlives it.
+  useEffect(() => {
+    const pending = listen("media-viewer-close", () => {
+      useMedia.getState().closeViewer();
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
   }, []);
 
   useEffect(() => {

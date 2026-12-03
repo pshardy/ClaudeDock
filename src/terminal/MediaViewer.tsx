@@ -8,11 +8,15 @@
 // viewer. A Reset button appears at any zoom other than 100%, which is the size
 // the image opens at. While the viewer is open, a capture-phase handler
 // swallows every key, so nothing typed reaches xterm and through it the PTY.
+//
+// The viewer closes when the user selects another terminal, or clicks a session
+// in the panel that runs outside the dock (see `useMediaSync`).
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, ExternalLink, RotateCcw, X } from "lucide-react";
 import { useMedia, useTerminalMedia } from "@/store/media";
+import { useTerminals } from "@/store/terminals";
 import { isVideo, mediaTitle, openMedia } from "./mediaLabels";
 
 /** Wheel distance, in px, that a gesture must cover before it steps. One mouse
@@ -65,6 +69,7 @@ export function MediaViewer() {
   const viewer = useMedia((s) => s.viewer);
   const openViewer = useMedia((s) => s.openViewer);
   const closeViewer = useMedia((s) => s.closeViewer);
+  const selected = useTerminals((s) => s.selected);
   const items = useTerminalMedia(viewer?.terminalId ?? null);
   const index = viewer ? Math.min(viewer.index, items.length - 1) : -1;
   const item = index >= 0 ? items[index] : null;
@@ -186,6 +191,13 @@ export function MediaViewer() {
     step(dir);
     wheelSteppedDir.current = dir;
   };
+
+  // Close the viewer when another terminal is selected. A layout effect runs
+  // before paint, so the old item never appears over the new terminal. Hiding
+  // the window deselects the terminal, and showing it again keeps the viewer.
+  useLayoutEffect(() => {
+    if (viewer && selected !== null && selected !== viewer.terminalId) closeViewer();
+  }, [viewer, selected, closeViewer]);
 
   // Close the viewer when its list empties, for example after a session
   // reset. Otherwise the viewer renders nothing but its key handler still
