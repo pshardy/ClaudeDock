@@ -14,7 +14,8 @@
 // The zoom chords are the exception: Ctrl+= / Ctrl+- / Ctrl+0 (and Ctrl+wheel)
 // are swallowed entirely and repurposed as terminal font-size zoom — browser
 // page zoom would blur the canvas renderer, while a font-size change reflows
-// the PTY properly. The size is shared by all panes and persisted.
+// the PTY properly. The size is shared by all panes and persisted. While the
+// media viewer is open, Ctrl+wheel zooms the image there instead.
 
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -26,7 +27,7 @@ import { MediaViewer } from "./MediaViewer";
 import { MediaPreview } from "./MediaPreview";
 import { useTerminals } from "@/store/terminals";
 import { seedWithRetry } from "@/lib/seed";
-import { useMediaSync } from "@/store/media";
+import { useMedia, useMediaSync } from "@/store/media";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { shortPath } from "@/lib/format";
 import type { TerminalsPayload } from "@/types";
@@ -101,6 +102,8 @@ export default function TerminalApp() {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
+      // The open media viewer uses Ctrl+wheel to zoom its image.
+      if (useMedia.getState().viewer) return;
       zoom(e.deltaY < 0 ? 1 : -1);
     };
     document.addEventListener("keydown", onKey, true);
