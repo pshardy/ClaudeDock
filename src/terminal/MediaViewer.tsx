@@ -3,10 +3,14 @@
 // Left and Right step through the terminal's images and Esc closes. The mouse
 // wheel also steps, down or right for the next item, and hovering the media
 // shows previous and next buttons at its left and right edges. Stepping stops
-// at the first and last item instead of wrapping. Ctrl+wheel zooms an image
-// toward the pointer, and dragging moves an image that is larger than the
-// viewer. A Reset button appears at any zoom other than 100%, which is the size
-// the image opens at. While the viewer is open, a capture-phase handler
+// at the first and last item instead of wrapping. Ctrl+wheel zooms an image or
+// video toward the pointer, and dragging moves one that is larger than the
+// viewer. Double-clicking the media zooms it to its original size, one pixel of
+// the file to one pixel of the screen, and double-clicking at that size goes
+// back to 100%. A Reset button appears at any zoom other than 100%, which is
+// the size the media opens at. On a video, the strip that holds the player's
+// controls neither drags nor zooms on double-click, so the controls keep
+// working. While the viewer is open, a capture-phase handler
 // swallows every key, so nothing typed reaches xterm and through it the PTY.
 //
 // The viewer closes when the user selects another terminal, or clicks a session
@@ -54,7 +58,22 @@ const ZOOM_MAX_PX = 20;
  *  one slow pinch event, or a slow pinch could not leave 100%. */
 const ZOOM_SNAP = 1e-6;
 
-/** The image's zoom, its offset in px from the center of the viewer, and
+/** Two zooms closer than this count as equal when a double-click checks
+ *  whether the media is already at its original size. */
+const ZOOM_SAME = 1e-3;
+
+/** Height, in px at 100% zoom, of the strip at the bottom of a video where
+ *  Chromium draws the player's controls, the timeline above the button row.
+ *  This is an estimate with some margin, not a measured height. Pointer
+ *  presses there go to the controls instead of dragging or zooming the
+ *  video. */
+const VIDEO_CONTROLS_PX = 64;
+
+/** Pointer travel, in px, after which a press on a video counts as a drag, so
+ *  the click that ends it does not also play or pause the video. */
+const DRAG_CLICK_PX = 4;
+
+/** The media's zoom, its offset in px from the center of the viewer, and
  *  whether it is larger than the viewer, so that dragging can move it. */
 interface View {
   scale: number;
@@ -81,23 +100,42 @@ export function MediaViewer() {
   const [view, setView] = useState<View>(FIT);
   const areaRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  // The pointer that is dragging the image and its last position, or null when
+  const videoRef = useRef<HTMLVideoElement>(null);
+  // The pointer that is dragging the media and its last position, or null when
   // not dragging.
   const dragFrom = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  // How far, in px, the current or last drag moved the media.
+  const dragDistance = useRef(0);
+  // The element where the last pointer press began. A click on the background
+  // closes the viewer only if its press also began there, so a press on the
+  // video, such as a scrub of its timeline, that ends over the background
+  // does not close it. Chromium sends that click to the nearest element that
+  // holds both ends of the press, which can be the background.
+  const pressTarget = useRef<EventTarget | null>(null);
   const itemId = item?.id ?? null;
 
-  /** Limits the offset so an image larger than the viewer always covers it.
-   *  An axis on which the image fits stays centered. */
-  const clampView = useCallback((v: View): View => {
-    const area = areaRef.current;
-    const img = imgRef.current;
-    if (!area || !img) return v;
+  /** The image or video element on screen, or null before it mounts. */
+  const media = () => imgRef.current ?? videoRef.current;
+
+  /** The size of the media element, in CSS px, at 100% zoom. */
+  const baseSize = (el: HTMLElement) => {
     // The computed size ignores the transform, so it is the size at 100%.
     // offsetWidth would be rounded, and a zoom of 10 would show that rounding
-    // as a gap of a few px at the image's edge.
-    const style = getComputedStyle(img);
-    const width = parseFloat(style.width) || img.offsetWidth;
-    const height = parseFloat(style.height) || img.offsetHeight;
+    // as a gap of a few px at the media's edge.
+    const style = getComputedStyle(el);
+    return {
+      width: parseFloat(style.width) || el.offsetWidth,
+      height: parseFloat(style.height) || el.offsetHeight,
+    };
+  };
+
+  /** Limits the offset so media larger than the viewer always covers it.
+   *  An axis on which the media fits stays centered. */
+  const clampView = useCallback((v: View): View => {
+    const area = areaRef.current;
+    const el = imgRef.current ?? videoRef.current;
+    if (!area || !el) return v;
+    const { width, height } = baseSize(el);
     const maxX = Math.max(0, (width * v.scale - area.clientWidth) / 2);
     const maxY = Math.max(0, (height * v.scale - area.clientHeight) / 2);
     return {
@@ -121,12 +159,33 @@ export function MediaViewer() {
     return () => window.removeEventListener("resize", onResize);
   }, [clampView]);
 
+  /** The pointer's offset in px from the center of the viewer. */
+  const pointerOffset = (e: React.MouseEvent) => {
+    const rect = areaRef.current!.getBoundingClientRect();
+    return {
+      px: e.clientX - (rect.left + rect.width / 2),
+      py: e.clientY - (rect.top + rect.height / 2),
+    };
+  };
+
+  /** Returns `v` zoomed to `scale`, keeping the point of the media at offset
+   *  (px, py) from the viewer's center in place. */
+  const zoomAround = (v: View, scale: number, px: number, py: number) => {
+    const ratio = scale / v.scale;
+    return clampView({
+      ...v,
+      scale,
+      x: px - (px - v.x) * ratio,
+      y: py - (py - v.y) * ratio,
+    });
+  };
+
   const zoomAtPointer = (e: React.WheelEvent) => {
     const area = areaRef.current;
-    if (!area || !imgRef.current || !area.contains(e.target as Node)) return;
-    const rect = area.getBoundingClientRect();
-    const px = e.clientX - (rect.left + rect.width / 2);
-    const py = e.clientY - (rect.top + rect.height / 2);
+    if (!area || !media() || !area.contains(e.target as Node)) return;
+    // In fullscreen the browser drops the transform, so a zoom would be unseen.
+    if (document.fullscreenElement) return;
+    const { px, py } = pointerOffset(e);
     const distance = e.deltaY * (e.deltaMode === 1 ? WHEEL_LINE_PX : 1);
     const delta = Math.min(ZOOM_MAX_PX, Math.max(-ZOOM_MAX_PX, distance));
     setView((v) => {
@@ -135,15 +194,82 @@ export function MediaViewer() {
       // Stop at 100% when a step passes it, so it is easy to land on.
       const crossed = (v.scale - 1) * (scale - 1) < 0;
       if (crossed || Math.abs(scale - 1) < ZOOM_SNAP) scale = 1;
-      // Keep the point of the image under the pointer in place.
-      const ratio = scale / v.scale;
-      return clampView({
-        ...v,
-        scale,
-        x: px - (px - v.x) * ratio,
-        y: py - (py - v.y) * ratio,
-      });
+      return zoomAround(v, scale, px, py);
     });
+  };
+
+  /** Whether the pointer is over the strip of a video that holds its controls.
+   *  The strip scales with the zoom, like the rest of the video. */
+  const overVideoControls = (e: React.PointerEvent | React.MouseEvent) => {
+    const video = videoRef.current;
+    if (!video || e.currentTarget !== video) return false;
+    const rect = video.getBoundingClientRect();
+    return e.clientY > rect.bottom - VIDEO_CONTROLS_PX * view.scale;
+  };
+
+  /** Zooms the media to its original size around the pointer, where one pixel
+   *  of the file covers one pixel of the screen, or back to 100% if it is
+   *  already there. The screen's scaling makes one CSS px cover
+   *  devicePixelRatio screen pixels, so the zoom divides by it. */
+  const toggleOriginalSize = (e: React.MouseEvent) => {
+    const el = media();
+    // In fullscreen the browser drops the transform, so leave the double-click
+    // to the player, which uses it to leave fullscreen.
+    if (!el || document.fullscreenElement || overVideoControls(e)) return;
+    // Stop Chromium's player from also toggling fullscreen on the video.
+    e.preventDefault();
+    const fileWidth = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
+    const { width } = baseSize(el);
+    if (!fileWidth || !width) return;
+    const original = Math.min(
+      ZOOM_MAX,
+      Math.max(ZOOM_MIN, fileWidth / (width * window.devicePixelRatio)),
+    );
+    const { px, py } = pointerOffset(e);
+    setView((v) =>
+      Math.abs(v.scale - original) < ZOOM_SAME * original
+        ? FIT
+        : zoomAround(v, original, px, py),
+    );
+  };
+
+  /** Pointer handlers that drag media larger than the viewer, for the image
+   *  and the video alike. */
+  const dragHandlers = {
+    onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+      // Reset before any return, or a click on the controls after a drag would
+      // still look like the end of that drag and be cancelled.
+      dragDistance.current = 0;
+      // In fullscreen the browser drops the transform, so a drag would move
+      // the video unseen.
+      if (e.button !== 0 || document.fullscreenElement || overVideoControls(e)) return;
+      const isImage = e.currentTarget === imgRef.current;
+      if (!isImage && !view.pannable) return;
+      // Capture also sends the click that ends the press to the media, so
+      // releasing over the background does not close the viewer.
+      e.currentTarget.setPointerCapture(e.pointerId);
+      if (view.pannable) {
+        dragFrom.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
+      }
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+      const from = dragFrom.current;
+      if (!from || e.pointerId !== from.pointerId) return;
+      const dx = e.clientX - from.x;
+      const dy = e.clientY - from.y;
+      dragDistance.current += Math.hypot(dx, dy);
+      dragFrom.current = { ...from, x: e.clientX, y: e.clientY };
+      setView((v) => clampView({ ...v, x: v.x + dx, y: v.y + dy }));
+    },
+    onLostPointerCapture: (e: React.PointerEvent<HTMLElement>) => {
+      if (dragFrom.current?.pointerId === e.pointerId) dragFrom.current = null;
+    },
+    onClick: (e: React.MouseEvent<HTMLElement>) => {
+      // A drag ends in a click, which Chromium's player would take as play or
+      // pause. Cancelling the click's default action stops that.
+      if (dragDistance.current > DRAG_CLICK_PX) e.preventDefault();
+    },
+    onDoubleClick: toggleOriginalSize,
   };
 
   const canPrev = index > 0;
@@ -231,13 +357,24 @@ export function MediaViewer() {
   // edges. They appear while the pointer is over the media area.
   const sideButton =
     "absolute top-1/2 z-10 flex h-12 w-12 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white opacity-0 transition-opacity hover:bg-black/75 group-hover:opacity-100";
+  const mediaClass = `max-h-full max-w-full object-contain ${
+    view.pannable ? "cursor-grab active:cursor-grabbing" : ""
+  }`;
+  const mediaStyle = {
+    transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+  };
 
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col bg-black/90"
       onWheel={onWheel}
+      onPointerDownCapture={(e) => {
+        pressTarget.current = e.target;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) closeViewer();
+        if (e.target === e.currentTarget && pressTarget.current === e.currentTarget) {
+          closeViewer();
+        }
       }}
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-border bg-background px-2 py-1">
@@ -265,7 +402,7 @@ export function MediaViewer() {
         <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={mediaTitle(item)}>
           {mediaTitle(item)}
         </span>
-        {!isVideo(item) && view.scale !== 1 && (
+        {view.scale !== 1 && (
           <button
             type="button"
             onClick={() => setView(FIT)}
@@ -293,7 +430,9 @@ export function MediaViewer() {
         ref={areaRef}
         className="group relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-3"
         onClick={(e) => {
-          if (e.target === e.currentTarget) closeViewer();
+          if (e.target === e.currentTarget && pressTarget.current === e.currentTarget) {
+            closeViewer();
+          }
         }}
       >
         {canPrev && (
@@ -319,12 +458,18 @@ export function MediaViewer() {
         {isVideo(item) ? (
           <video
             key={item.id}
+            ref={videoRef}
             src={convertFileSrc(item.path)}
             autoPlay
             controls
             loop
             aria-label={mediaTitle(item)}
-            className="max-h-full max-w-full object-contain"
+            className={mediaClass}
+            style={mediaStyle}
+            {...dragHandlers}
+            // The limits depend on the video's size, which is known once its
+            // metadata loads.
+            onLoadedMetadata={() => setView(clampView)}
           />
         ) : (
           <img
@@ -332,30 +477,9 @@ export function MediaViewer() {
             src={convertFileSrc(item.path)}
             alt={mediaTitle(item)}
             draggable={false}
-            className={`max-h-full max-w-full object-contain ${
-              view.pannable ? "cursor-grab active:cursor-grabbing" : ""
-            }`}
-            style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
-            onPointerDown={(e) => {
-              if (e.button !== 0) return;
-              // Capture also sends the click that ends the press to the image,
-              // so releasing over the background does not close the viewer.
-              e.currentTarget.setPointerCapture(e.pointerId);
-              if (view.pannable) {
-                dragFrom.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY };
-              }
-            }}
-            onPointerMove={(e) => {
-              const from = dragFrom.current;
-              if (!from || e.pointerId !== from.pointerId) return;
-              const dx = e.clientX - from.x;
-              const dy = e.clientY - from.y;
-              dragFrom.current = { ...from, x: e.clientX, y: e.clientY };
-              setView((v) => clampView({ ...v, x: v.x + dx, y: v.y + dy }));
-            }}
-            onLostPointerCapture={(e) => {
-              if (dragFrom.current?.pointerId === e.pointerId) dragFrom.current = null;
-            }}
+            className={mediaClass}
+            style={mediaStyle}
+            {...dragHandlers}
             // The limits depend on the image's size, which changes on load.
             onLoad={() => setView(clampView)}
           />

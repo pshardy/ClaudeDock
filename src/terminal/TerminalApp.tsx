@@ -15,7 +15,7 @@
 // are swallowed entirely and repurposed as terminal font-size zoom — browser
 // page zoom would blur the canvas renderer, while a font-size change reflows
 // the PTY properly. The size is shared by all panes and persisted. While the
-// media viewer is open, Ctrl+wheel zooms the image there instead.
+// media viewer is open, Ctrl+wheel zooms the image or video there instead.
 
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -102,7 +102,7 @@ export default function TerminalApp() {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) return;
       e.preventDefault();
-      // The open media viewer uses Ctrl+wheel to zoom its image.
+      // The open media viewer uses Ctrl+wheel to zoom its image or video.
       if (useMedia.getState().viewer) return;
       zoom(e.deltaY < 0 ? 1 : -1);
     };
