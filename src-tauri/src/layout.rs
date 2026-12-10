@@ -18,7 +18,14 @@ use crate::term::{self, placement::Rect};
 /// Fails when no terminal viewport is open, because then there is no viewport
 /// rect to save, and when either window is minimized or maximized, because
 /// then its rect is not one the user placed. Returns the updated settings.
-pub fn save_default<R: Runtime>(app: &AppHandle<R>) -> Result<Settings, String> {
+///
+/// With `apply_to_all`, every open terminal also takes the new default as its
+/// remembered geometry and is linked to the panel again, as `reset` does.
+/// Neither window moves: both are already at the rects just saved, so the
+/// viewport is not placed again (see `TermManager::adopt_layout`). Without
+/// it, only terminals that have no remembered geometry yet use the new
+/// default.
+pub fn save_default<R: Runtime>(app: &AppHandle<R>, apply_to_all: bool) -> Result<Settings, String> {
     let layout = term::current_layout(app).ok_or_else(|| {
         let viewport_open = app
             .get_webview_window("terminal")
@@ -30,8 +37,14 @@ pub fn save_default<R: Runtime>(app: &AppHandle<R>) -> Result<Settings, String> 
             "Open a terminal first, so its position can be saved with the dock's.".to_string()
         }
     })?;
-    crate::logging::log(&format!("layout: default saved {layout:?}"));
-    Ok(settings::set_default_layout(app, Some(layout)))
+    crate::logging::log(&format!("layout: default saved {layout:?} apply_to_all={apply_to_all}"));
+    let saved = settings::set_default_layout(app, Some(layout));
+    if apply_to_all {
+        if let Some(mgr) = app.try_state::<term::TermManager>() {
+            mgr.adopt_layout(app, &layout);
+        }
+    }
+    Ok(saved)
 }
 
 /// Moves the panel and the viewport to the saved default and applies it to

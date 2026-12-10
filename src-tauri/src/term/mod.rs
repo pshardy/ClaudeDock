@@ -970,15 +970,7 @@ impl TermManager {
         layout: &crate::settings::DefaultLayout,
         panel_at: Option<placement::Rect>,
     ) {
-        let mem = ViewportMemory { vp: layout.terminal, panel: layout.panel };
-        let any_selected = {
-            let mut st = self.lock();
-            for t in st.terms.values_mut() {
-                t.geometry = Some(mem);
-                t.info.linked = true;
-            }
-            st.selected.is_some()
-        };
+        let any_selected = self.set_all_geometry(layout);
         let panel_visible = app
             .get_webview_window("main")
             .and_then(|p| p.is_visible().ok())
@@ -986,8 +978,38 @@ impl TermManager {
         if any_selected && panel_visible {
             self.show_selected_at(app, false, panel_at);
         }
-        logging::log("TERM layout reset to the default");
+        logging::log("TERM default layout applied to every terminal");
         self.emit(app);
+    }
+
+    /// Gives every terminal `layout` as its remembered geometry and links it
+    /// to the panel, without moving either window. For when the windows are
+    /// already at `layout`, as they are right after `layout::save_default`
+    /// measured it. Placing the viewport again through `show_selected_at`
+    /// could move it, because `placement::follow` flips the viewport to the
+    /// panel's other side when the saved rect overflows the work area of the
+    /// panel's monitor, such as a viewport on a second monitor.
+    pub fn adopt_layout<R: Runtime>(&self, app: &AppHandle<R>, layout: &crate::settings::DefaultLayout) {
+        self.set_all_geometry(layout);
+        let shown = app
+            .get_webview_window("terminal")
+            .and_then(|vp| vp.is_visible().ok())
+            .unwrap_or(false);
+        set_link_enabled(shown);
+        logging::log("TERM default layout adopted by every terminal");
+        self.emit(app);
+    }
+
+    /// Sets every terminal's remembered geometry to `layout` and links it.
+    /// Returns whether a terminal is selected.
+    fn set_all_geometry(&self, layout: &crate::settings::DefaultLayout) -> bool {
+        let mem = ViewportMemory { vp: layout.terminal, panel: layout.panel };
+        let mut st = self.lock();
+        for t in st.terms.values_mut() {
+            t.geometry = Some(mem);
+            t.info.linked = true;
+        }
+        st.selected.is_some()
     }
 
     /// Shows the viewport for the selected terminal, placed from that

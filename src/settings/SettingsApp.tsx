@@ -201,17 +201,18 @@ function terminalSide(l: DefaultLayout): string {
   return dy >= 0 ? "below the dock" : "above the dock";
 }
 
-/** The "Set Default Position and Size" and "Reset to Default Position and
- *  Size" buttons, with what is saved and the last error under them. */
+/** The "Set Default Position and Size", "Reset to Default Position and Size"
+ *  and "Set Default and Apply to All Terminals" buttons, with what is saved
+ *  and the last error under them. */
 function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const run = async (command: "save_default_layout" | "reset_layout") => {
+  const run = async (command: "save_default_layout" | "reset_layout", args?: Record<string, unknown>) => {
     setBusy(true);
     setError(null);
     try {
-      const result = await invoke<AppSettings | null>(command);
+      const result = await invoke<AppSettings | null>(command, args);
       // The save returns the new settings. The backend also broadcasts them,
       // but adopting them here shows the saved layout without waiting.
       if (result) useSettings.getState().setSettings(result);
@@ -223,7 +224,7 @@ function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
   };
 
   const button =
-    "flex-1 rounded-md border border-border px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-40 disabled:hover:bg-transparent";
+    "rounded-md border border-border px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-40 disabled:hover:bg-transparent";
 
   return (
     <StackedRow
@@ -239,8 +240,8 @@ function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
         <button
           type="button"
           disabled={busy}
-          onClick={() => void run("save_default_layout")}
-          className={button}
+          onClick={() => void run("save_default_layout", { applyToAll: false })}
+          className={`${button} flex-1`}
           title="Save the current position and size of the dock and the open terminal. New terminals open at the saved position."
         >
           Set Default Position and Size
@@ -250,11 +251,20 @@ function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
           disabled={busy || !layout}
           title="Move the dock and the terminal back to the saved position. Every terminal uses it and is linked to the dock again."
           onClick={() => void run("reset_layout")}
-          className={button}
+          className={`${button} flex-1`}
         >
           Reset to Default Position and Size
         </button>
       </div>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void run("save_default_layout", { applyToAll: true })}
+        className={button}
+        title="Save the current position and size as the default, and give it to every open terminal. Every terminal is linked to the dock again."
+      >
+        Set Default and Apply to All Terminals
+      </button>
       {error && <span className="text-xs text-destructive">{error}</span>}
     </StackedRow>
   );

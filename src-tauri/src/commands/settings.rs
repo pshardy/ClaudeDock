@@ -40,11 +40,13 @@ pub fn set_settings(app: AppHandle, patch: SettingsPatch) -> Settings {
 }
 
 /// Save the panel's and the open terminal viewport's current position and
-/// size as the default. Fails when no terminal viewport is open. Synchronous,
-/// so it runs on the main thread like the window moves it measures.
+/// size as the default. With `apply_to_all`, every open terminal also takes
+/// it as its remembered position and is linked to the dock again. Fails when
+/// no terminal viewport is open. Synchronous, so it runs on the main thread
+/// like the window moves it measures.
 #[tauri::command]
-pub fn save_default_layout(app: AppHandle) -> Result<Settings, String> {
-    crate::layout::save_default(&app)
+pub fn save_default_layout(app: AppHandle, apply_to_all: bool) -> Result<Settings, String> {
+    crate::layout::save_default(&app, apply_to_all)
 }
 
 /// Move the panel and the viewport to the saved default, and make it every
