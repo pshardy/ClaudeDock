@@ -68,6 +68,11 @@ export interface Worktree {
   root: string;
   /** The branch it has checked out, or null when its HEAD is detached. */
   branch: string | null;
+  /** The top folder of the worktree this one is a sub-worktree of, or null.
+   *  A worktree named `network-tests-chars` has the parent `network-tests`
+   *  when the repo has a worktree by that name. The session list nests
+   *  sub-worktrees under their parent (`buildGroups` in `@/lib/grouping`). */
+  parent: string | null;
 }
 
 /** One dock-managed embedded terminal. Mirrors `term::TermInfo` (rides the

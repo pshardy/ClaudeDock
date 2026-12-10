@@ -21,6 +21,19 @@
 // `<repo>\.claude\worktrees\<name>`, but a hand-made one may sit beside the
 // repo or in a different folder tree altogether.
 //
+// A linked worktree can also have a parent worktree, which the panel uses to
+// nest sub-worktrees under one heading inside the repo group. Worktree B's
+// parent is the worktree A of the same repo whose folder name, followed by a
+// dash, starts B's folder name: `network-tests` is the parent of
+// `network-tests-chars`. When several worktrees match, as `a` and `a-b` both do
+// for `a-b-c`, the shortest name wins, so nesting is one level deep. Names
+// compare case-insensitively, and the branch name is not used, because Claude
+// Code prefixes its worktree branches with `worktree-`. The sibling worktrees
+// come from the repo's `<common>\worktrees\*\gitdir` files, so a parent counts
+// even when no session runs in it. The parent is cached with the walk, so a
+// parent worktree created after a child's folder was first walked is not seen
+// until that folder leaves the cache, when no live session uses it any more.
+//
 // A folder with no `.git` above it has no repo. `root_of` returns `None` there,
 // and the panel falls back to grouping those sessions by the folder itself.
 //
@@ -46,7 +59,7 @@ pub struct RepoInfo {
 }
 
 /// A linked worktree that a session or terminal runs in. Sent to the panel as
-/// `{ root, branch }`.
+/// `{ root, branch, parent }`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Worktree {
     /// The worktree's own top folder, backslash-normalized.
@@ -54,6 +67,9 @@ pub struct Worktree {
     /// The branch the worktree has checked out, such as `feature-x`. `None`
     /// when its HEAD is detached or cannot be read.
     pub branch: Option<String>,
+    /// The top folder of this worktree's parent worktree, backslash-normalized,
+    /// or `None` when it has none. See the module comment for the rule.
+    pub parent: Option<String>,
 }
 
 /// What one walk found, kept in the cache. The branch is not part of it,
@@ -62,18 +78,29 @@ pub struct Worktree {
 struct Found {
     /// The group key, as in `RepoInfo::root`.
     root: String,
-    /// For a linked worktree: its top folder, and its private git dir, which
-    /// holds the `HEAD` that names its branch.
-    worktree: Option<(String, PathBuf)>,
+    /// Set for a linked worktree.
+    worktree: Option<FoundWorktree>,
+}
+
+/// The cached part of a linked worktree.
+#[derive(Debug, Clone)]
+struct FoundWorktree {
+    /// The worktree's top folder.
+    root: String,
+    /// Its private git dir, which holds the `HEAD` that names its branch.
+    git_dir: PathBuf,
+    /// Its parent worktree's top folder, if it has one.
+    parent: Option<String>,
 }
 
 impl Found {
     fn info(&self) -> RepoInfo {
         RepoInfo {
             root: self.root.clone(),
-            worktree: self.worktree.as_ref().map(|(root, git_dir)| Worktree {
-                root: root.clone(),
-                branch: read_branch(git_dir),
+            worktree: self.worktree.as_ref().map(|w| Worktree {
+                root: w.root.clone(),
+                branch: read_branch(&w.git_dir),
+                parent: w.parent.clone(),
             }),
         }
     }
@@ -139,21 +166,39 @@ fn find_root(dir: &str) -> Option<Found> {
         // a linked worktree, or that cannot be read, groups under the working
         // tree too, which is what the panel did before worktrees were grouped.
         return Some(match dot_git.is_file().then(|| linked_worktree(ancestor)).flatten() {
-            Some((main, git_dir)) => Found { root: main, worktree: Some((tree, git_dir)) },
+            Some(linked) => {
+                let parent = parent_worktree(&tree, &linked.siblings);
+                Found {
+                    root: linked.main,
+                    worktree: Some(FoundWorktree { root: tree, git_dir: linked.git_dir, parent }),
+                }
+            }
             None => Found { root: tree, worktree: None },
         });
     }
     None
 }
 
-/// For a working tree whose `.git` is a file: the main checkout and the
-/// worktree's private git dir, or `None` when this is not a linked worktree.
+/// What `linked_worktree` learns about a linked worktree.
+struct Linked {
+    /// The main checkout, the group key.
+    main: String,
+    /// The worktree's private git dir.
+    git_dir: PathBuf,
+    /// The top folders of every linked worktree of the same repo, this one
+    /// included, tidied.
+    siblings: Vec<String>,
+}
+
+/// For a working tree whose `.git` is a file: the main checkout, the
+/// worktree's private git dir and its sibling worktrees, or `None` when this
+/// is not a linked worktree.
 ///
 /// A linked worktree's `.git` file says `gitdir: <main>\.git\worktrees\<name>`.
 /// That git dir holds a `commondir` file, usually `../..`, which leads back to
 /// the main `.git`. A submodule's `.git` file has the same `gitdir:` form, but
 /// its git dir has no `commondir`, and that is how the two are told apart.
-fn linked_worktree(tree: &Path) -> Option<(String, PathBuf)> {
+fn linked_worktree(tree: &Path) -> Option<Linked> {
     let text = std::fs::read_to_string(tree.join(".git")).ok()?;
     let git_dir = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
     // A relative `gitdir:` is relative to the working tree, not to the cwd.
@@ -162,11 +207,59 @@ fn linked_worktree(tree: &Path) -> Option<(String, PathBuf)> {
     let common = lexical_normalize(&git_dir.join(common.trim()));
     // The main checkout is the folder that holds the common `.git`. A bare
     // repo has no main checkout, so its worktrees group under the bare repo.
+    let siblings = worktree_roots(&common);
     let main = match common.file_name() {
         Some(name) if name.eq_ignore_ascii_case(".git") => common.parent()?.to_path_buf(),
         _ => common,
     };
-    Some((tidy(&main.to_string_lossy()), git_dir))
+    Some(Linked { main: tidy(&main.to_string_lossy()), git_dir, siblings })
+}
+
+/// The top folders of every linked worktree of the repo whose common git dir
+/// is `common`. Each worktree has a git dir at `<common>\worktrees\<name>`, and
+/// its `gitdir` file holds the path of the worktree's `.git` file, so the
+/// folder that holds that file is the worktree's top folder. An entry that
+/// cannot be read is skipped, and so is one whose `.git` file is gone, such
+/// as a worktree folder deleted by hand without `git worktree remove`.
+fn worktree_roots(common: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path().join("gitdir")).ok()?;
+            let dot_git = lexical_normalize(&e.path().join(text.trim()));
+            if !dot_git.exists() {
+                return None;
+            }
+            let root = dot_git.parent()?;
+            Some(tidy(&root.to_string_lossy()))
+        })
+        .collect()
+}
+
+/// The parent worktree of the worktree at `tree`, chosen from `siblings` by
+/// folder name: the shortest sibling name that, followed by a dash, starts
+/// this worktree's name, compared case-insensitively. `None` when no sibling
+/// matches.
+fn parent_worktree(tree: &str, siblings: &[String]) -> Option<String> {
+    let name = folder_name(tree)?.to_lowercase();
+    siblings
+        .iter()
+        .filter_map(|s| {
+            let sib = folder_name(s)?.to_lowercase();
+            name.strip_prefix(&sib)
+                .is_some_and(|rest| rest.starts_with('-'))
+                .then_some((sib.len(), s))
+        })
+        .min_by_key(|(len, _)| *len)
+        .map(|(_, s)| s.clone())
+}
+
+/// The last component of a tidied path, or `None` for a drive root.
+fn folder_name(path: &str) -> Option<&str> {
+    path.rsplit('\\').next().filter(|n| !n.is_empty() && !n.ends_with(':'))
 }
 
 /// The branch a git dir's `HEAD` names, without the `refs/heads/` prefix.
@@ -235,7 +328,75 @@ mod tests {
         std::fs::create_dir_all(wt_tree).unwrap();
         let gitdir_line = git_dir.to_string_lossy().replace('\\', "/");
         std::fs::write(wt_tree.join(".git"), format!("gitdir: {gitdir_line}\n")).unwrap();
+        // Git's back-pointer from the git dir to the worktree's `.git` file.
+        let back = wt_tree.join(".git").to_string_lossy().replace('\\', "/");
+        std::fs::write(git_dir.join("gitdir"), format!("{back}\n")).unwrap();
         git_dir
+    }
+
+    /// Worktrees named `names` under `<main>\.claude\worktrees`, laid out the
+    /// way Claude Code makes them. Returns the main checkout and the trees.
+    fn claude_worktrees(test: &str, names: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let main = tempdir(test);
+        let trees = names
+            .iter()
+            .map(|n| {
+                let tree = main.join(".claude").join("worktrees").join(n);
+                add_worktree(&main, &tree, n, &format!("ref: refs/heads/worktree-{n}\n"));
+                tree
+            })
+            .collect();
+        (main, trees)
+    }
+
+    fn parent_of(tree: &Path) -> Option<String> {
+        root_of_path(&tree.to_string_lossy()).unwrap().worktree.unwrap().parent
+    }
+
+    #[test]
+    fn a_sub_worktree_names_its_parent() {
+        let (_, t) = claude_worktrees(
+            "parent",
+            &["network-tests", "network-tests-chars", "timing-stability"],
+        );
+        assert_eq!(parent_of(&t[1]), Some(s(&t[0])));
+        assert_eq!(parent_of(&t[0]), None, "the parent has no parent of its own");
+        assert_eq!(parent_of(&t[2]), None);
+    }
+
+    #[test]
+    fn the_root_most_parent_wins() {
+        let (_, t) = claude_worktrees("rootmost", &["a", "a-b", "a-b-c"]);
+        assert_eq!(parent_of(&t[2]), Some(s(&t[0])));
+        assert_eq!(parent_of(&t[1]), Some(s(&t[0])));
+    }
+
+    #[test]
+    fn a_shared_prefix_alone_is_not_a_parent() {
+        let (_, t) = claude_worktrees("noprefix", &["fix-login", "fix-crash", "fixer"]);
+        assert_eq!(parent_of(&t[0]), None);
+        assert_eq!(parent_of(&t[2]), None, "`fix` must be followed by a dash");
+    }
+
+    #[test]
+    fn the_parent_name_matches_case_insensitively() {
+        let (_, t) = claude_worktrees("case", &["Ship-Lights", "ship-lights-gameplay"]);
+        assert_eq!(parent_of(&t[1]), Some(s(&t[0])));
+    }
+
+    #[test]
+    fn an_unreadable_sibling_is_skipped() {
+        let (main, t) = claude_worktrees("unreadable", &["net", "net-a"]);
+        std::fs::remove_file(main.join(".git").join("worktrees").join("net").join("gitdir"))
+            .unwrap();
+        assert_eq!(parent_of(&t[1]), None);
+    }
+
+    #[test]
+    fn a_deleted_parent_folder_is_not_a_parent() {
+        let (_, t) = claude_worktrees("deleted", &["net", "net-a"]);
+        std::fs::remove_dir_all(&t[0]).unwrap();
+        assert_eq!(parent_of(&t[1]), None);
     }
 
     #[test]
@@ -264,7 +425,7 @@ mod tests {
         assert_eq!(got.root, s(&main));
         assert_eq!(
             got.worktree,
-            Some(Worktree { root: s(&tree), branch: Some("worktree-bob".into()) })
+            Some(Worktree { root: s(&tree), branch: Some("worktree-bob".into()), parent: None })
         );
     }
 

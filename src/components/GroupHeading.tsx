@@ -9,9 +9,20 @@
 // group can be dragged gets `dragKey`, which `@/lib/useReorder` looks for. The
 // Terminals heading always has one; the Sessions heading has one only when the
 // "Session order" setting is "manual".
+//
+// The same heading also names a sub-worktree group inside a repo group in the
+// session list (`nested`). Its key is the parent worktree's lowercased path, so
+// renaming and folding it work the same way and never touch the repo heading.
 
 import { useEffect, useState } from "react";
-import { BellOff, ChevronDown, ChevronRight, Folder, GitBranch } from "lucide-react";
+import {
+  BellOff,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  GitBranch,
+  GitFork,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useGroups } from "@/store/groups";
 import type { GroupHeader } from "@/lib/grouping";
@@ -22,6 +33,10 @@ import type { GroupHeader } from "@/lib/grouping";
  *  therefore have no padding of its own, or rows show above a stuck heading. */
 const HEADER_CLASS =
   "sticky top-0 z-10 -mx-0.5 flex items-center gap-1.5 rounded bg-background px-0.5 py-1 text-xs";
+
+/** What a nested heading changes. It does not stick, because it would stick
+ *  at the same `top-0` as its repo heading and cover it. */
+const NESTED_CLASS = "static z-auto py-0.5";
 
 export function GroupHeading({
   group,
@@ -36,6 +51,7 @@ export function GroupHeading({
   dragKey,
   dragging = false,
   onKeyDown,
+  nested = false,
 }: {
   group: GroupHeader;
   /** How many members the group has. */
@@ -53,13 +69,16 @@ export function GroupHeading({
   /** Right-click handler. Left unset, the webview's default menu is not
    *  replaced. Not called while the rename box is open. */
   onContextMenu?: (e: React.MouseEvent) => void;
-  /** Set on the heading as `data-reorder-group`, so the drag gesture in
-   *  `@/lib/useReorder` can tell that a press landed on this heading. Leave it
-   *  unset when the group cannot be dragged. */
+  /** Set on the heading as `data-reorder-group`, or as `data-reorder-sub` when
+   *  `nested`, so the drag gesture in `@/lib/useReorder` can tell that a press
+   *  landed on this heading. Leave it unset when the group cannot be dragged. */
   dragKey?: string;
   /** This heading's group is the one being dragged. */
   dragging?: boolean;
   onKeyDown?: (e: React.KeyboardEvent<HTMLButtonElement>) => void;
+  /** This heading names a sub-worktree group inside a repo group: it does not
+   *  stick, and it shows a fork icon instead of the repo's branch icon. */
+  nested?: boolean;
 }) {
   const rename = useGroups((s) => s.rename);
   const [editing, setEditing] = useState(false);
@@ -71,7 +90,7 @@ export function GroupHeading({
   const Chevron = collapsed ? ChevronRight : ChevronDown;
   // A repo and a loose folder are different things to be working in, and the
   // icon is the cheapest way to say which this is.
-  const Icon = group.isRepo ? GitBranch : Folder;
+  const Icon = nested ? GitFork : group.isRepo ? GitBranch : Folder;
 
   useEffect(() => {
     if (!renameRequested) return;
@@ -92,7 +111,7 @@ export function GroupHeading({
 
   if (editing) {
     return (
-      <div className={HEADER_CLASS}>
+      <div className={cn(HEADER_CLASS, nested && NESTED_CLASS)}>
         <Chevron className="h-3 w-3 shrink-0 text-muted-foreground" />
         <Icon className="h-3 w-3 shrink-0 text-muted-foreground" />
         <input
@@ -116,7 +135,8 @@ export function GroupHeading({
   return (
     <button
       type="button"
-      data-reorder-group={dragKey}
+      data-reorder-group={nested ? undefined : dragKey}
+      data-reorder-sub={nested ? dragKey : undefined}
       onClick={onToggle}
       onDoubleClick={() => {
         setDraft(label);
@@ -128,6 +148,7 @@ export function GroupHeading({
       aria-expanded={!collapsed}
       className={cn(
         HEADER_CLASS,
+        nested && NESTED_CLASS,
         "group/heading text-left text-muted-foreground transition-colors hover:text-foreground",
         dragKey != null && "touch-none select-none",
         dragging && "bg-accent text-foreground",

@@ -6,6 +6,11 @@
 // grouping and ordering policy — which group comes first, and when the order is
 // allowed to change — lives in `@/lib/grouping`; this file renders it.
 //
+// Inside a repo group, sub-worktrees nest under their parent worktree's
+// heading (`SubGroupBlock`), when two or more of that family have sessions.
+// In manual order, a row in a sub-group moves only within it, and the
+// sub-group moves as one unit among the repo group's rows.
+//
 // Folding never hides an attention signal: a closed group's heading still says
 // how many of its sessions are waiting on you, in the same amber the badges use.
 //
@@ -42,11 +47,14 @@ import { useReorder } from "@/lib/useReorder";
 import {
   applyFrozenOrder,
   buildGroups,
+  clusterRows,
   compareSessions,
   effectiveRanks,
+  type GroupHeader,
   type RankStore,
   type SessionGroup,
 } from "@/lib/grouping";
+import type { Session } from "@/types";
 
 /** The order captured while the pointer sits on the list: the groups, and the
  *  rows inside each one. */
@@ -136,7 +144,13 @@ export function SessionList() {
       (s) => s.session_id,
       manual ? storedRows : (frozen.current?.rows[g.key] ?? null),
     );
+    // Sub-worktree rows sit together, at the slot of their first member. This
+    // runs after every order above, so the stored and frozen orders only ever
+    // see clustered rows, and drag indexes match the rows on screen.
+    g.sessions = clusterRows(g).sessions;
   }
+  // Which sub-group each row sits in, for the drag rules in `useReorder`.
+  const laneOf = new Map(ordered.flatMap((g) => [...g.subOf]));
   const rendered: FrozenOrder = {
     groups: ordered.map((g) => g.key),
     rows: Object.fromEntries(
@@ -157,11 +171,22 @@ export function SessionList() {
   // pruning against that would erase every saved row position.
   useEffect(() => {
     if (!manual || !ready) return;
-    useSessionOrder.getState().adopt(
+    const shownRows = ordered.flatMap((g) => g.sessions.map((s) => s.session_id));
+    const order = useSessionOrder.getState();
+    order.adopt(
       rendered.groups,
-      ordered.flatMap((g) => g.sessions.map((s) => s.session_id)),
+      shownRows,
       streamed ? new Set(sessions.map((s) => s.session_id)) : null,
     );
+    // Clustering can show rows in a different order than the stored one, such
+    // as a new session in a parent worktree drawn next to its sub-worktree
+    // while it is stored last. Store what is shown, or the row would jump back
+    // to its stored slot on its own when the sub-group dissolves.
+    const onScreen = new Set(shownRows);
+    const stored = useSessionOrder.getState().rows.filter((id) => onScreen.has(id));
+    if (stored.some((id, i) => id !== shownRows[i])) {
+      order.apply(rendered.groups, shownRows);
+    }
   });
 
   // Switching from auto to manual stores the order on screen at that moment,
@@ -188,11 +213,12 @@ export function SessionList() {
     [],
   );
 
-  const { listProps, view, drag, moveRow, moveGroup } = useReorder({
+  const { listProps, view, drag, moveRow, moveSub, moveGroup } = useReorder({
     groups: ordered,
     itemsOf: (g) => g.sessions,
     idOf: (s) => s.session_id,
     withItems: (g, sessions) => ({ ...g, sessions }),
+    laneOf: (s) => laneOf.get(s.session_id) ?? null,
     commit: (next) =>
       useSessionOrder.getState().apply(
         next.map((g) => g.key),
@@ -229,13 +255,17 @@ export function SessionList() {
   // long as the user leaves it there — so the last session under a heading, or
   // the session itself, can end in that window. Drop the request rather than let
   // it sit: the same repo or a resumed session would otherwise open a rename box
-  // nobody asked for, minutes later.
-  const groupKeys = rendered.groups;
+  // nobody asked for, minutes later. Sub-worktree headings can be renamed too,
+  // so their keys count as headings that are here.
+  const headingKeys = [
+    ...rendered.groups,
+    ...ordered.flatMap((g) => [...g.subs.keys()]),
+  ].join("\n");
   useEffect(() => {
-    if (renameRequest && !groupKeys.includes(renameRequest)) {
+    if (renameRequest && !headingKeys.split("\n").includes(renameRequest)) {
       useGroups.getState().clearRename();
     }
-  }, [renameRequest, groupKeys]);
+  }, [renameRequest, headingKeys]);
 
   const liveIds = useMemo(
     () => new Set(live.map((s) => s.session_id)),
@@ -318,7 +348,9 @@ export function SessionList() {
                       ? {
                           dragging: drag?.kind === "group" && drag.key === g.key,
                           draggingRow: drag?.kind === "row" ? drag.id : null,
+                          draggingSub: drag?.kind === "sub" ? drag.key : null,
                           onMoveGroup: (delta) => moveGroup(g.key, delta),
+                          onMoveSub: (key, delta) => moveSub(key, delta),
                           onMoveRow: (id, delta) => moveRow(g.key, id, delta),
                         }
                       : undefined
@@ -416,7 +448,10 @@ export function SessionList() {
  *  Renaming a group renames the HEADING, not the sessions. The name is panel
  *  state (see `@/store/groups`), so the menu asks this component to do it: Rust
  *  emits `group-rename`, App parks the key, and the heading it names opens its
- *  box or clears its name. */
+ *  box or clears its name.
+ *
+ *  Sub-worktree groups (see `@/lib/grouping`) render inside the block as
+ *  `SubGroupBlock`s, with the same menu, fold and rename on their headings. */
 function GroupBlock({
   group,
   now,
@@ -429,14 +464,7 @@ function GroupBlock({
   collapsed: boolean;
   onToggle: () => void;
   /** Set in manual order, when the heading and the rows can be moved. */
-  reorder?: {
-    /** This group is the one being dragged. */
-    dragging: boolean;
-    /** The id of the row being dragged, if any. */
-    draggingRow: string | null;
-    onMoveGroup: (delta: number) => void;
-    onMoveRow: (id: string, delta: number) => void;
-  };
+  reorder?: GroupReorder;
 }) {
   const renameRequest = useGroups((s) => s.renameRequest);
   const clearRename = useGroups((s) => s.clearRename);
@@ -444,34 +472,8 @@ function GroupBlock({
   // The heading only claims mute when it is true of every session. Anything less
   // is the rows' own business, and they carry their own bell.
   const allMuted = group.sessions.every((s) => s.muted);
-
-  // GroupHeading calls this only from the heading button, never while its
-  // rename box is open, so the webview's own text menu (copy, paste) still
-  // appears in the box.
-  const openMenu = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    // Does not resolve until the menu closes — Windows runs a popup menu in its
-    // own message loop. The chosen item acts a moment LATER, on the next
-    // event-loop turn, so this resolving says nothing about what was picked; the
-    // heading catches up on the next `sessions-update`.
-    //
-    // The one failure worth showing is every session under this heading ending
-    // between the right-click and the menu being built. Nothing opens then, and
-    // without this the click would look like it did nothing at all.
-    void invoke("open_group_menu", {
-      groupKey: group.key,
-      label,
-      renamed: group.renamed,
-      sessionIds: group.sessions.map((s) => s.session_id),
-    }).catch((err: unknown) => {
-      useSessions
-        .getState()
-        .setFocusError(
-          typeof err === "string" ? err : "Couldn't open that group's menu.",
-        );
-    });
-  };
+  // `group.sessions` is already clustered, so this only splits it into entries.
+  const { entries } = clusterRows(group);
 
   const rowReorder = (id: string): RowReorder | undefined =>
     reorder && {
@@ -493,7 +495,7 @@ function GroupBlock({
         allMuted={allMuted}
         renameRequested={renameRequest === group.key}
         onRenameRequestTaken={clearRename}
-        onContextMenu={openMenu}
+        onContextMenu={(e) => openGroupMenu(e, group, group.sessions)}
         dragKey={reorder ? group.key : undefined}
         dragging={reorder?.dragging ?? false}
         onKeyDown={
@@ -516,12 +518,124 @@ function GroupBlock({
       />
       {!collapsed && (
         <div className="flex flex-col gap-1.5">
-          {group.sessions.map((s) => (
+          {entries.map((e) =>
+            e.kind === "row" ? (
+              <SessionRow
+                key={e.session.session_id}
+                session={e.session}
+                now={now}
+                relativeTo={group.path}
+                reorder={rowReorder(e.session.session_id)}
+              />
+            ) : (
+              <SubGroupBlock
+                key={e.sub.key}
+                sub={e.sub}
+                sessions={e.sessions}
+                repoPath={group.path}
+                now={now}
+                reorder={reorder}
+              />
+            ),
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** What a repo group's block needs to move its parts in manual order. */
+interface GroupReorder {
+  /** This group is the one being dragged. */
+  dragging: boolean;
+  /** The id of the row being dragged, if any. */
+  draggingRow: string | null;
+  /** The key of the sub-group being dragged, if any. */
+  draggingSub: string | null;
+  onMoveGroup: (delta: number) => void;
+  onMoveSub: (key: string, delta: number) => void;
+  onMoveRow: (id: string, delta: number) => void;
+}
+
+/** A sub-worktree group inside a repo group: a parent worktree's heading and
+ *  the sessions of that worktree and its sub-worktrees. It folds, renames and
+ *  opens the group menu the way a repo heading does, keyed by the parent
+ *  worktree's lowercased path. Its heading does not stick, and its rows are
+ *  indented behind a thin line so the nesting reads at a glance. */
+function SubGroupBlock({
+  sub,
+  sessions,
+  repoPath,
+  now,
+  reorder,
+}: {
+  sub: GroupHeader;
+  /** Members, in the order they show. */
+  sessions: Session[];
+  /** The repo group's path. Rows show their location relative to it. */
+  repoPath: string;
+  now: number;
+  reorder?: GroupReorder;
+}) {
+  const collapsed = useGroups((s) => s.collapsed[sub.key] === true);
+  const toggle = useGroups((s) => s.toggle);
+  const renameRequest = useGroups((s) => s.renameRequest);
+  const clearRename = useGroups((s) => s.clearRename);
+  const allMuted = sessions.every((s) => s.muted);
+
+  const rowReorder = (id: string): RowReorder | undefined =>
+    reorder && {
+      dragging: reorder.draggingRow === id,
+      groupLabel: sub.label,
+      onMove: (delta) => reorder.onMoveRow(id, delta),
+    };
+
+  return (
+    <div
+      data-reorder-sub-block={sub.key}
+      className={cn(
+        "flex flex-col gap-1.5",
+        reorder?.draggingSub === sub.key && "opacity-80",
+      )}
+    >
+      <GroupHeading
+        nested
+        group={sub}
+        count={sessions.length}
+        collapsed={collapsed}
+        onToggle={() => toggle(sub.key)}
+        allMuted={allMuted}
+        renameRequested={renameRequest === sub.key}
+        onRenameRequestTaken={clearRename}
+        onContextMenu={(e) => openGroupMenu(e, sub, sessions)}
+        dragKey={reorder ? sub.key : undefined}
+        dragging={reorder?.draggingSub === sub.key}
+        onKeyDown={
+          reorder
+            ? (e) => {
+                if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                  e.preventDefault();
+                  reorder.onMoveSub(sub.key, e.key === "ArrowUp" ? -1 : 1);
+                }
+              }
+            : undefined
+        }
+        title={`${sub.path}\nThis worktree and its sub-worktrees: ${
+          sessions.length
+        } session${sessions.length === 1 ? "" : "s"} — click to ${
+          collapsed ? "expand" : "collapse"
+        }, double-click to rename, right-click for group actions${
+          reorder ? ", drag to move the group (or Alt+↑/↓)" : ""
+        }`}
+      />
+      {!collapsed && (
+        <div className="ml-1.5 flex flex-col gap-1.5 border-l border-border pl-2">
+          {sessions.map((s) => (
             <SessionRow
               key={s.session_id}
               session={s}
               now={now}
-              relativeTo={group.path}
+              relativeTo={repoPath}
               reorder={rowReorder(s.session_id)}
             />
           ))}
@@ -529,4 +643,37 @@ function GroupBlock({
       )}
     </div>
   );
+}
+
+/** Open the native group menu for a heading, repo or sub-worktree, over
+ *  `sessions`. GroupHeading calls this only from the heading button, never
+ *  while its rename box is open, so the webview's own text menu (copy, paste)
+ *  still appears in the box. */
+function openGroupMenu(
+  e: React.MouseEvent,
+  heading: GroupHeader,
+  sessions: Session[],
+) {
+  e.preventDefault();
+  e.stopPropagation();
+  // Does not resolve until the menu closes — Windows runs a popup menu in its
+  // own message loop. The chosen item acts a moment LATER, on the next
+  // event-loop turn, so this resolving says nothing about what was picked; the
+  // heading catches up on the next `sessions-update`.
+  //
+  // The one failure worth showing is every session under this heading ending
+  // between the right-click and the menu being built. Nothing opens then, and
+  // without this the click would look like it did nothing at all.
+  void invoke("open_group_menu", {
+    groupKey: heading.key,
+    label: heading.label,
+    renamed: heading.renamed,
+    sessionIds: sessions.map((s) => s.session_id),
+  }).catch((err: unknown) => {
+    useSessions
+      .getState()
+      .setFocusError(
+        typeof err === "string" ? err : "Couldn't open that group's menu.",
+      );
+  });
 }

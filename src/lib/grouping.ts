@@ -9,6 +9,16 @@
 // above it forms a group of its own, so every session has a heading and the row
 // itself no longer has to spell out where it is.
 //
+// SUB-GROUPS. Inside a repo group, sub-worktrees nest under their parent
+// worktree. The backend names a worktree's parent (`Worktree.parent`, see
+// `crate::repo` for the naming rule), so `network-tests-chars` nests under
+// `network-tests`. A sub-group forms only when it would hold sessions from two
+// or more worktrees, counting the parent itself. A parent or child that is the
+// only one with a session stays a plain row, as does every session in the main
+// checkout. Sub-groups exist in the session list only; terminals stay flat.
+// A sub-group's rows always sit together, at the slot of its first member
+// (`clusterRows`), so it sits where its most urgent session would sit.
+//
 // ORDERING. Two rules, and they pull against each other, which is the whole
 // design problem here:
 //
@@ -132,10 +142,88 @@ function qualifyLabels(groups: GroupHeader[]) {
 
 /** One repo's worth of sessions, as the list renders it. */
 export interface SessionGroup extends GroupHeader {
-  /** Members, already in `compareSessions` order. */
+  /** Every member, sub-group members included, already in `compareSessions`
+   *  order. The list keeps this flat so that ranking, the hover freeze, the
+   *  manual order and dragging all work on one list of rows. */
   sessions: Session[];
   /** Best (lowest) member priority — the group's own rank before hysteresis. */
   rank: number;
+  /** The sub-worktree headings inside this repo group, by key. */
+  subs: Map<string, GroupHeader>;
+  /** The sub-group key of each session that sits in a sub-group, by session
+   *  id. A session missing here is a plain row of the repo group. */
+  subOf: Map<string, string>;
+}
+
+/** One thing a repo group shows below its heading: a plain row, or a
+ *  sub-group heading with its rows. */
+export type GroupEntry =
+  | { kind: "row"; session: Session }
+  | { kind: "sub"; sub: GroupHeader; sessions: Session[] };
+
+/** `group.sessions` with each sub-group's members pulled together at the slot
+ *  of its first member, and the same order split into entries for rendering.
+ *  Members keep their relative order. Pure: the caller decides whether to
+ *  store the clustered order back. */
+export function clusterRows(group: SessionGroup): {
+  sessions: Session[];
+  entries: GroupEntry[];
+} {
+  const entries: GroupEntry[] = [];
+  const open = new Map<string, Session[]>();
+  for (const s of group.sessions) {
+    const key = group.subOf.get(s.session_id);
+    const sub = key != null ? group.subs.get(key) : undefined;
+    if (key == null || !sub) {
+      entries.push({ kind: "row", session: s });
+      continue;
+    }
+    let members = open.get(key);
+    if (!members) {
+      members = [];
+      open.set(key, members);
+      entries.push({ kind: "sub", sub, sessions: members });
+    }
+    members.push(s);
+  }
+  const sessions = entries.flatMap((e) =>
+    e.kind === "row" ? [e.session] : e.sessions,
+  );
+  return { sessions, entries };
+}
+
+/** Find the sub-groups of one repo group and fill `subs` and `subOf`. A
+ *  session's nest key is its worktree's parent, or the worktree itself when it
+ *  has no parent. A nest key becomes a sub-group when sessions from two or more
+ *  distinct worktrees share it. */
+function findSubs(g: SessionGroup, names: Record<string, string>) {
+  const worktreesByNest = new Map<string, Set<string>>();
+  const nestPath = new Map<string, string>();
+  for (const s of g.sessions) {
+    if (!s.worktree) continue;
+    const path = s.worktree.parent ?? s.worktree.root;
+    const key = path.toLowerCase();
+    nestPath.set(key, path);
+    let trees = worktreesByNest.get(key);
+    if (!trees) {
+      trees = new Set();
+      worktreesByNest.set(key, trees);
+    }
+    trees.add(s.worktree.root.toLowerCase());
+  }
+  for (const [key, trees] of worktreesByNest) {
+    if (trees.size < 2) continue;
+    g.subs.set(key, makeHeader(nestPath.get(key)!, true, names));
+  }
+  for (const s of g.sessions) {
+    if (!s.worktree) continue;
+    const key = (s.worktree.parent ?? s.worktree.root).toLowerCase();
+    const sub = g.subs.get(key);
+    if (!sub) continue;
+    g.subOf.set(s.session_id, key);
+    if (s.activity === "waiting") sub.waiting += 1;
+  }
+  qualifyLabels([...g.subs.values()]);
 }
 
 /** Build the groups for one render. Members are sorted; the groups are not
@@ -158,6 +246,8 @@ export function buildGroups(
         ...makeHeader(path, s.repo_root != null, names),
         sessions: [],
         rank: PRIORITY.unknown,
+        subs: new Map(),
+        subOf: new Map(),
       };
       by.set(key, g);
     }
@@ -169,6 +259,7 @@ export function buildGroups(
     g.sessions.sort(compareSessions);
     g.waiting = g.sessions.filter((s) => s.activity === "waiting").length;
     g.rank = Math.min(...g.sessions.map((s) => PRIORITY[s.activity]));
+    findSubs(g, names);
   }
   qualifyLabels(groups);
   return groups;
