@@ -63,7 +63,9 @@ impl Activity {
     }
 
     /// The activity a hook event asserts, if any.
-    /// - `Notification` → blocked on the user (`Waiting`). The VS Code extension
+    /// - `Notification` → blocked on the user (`Waiting`). The ipc layer drops
+    ///   the idle nag (`idle_prompt`) before it gets here, because a finished
+    ///   turn doesn't need the user. The VS Code extension
     ///   owns its prompt UX and suppresses *this* hook, so VS Code sessions never
     ///   see it — but they DO fire the lifecycle/activity hooks below.
     /// - `UserPromptSubmit` / `PostToolUse` → a turn is in progress (`Busy`).

@@ -150,6 +150,9 @@ pub(crate) fn process_event_line<R: Runtime>(
             // `status`) get real activity. Needs a session_id to join on; an
             // event without one can't be fused, only logged above.
             if let Some(session_id) = event.session_id.clone() {
+                if is_idle_nag(&event) {
+                    return;
+                }
                 // A prompt can carry a pasted image and a tool call can return
                 // one. Either way the transcript is about to gain a record, so
                 // the media strip reads it now instead of on its next tick.
@@ -207,6 +210,22 @@ pub(crate) fn process_event_line<R: Runtime>(
     }
 }
 
+/// Whether `event` is Claude Code's idle nag: the `Notification` with type
+/// `idle_prompt` ("Claude is waiting for your input") that it sends about 60
+/// seconds after a turn ends. The nag is not forwarded to the watcher actor.
+/// If it were, it would assert `Waiting`, and the session would read "Needs you"
+/// until the next prompt, even after you had looked at it.
+///
+/// For CLI, dock and IDE sessions, a turn that ends with a `Stop` hook while you
+/// aren't looking is still flagged by the actor's done-latch, which clears once
+/// you attend the session. Two cases lose the flag the nag used to give: a turn
+/// that ends without `Stop` (one interrupted with Esc), and Desktop/SDK sessions,
+/// which have no latch. Neither needs the user, so both read Idle.
+fn is_idle_nag(event: &event_schema::HookEvent) -> bool {
+    event.event == "Notification"
+        && event.payload.get("notification_type").and_then(|v| v.as_str()) == Some("idle_prompt")
+}
+
 /// The human-readable text a hook carries, per event — what the user asked,
 /// what Claude needs or just said, the question being posed, or why a session
 /// ended. Field names verified against live captured payloads (2026-06-09).
@@ -216,11 +235,8 @@ fn signal_detail(event: &event_schema::HookEvent, tool_name: Option<&str>) -> Op
     let text = |key: &str| p.get(key).and_then(|v| v.as_str());
     match event.event.as_str() {
         "UserPromptSubmit" => text("prompt").and_then(|s| summarize(s, 160)),
-        // The generic idle nag ("Claude is waiting for your input") says nothing
-        // the Waiting badge doesn't — dropping it lets the row/toast fall back
-        // to the last reply, which actually identifies the session. Permission
-        // requests and other notification types pass through verbatim.
-        "Notification" if text("notification_type") == Some("idle_prompt") => None,
+        // Permission requests and the other notification types pass through
+        // verbatim. The idle nag never gets here (see `is_idle_nag`).
         "Notification" => text("message").and_then(|s| summarize(s, 160)),
         "Stop" => text("last_assistant_message").and_then(|s| summarize(s, 160)),
         // clear / prompt_input_exit / other — shown on the tombstone.
@@ -426,15 +442,6 @@ mod tests {
             signal_detail(&notif, None).as_deref(),
             Some("Claude needs your permission to use Bash")
         );
-        // The generic idle nag is dropped so the reply can show instead.
-        let idle = hook_event(
-            "Notification",
-            serde_json::json!({
-                "message": "Claude is waiting for your input",
-                "notification_type": "idle_prompt"
-            }),
-        );
-        assert_eq!(signal_detail(&idle, None), None);
         let stop = hook_event(
             "Stop",
             serde_json::json!({ "last_assistant_message": "Committed as f235c1d." }),
@@ -442,6 +449,23 @@ mod tests {
         assert_eq!(signal_detail(&stop, None).as_deref(), Some("Committed as f235c1d."));
         let end = hook_event("SessionEnd", serde_json::json!({ "reason": "clear" }));
         assert_eq!(signal_detail(&end, None).as_deref(), Some("clear"));
+    }
+
+    #[test]
+    fn is_idle_nag_matches_only_the_idle_prompt_notification() {
+        let notif = |kind: &str| {
+            hook_event(
+                "Notification",
+                serde_json::json!({ "message": "m", "notification_type": kind }),
+            )
+        };
+        assert!(is_idle_nag(&notif("idle_prompt")));
+        assert!(!is_idle_nag(&notif("permission_prompt")));
+        assert!(!is_idle_nag(&hook_event("Notification", serde_json::json!({ "message": "m" }))));
+        assert!(!is_idle_nag(&hook_event(
+            "Stop",
+            serde_json::json!({ "notification_type": "idle_prompt" })
+        )));
     }
 
     #[test]

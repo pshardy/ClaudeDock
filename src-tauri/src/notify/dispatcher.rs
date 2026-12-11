@@ -20,9 +20,10 @@ use tauri::{AppHandle, Manager, Runtime};
 /// entry means "toasted, still waiting"; it's removed when the session next goes
 /// Busy (`on_active`) — a new turn / the user responded — or when it ends
 /// (`on_gone`). This is what makes a toast fire once per turn rather than once
-/// per Waiting edge: the display can re-enter Waiting within one episode (you
-/// glance at it, clearing the done-latch to Idle, then Claude's ~60s idle-prompt
-/// `Notification` hook re-raises Waiting) without toasting again.
+/// per Waiting edge: the display can re-enter Waiting within one episode without
+/// toasting again. For example, you glance at a finished session, which clears
+/// the done-latch to Idle, and a permission `Notification` then raises Waiting
+/// before the next prompt.
 fn notified() -> &'static Mutex<HashSet<String>> {
     static NOTIFIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     NOTIFIED.get_or_init(|| Mutex::new(HashSet::new()))
@@ -105,9 +106,8 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
 
     // Gate 2: one toast per waiting episode. The entry persists from this toast
     // until the session next goes Busy (`on_active`), so a display that re-enters
-    // Waiting within the same turn — you glanced at it (clearing the done-latch
-    // to Idle) and Claude's ~60s idle-prompt `Notification` hook then re-raised
-    // Waiting — does not toast a second time.
+    // Waiting within the same episode does not toast a second time. See
+    // `notified` for an example.
     {
         let mut set = notified().lock().unwrap_or_else(|p| p.into_inner());
         if !set.insert(sid.clone()) {

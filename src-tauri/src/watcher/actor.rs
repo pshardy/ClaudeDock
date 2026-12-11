@@ -218,11 +218,11 @@ struct PendingHooks {
 /// your move") and raise the toast on that edge. Two independent reasons it can't
 /// be a pure map. A VS Code (`claude-vscode`) session writes no `status`, and the
 /// extension suppresses Claude's `Notification` hook, so a plain `Stop` is the
-/// only "done" signal it gives us. And for CLI/dock sessions the *only other*
-/// "done → notify" signal is Claude Code's idle-prompt `Notification`, which it
-/// holds for ~60s — so without this latch a finished CLI/dock turn wouldn't toast
-/// until a minute after you could already see it was done (the very lag this
-/// latch removes). The synthesized `Waiting` stays transient: a finished turn
+/// only "done" signal it gives us. And for CLI/dock sessions the only other
+/// "done" signal was Claude Code's idle-prompt `Notification`. It comes about 60
+/// seconds late and never clears when you look at the session, so the ipc layer
+/// drops it (see `ipc::is_idle_nag`), and this latch is the only prompt "done"
+/// signal. The synthesized `Waiting` stays transient: a finished turn
 /// you've already seen, or one already done when the app started, must read
 /// `Idle`. So we flag it only on the real Busy→Idle edge while the session isn't
 /// attended, and clear it the moment you attend it (focus its IDE window, or
@@ -270,7 +270,7 @@ fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
 /// Fold the background-task overlay onto a freshly-resolved display state. A turn
 /// that ended while a background task is still running isn't "done — your move",
 /// so it must neither toast nor latch: a plain finish (`Idle`) and the synthetic
-/// done-latch / idle-nag `Waiting` both become `Background`. The one `Waiting`
+/// done-latch `Waiting` both become `Background`. The one `Waiting`
 /// that survives is a *real* attention request — a question / permission / plan,
 /// which carries a `has_ask` (`waiting_message`): you genuinely are needed even
 /// mid-background-work, so it stays `Waiting` and notifies. Everything else
@@ -1640,7 +1640,7 @@ mod tests {
         assert_eq!(bg_overlay(Waiting, false, false), Waiting);
         assert_eq!(bg_overlay(Busy, false, false), Busy);
 
-        // Outstanding task: a plain finish and the synthetic/idle-nag Waiting
+        // Outstanding task: a plain finish and the synthetic done-latch Waiting
         // (no real ask) both fold into Background — no toast, no latch.
         assert_eq!(bg_overlay(Idle, true, false), Background);
         assert_eq!(bg_overlay(Waiting, true, false), Background);
