@@ -59,10 +59,12 @@ pub struct Inferencer {
     projects_dir: PathBuf,
     /// session_id -> resolved transcript path (stable for a session's life).
     paths: HashMap<String, PathBuf>,
-    /// session_id -> (mtime_ms, activity, bg_outstanding) from the last read, to
-    /// skip re-reads. `bg_outstanding` rides the same cache slot so the poll
-    /// loop's idle-session background check costs one stat on an unchanged file.
-    cache: HashMap<String, (i64, Activity, bool)>,
+    /// session_id -> (mtime_ms, activity, background scan) from the last read,
+    /// to skip re-reads. The background scan rides the same cache slot so the
+    /// poll loop's idle-session background check costs one stat on an unchanged
+    /// file. It is compared with the clock on every use, because a scheduled
+    /// wakeup can expire while the file stays unchanged.
+    cache: HashMap<String, (i64, Activity, BgScan)>,
     /// session_id -> when we last ran the full project-dir scan for it, to
     /// throttle re-scans of sessions the fast path can't resolve.
     last_scan: HashMap<String, Instant>,
@@ -121,13 +123,13 @@ impl Inferencer {
         // Unchanged since we last looked → reuse the cached classification.
         if let Some((cached_mtime, act, bg)) = self.cache.get(session_id) {
             if *cached_mtime == mtime {
-                return Some((act.clone(), *bg, mtime));
+                return Some((act.clone(), bg.outstanding(now_ms()), mtime));
             }
         }
         let (activity, bg) = read_tail(&path)?;
         self.cache
             .insert(session_id.to_string(), (mtime, activity.clone(), bg));
-        Some((activity, bg, mtime))
+        Some((activity, bg.outstanding(now_ms()), mtime))
     }
 
     /// Drop cached state for sessions no longer present, so the maps don't grow
@@ -266,42 +268,179 @@ fn read_tail_text(path: &Path) -> Option<String> {
 /// when the tail holds no decisive activity record (honestly Unknown — never a
 /// guess); the background bit is meaningless without an activity, so it rides
 /// the same `Option`.
-fn read_tail(path: &Path) -> Option<(Activity, bool)> {
+fn read_tail(path: &Path) -> Option<(Activity, BgScan)> {
     let text = read_tail_text(path)?;
     let lines: Vec<&str> = text.lines().collect();
-    let bg = scan_outstanding_bg(&lines);
+    let bg = scan_background(&lines);
     let activity = classify_activity(&lines)?;
     Some((activity, bg))
 }
 
-/// True iff the tail shows at least one background task that was launched but has
-/// not yet finished. A launch is a tool_result carrying `backgroundTaskId`; a
-/// finish is a `<task-notification>` for that id with a *terminal* status
-/// (`completed`/`failed`/`killed`). A `running` notification is interim output,
-/// NOT a finish, so it must not clear the task. Bounded by the tail window: a
-/// launch that scrolled out of view is simply not counted, which fails safe — we
-/// under-report (a stray toast at worst), never wrongly suppress a real "done".
-fn scan_outstanding_bg(lines: &[&str]) -> bool {
+/// The background work a transcript tail shows, as `scan_background` reads it.
+/// Tasks without a time limit are a plain flag. Monitors and the wakeup are kept
+/// as times, because they expire on their own without a transcript write, so
+/// the cached scan must be compared with the clock each time it is used (see
+/// `outstanding`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BgScan {
+    /// At least one background shell command or agent was launched and has not
+    /// finished. Monitors are counted in `monitor_until` instead.
+    tasks: bool,
+    /// The latest time limit among the Monitors still running, epoch ms, or
+    /// `None` when none is running. A Monitor's limit is its launch time plus
+    /// its `timeoutMs`.
+    monitor_until: Option<i64>,
+    /// When the session's last `ScheduleWakeup` will re-invoke it, epoch ms, or
+    /// `None` when no wakeup is set or the last one was cancelled.
+    wakeup_at: Option<i64>,
+}
+
+impl BgScan {
+    /// Whether Claude will be re-invoked without the user at `now_ms`: a task is
+    /// still running, a Monitor is within its time limit, or a scheduled wakeup
+    /// has not fired yet.
+    pub(crate) fn outstanding(&self, now_ms: i64) -> bool {
+        self.tasks
+            || self.monitor_until.is_some_and(|t| t > now_ms)
+            || self.wakeup_at.is_some_and(|t| t > now_ms)
+    }
+}
+
+/// Reads which background work the tail shows. A session whose turn ended with
+/// any of it is waiting on that work, not on the user. Claude Code records each
+/// kind differently:
+///
+/// | Kind | Launch (`toolUseResult`) | Finish |
+/// |---|---|---|
+/// | Background shell command | `backgroundTaskId` | notification with a final status |
+/// | Background agent | `status: "async_launched"` with `agentId` | notification with a final status |
+/// | Monitor | `taskId` with `timeoutMs`, `persistent: false` | notification with a final status, or a "Monitor expired" event |
+/// | MCP tool call moved to the background | `toolUseResult` is a list of text blocks; the first says "MCP tool … moved to the background as task <id>" | notification with a final status |
+/// | Any of these, stopped | | `TaskStop` result naming its `task_id` |
+/// | Scheduled wakeup | `scheduledFor` (epoch ms) | the time passes, or a later result has `stopped: true` |
+///
+/// A final status is `completed`, `failed`, `killed` or `stopped`. Claude Code
+/// writes `stopped` when a resumed session finds a task that the previous
+/// process left unfinished. A `running` notification or an ordinary Monitor
+/// event is interim output, so it does not end the task. A persistent Monitor
+/// lasts the whole session, so it never counts: it would hide every finished
+/// turn.
+///
+/// Limits:
+/// - A task stopped from the tasks UI leaves no record in the transcript. A
+///   Monitor still ends at its time limit, read from the launch record's
+///   `timestamp`. A shell command or agent stopped that way keeps the session
+///   in `Background` until its launch scrolls out of the tail.
+/// - The scan only sees the tail window, so a launch that scrolled out of it is
+///   not counted. That errs toward showing a turn as finished, which costs at
+///   most a stray toast.
+fn scan_background(lines: &[&str]) -> BgScan {
     use std::collections::HashSet;
-    let mut launched: HashSet<&str> = HashSet::new();
-    let mut finished: HashSet<&str> = HashSet::new();
+    let mut launched: HashSet<String> = HashSet::new();
+    let mut finished: HashSet<String> = HashSet::new();
+    // Monitor id to its time limit (epoch ms), `None` when the launch record has
+    // no readable timestamp. Such a Monitor counts like a task with no limit.
+    let mut monitors: HashMap<String, Option<i64>> = HashMap::new();
+    let mut wakeup_at: Option<i64> = None;
     for line in lines {
         if let Some(id) = between(line, "\"backgroundTaskId\":\"", "\"") {
-            launched.insert(id);
+            launched.insert(id.to_string());
         }
-        // Each notification record carries one task-id and one status.
+        // Each notification record carries one task-id and at most one status.
         if line.contains("task-notification") {
-            if let (Some(id), Some(status)) = (
-                between(line, "<task-id>", "</task-id>"),
-                between(line, "<status>", "</status>"),
-            ) {
-                if matches!(status, "completed" | "failed" | "killed") {
-                    finished.insert(id);
+            if let Some(id) = between(line, "<task-id>", "</task-id>") {
+                let status = between(line, "<status>", "</status>");
+                if matches!(status, Some("completed" | "failed" | "killed" | "stopped"))
+                    || line.contains("Monitor expired")
+                {
+                    finished.insert(id.to_string());
                 }
             }
         }
+        // A slow MCP tool call is moved to the background after a while. Its
+        // result names the task only in text, so the text is parsed. The JSON
+        // must be parsed first: the phrase alone could be quoted anywhere, for
+        // example in a message that discusses it.
+        if line.contains("\"toolUseResult\":[") && line.contains("moved to the background as task ") {
+            if let Some(id) = mcp_background_task(line) {
+                launched.insert(id);
+            }
+        }
+        // The other launch and stop records are told apart by their
+        // `toolUseResult` fields. Most lines carry none of these keys, so a
+        // substring check runs first and only the rest are parsed.
+        if line.contains("\"toolUseResult\"")
+            && (line.contains("\"async_launched\"")
+                || line.contains("\"timeoutMs\"")
+                || line.contains("\"task_id\"")
+                || line.contains("\"scheduledFor\""))
+        {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            let Some(r) = v.get("toolUseResult") else { continue };
+            let str_of = |k: &str| r.get(k).and_then(|x| x.as_str()).map(str::to_string);
+            if r.get("status").and_then(|s| s.as_str()) == Some("async_launched") {
+                if let Some(id) = str_of("agentId") {
+                    launched.insert(id);
+                }
+            } else if r.get("timeoutMs").is_some() {
+                let persistent = r.get("persistent").and_then(|p| p.as_bool()) == Some(true);
+                if let (Some(id), false) = (str_of("taskId"), persistent) {
+                    let started = v
+                        .get("timestamp")
+                        .and_then(|t| t.as_str())
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .map(|t| t.timestamp_millis());
+                    let timeout = r.get("timeoutMs").and_then(|t| t.as_i64());
+                    let until = started.zip(timeout).map(|(s, t)| s + t);
+                    monitors.insert(id, until);
+                }
+            } else if let Some(id) = str_of("task_id") {
+                finished.insert(id);
+            } else if let Some(at) = r.get("scheduledFor").and_then(|s| s.as_i64()) {
+                let stopped = r.get("stopped").and_then(|s| s.as_bool()) == Some(true);
+                wakeup_at = (!stopped && at > 0).then_some(at);
+            }
+        }
     }
-    launched.iter().any(|id| !finished.contains(id))
+    let running_monitors = monitors.iter().filter(|(id, _)| !finished.contains(*id));
+    let mut monitor_until: Option<i64> = None;
+    let mut unlimited_monitor = false;
+    for (_, until) in running_monitors {
+        match until {
+            Some(t) => monitor_until = Some(monitor_until.map_or(*t, |m| m.max(*t))),
+            None => unlimited_monitor = true,
+        }
+    }
+    BgScan {
+        tasks: unlimited_monitor || launched.iter().any(|id| !finished.contains(id)),
+        monitor_until,
+        wakeup_at,
+    }
+}
+
+/// The task id from a transcript line whose `toolUseResult` says an MCP tool
+/// call was moved to the background, or `None` for any other line. The first
+/// text block must start with "MCP tool ", so a tool result that merely quotes
+/// the phrase does not count.
+fn mcp_background_task(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let text = v.get("toolUseResult")?.as_array()?.first()?.get("text")?.as_str()?;
+    if !text.starts_with("MCP tool ") {
+        return None;
+    }
+    let rest = &text[text.find("moved to the background as task ")? + 32..];
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// The current time as epoch milliseconds, the unit `BgScan::outstanding` takes.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// The substring of `s` between the first `start` marker and the next `end`
@@ -322,7 +461,7 @@ fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
 /// finishing turn left a background task behind. `false` on any I/O error.
 pub(crate) fn outstanding_background(path: &Path) -> bool {
     match read_tail_text(path) {
-        Some(text) => scan_outstanding_bg(&text.lines().collect::<Vec<_>>()),
+        Some(text) => scan_background(&text.lines().collect::<Vec<_>>()).outstanding(now_ms()),
         None => false,
     }
 }
@@ -697,7 +836,7 @@ mod tests {
     /// is terminal. A `running` notification is interim output and must NOT clear
     /// the task; an unmatched launch stays outstanding.
     #[test]
-    fn scan_outstanding_bg_matches_launch_to_terminal_status() {
+    fn scan_background_matches_launch_to_terminal_status() {
         let launch = |id: &str| {
             format!(
                 r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","content":"Command running in background with ID: {id}."}}]}},"toolUseResult":{{"backgroundTaskId":"{id}"}}}}"#
@@ -712,18 +851,18 @@ mod tests {
         // Launched, no notification yet → outstanding.
         let lines = [launch("bru9t4nm2")];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        assert!(scan_outstanding_bg(&refs));
+        assert!(scan_background(&refs).tasks);
 
         // A `running` (interim) notification does not finish it.
         let lines = [launch("bru9t4nm2"), notify("bru9t4nm2", "running")];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        assert!(scan_outstanding_bg(&refs));
+        assert!(scan_background(&refs).tasks);
 
         // Each terminal status clears its task.
-        for status in ["completed", "failed", "killed"] {
+        for status in ["completed", "failed", "killed", "stopped"] {
             let lines = [launch("bru9t4nm2"), notify("bru9t4nm2", status)];
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-            assert!(!scan_outstanding_bg(&refs), "{status} should finish the task");
+            assert!(!scan_background(&refs).tasks, "{status} should finish the task");
         }
 
         // One of two launches still running → outstanding.
@@ -733,10 +872,76 @@ mod tests {
             notify("aaa", "completed"),
         ];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        assert!(scan_outstanding_bg(&refs));
+        assert!(scan_background(&refs).tasks);
 
         // No background tasks at all.
-        assert!(!scan_outstanding_bg(&["{\"type\":\"assistant\"}"]));
+        assert_eq!(scan_background(&["{\"type\":\"assistant\"}"]), BgScan::default());
+    }
+
+    /// Background agents, Monitors, `TaskStop` and scheduled wakeups, on the
+    /// record shapes Claude Code writes (copied from real transcripts, trimmed).
+    #[test]
+    fn scan_background_reads_agents_monitors_and_wakeups() {
+        let scan = |lines: &[&str]| scan_background(lines);
+        let agent = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Async agent launched"}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a2804651cdc0cdaca","description":"Review t11"}}"#;
+        let agent_done = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>a2804651cdc0cdaca</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n</task-notification>"}"#;
+        let monitor = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"armed"}]},"toolUseResult":{"taskId":"byfzus2f0","timeoutMs":1800000,"persistent":false}}"#;
+        let monitor_event = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>byfzus2f0</task-id>\n<summary>Monitor event: \"build\"</summary>\n<event>line 3</event>\n</task-notification>"}"#;
+        let monitor_expired = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>byfzus2f0</task-id>\n<summary>Monitor event: \"build\"</summary>\n<event>[Monitor expired after 30m with no events delivered.]</event>\n</task-notification>"}"#;
+        let persistent = r#"{"type":"user","message":{"role":"user","content":[]},"toolUseResult":{"taskId":"bpers0001","timeoutMs":0,"persistent":true}}"#;
+        let stop = r#"{"type":"user","message":{"role":"user","content":[]},"toolUseResult":{"message":"Successfully stopped task: byfzus2f0","task_id":"byfzus2f0","task_type":"monitor"}}"#;
+
+        let monitor_at = |ts: &str| {
+            format!(
+                r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":[]}},"toolUseResult":{{"taskId":"bmon00001","timeoutMs":60000,"persistent":false}}}}"#
+            )
+        };
+
+        // A background agent runs until its notification arrives.
+        assert!(scan(&[agent]).tasks);
+        assert!(!scan(&[agent, agent_done]).tasks);
+
+        // A Monitor ends on expiry or `TaskStop`, not on an ordinary event.
+        assert!(scan(&[monitor, monitor_event]).tasks);
+        assert!(!scan(&[monitor, monitor_expired]).tasks);
+        assert!(!scan(&[monitor, stop]).tasks);
+
+        // A Monitor with a timestamp ends at its time limit even with no record,
+        // as when it is stopped from the tasks UI.
+        let timed = monitor_at("2026-12-10T12:00:00.000Z");
+        let s = scan(&[&timed]);
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert!(!s.tasks);
+        assert_eq!(s.monitor_until, Some(start + 60_000));
+        assert!(s.outstanding(start + 59_999));
+        assert!(!s.outstanding(start + 60_000));
+
+        // A slow MCP call moved to the background runs until its notification.
+        let mcp = r#"{"type":"user","message":{"role":"user","content":[]},"toolUseResult":[{"type":"text","text":"MCP tool \"blender/execute_blender_code\" is still running after 120s. It was moved to the background as task kbtwdh2sp and keeps running."}]}"#;
+        let mcp_done = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>kbtwdh2sp</task-id>\n<status>completed</status>\n</task-notification>"}"#;
+        let quoted = r#"{"type":"user","message":{"role":"user","content":[]},"toolUseResult":[{"type":"text","text":"the log says it was moved to the background as task kbtwdh2sp"}]}"#;
+        assert!(scan(&[mcp]).tasks);
+        assert!(!scan(&[mcp, mcp_done]).tasks);
+        assert!(!scan(&[quoted]).tasks);
+
+        // A persistent Monitor never counts.
+        assert!(!scan(&[persistent]).tasks);
+
+        // The last wakeup result decides, and `stopped` cancels it.
+        let wake = |at: i64, stopped: bool| {
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[]}},"toolUseResult":{{"scheduledFor":{at},"clampedDelaySeconds":1800,"wasClamped":false{}}}}}"#,
+                if stopped { r#","stopped":true"# } else { "" }
+            )
+        };
+        let (set, cancel) = (wake(5_000, false), wake(0, true));
+        let s = scan(&[&set]);
+        assert_eq!(s.wakeup_at, Some(5_000));
+        assert!(s.outstanding(4_999));
+        assert!(!s.outstanding(5_000), "a wakeup whose time has passed has fired");
+        assert_eq!(scan(&[&set, &cancel]).wakeup_at, None);
     }
 
     /// End-to-end through `read_tail`: a finished turn (`end_turn` text) that left
@@ -754,11 +959,11 @@ mod tests {
         let finish = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>bz1</task-id>\n<status>completed</status>\n</task-notification>"}"#;
 
         std::fs::write(&path, format!("{launch}\n{done_turn}\n")).unwrap();
-        assert_eq!(read_tail(&path), Some((Activity::Idle, true)));
+        assert_eq!(read_tail(&path).map(|(a, b)| (a, b.tasks)), Some((Activity::Idle, true)));
 
         // Task finished: still an idle turn, but no longer outstanding.
         std::fs::write(&path, format!("{launch}\n{done_turn}\n{finish}\n")).unwrap();
-        assert_eq!(read_tail(&path), Some((Activity::Idle, false)));
+        assert_eq!(read_tail(&path).map(|(a, b)| (a, b.tasks)), Some((Activity::Idle, false)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

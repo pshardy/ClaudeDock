@@ -118,13 +118,20 @@ pub struct SessionSnapshot {
     pub custom_name: Option<String>,
     pub activity: Activity,
     pub status_raw: Option<String>,
-    /// Poll-derived: does this session have a background task still running
-    /// (launched, not yet completed/failed/killed per the transcript)? An internal
-    /// carrier from the poll thread to the actor — the actor folds it into the
-    /// displayed `activity` (`Idle` → `Background`), so the frontend reads it off
-    /// `activity` and never needs this field. `#[serde(skip)]` keeps it off the wire.
+    /// Poll-derived: does this session have background work still running, per
+    /// the transcript (see `jsonl_infer::scan_background`)? `None` when this poll
+    /// did not read the transcript, which happens whenever a CLI or dock
+    /// session's `status` is not "idle". The actor then keeps the value it
+    /// already has, usually the one the `Stop` hook set. After a turn ends with
+    /// background work, Claude Code often leaves `status` at a value other than
+    /// "idle" (seen: "busy", "shell", "waiting"), so treating "not read" as
+    /// "nothing running" would undo the hook's answer.
+    ///
+    /// An internal carrier from the poll thread to the actor: the actor folds it
+    /// into the displayed `activity` (`Idle` becomes `Background`), so the
+    /// frontend reads it off `activity`. `#[serde(skip)]` keeps it off the wire.
     #[serde(skip)]
-    pub bg_outstanding: bool,
+    pub bg_outstanding: Option<bool>,
     pub updated_at: Option<i64>,
     pub version: Option<String>,
     pub kind: Option<String>,
@@ -240,7 +247,7 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         status_raw: raw.status,
         // Filled in by the poll loop after this (needs the transcript); the bare
         // session file never carries it.
-        bg_outstanding: false,
+        bg_outstanding: None,
         updated_at: raw.updated_at,
         version: raw.version,
         kind: raw.kind,
@@ -416,7 +423,7 @@ pub fn start<R: Runtime>(
                     {
                         snap.activity = activity;
                         snap.updated_at = Some(ts);
-                        snap.bg_outstanding = bg;
+                        snap.bg_outstanding = Some(bg);
                     }
                 } else if snap.activity == Activity::Idle {
                     // Status-bearing session (CLI/dock) that just went idle: the
@@ -427,7 +434,7 @@ pub fn start<R: Runtime>(
                     if let Some((_, bg, _)) =
                         inferencer.analyze(&snap.session_id, &snap.cwd)
                     {
-                        snap.bg_outstanding = bg;
+                        snap.bg_outstanding = Some(bg);
                     }
                 }
                 // The conversation title, for every session (the activity reads
@@ -520,7 +527,7 @@ mod tests {
             custom_name: None,
             activity: Activity::Idle,
             status_raw: None,
-            bg_outstanding: false,
+            bg_outstanding: None,
             updated_at,
             version: None,
             kind: None,

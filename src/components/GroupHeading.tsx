@@ -1,5 +1,5 @@
 // The repo heading shared by the session list and the Terminals section: fold
-// arrow, repo or folder icon, label, member count, and the folded "N waiting"
+// arrow, repo or folder icon, label, member count, and the folded "N need you"
 // count. Double-clicking it opens an inline box that renames the heading.
 //
 // The name is stored in `@/store/groups` under the group key, which is the
@@ -179,7 +179,7 @@ export function GroupHeading({
           carries the count instead. Open, the rows say it already. */}
       {collapsed && group.waiting > 0 && (
         <span className="shrink-0 font-medium text-amber-300">
-          {group.waiting} waiting
+          {group.waiting} need{group.waiting === 1 ? "s" : ""} you
         </span>
       )}
       {/* A thin line fills the rest of the width, so the heading reads as a

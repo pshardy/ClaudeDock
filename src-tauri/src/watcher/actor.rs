@@ -153,6 +153,11 @@ struct Fused {
     /// next poll). `resolve_display` reads it to turn a turn-end into `Background`
     /// instead of `Idle`/`Waiting`, suppressing the "done — your move" toast.
     bg_outstanding: bool,
+    /// Whether the main loop's turn is still running, per its own hooks: set by
+    /// a main-loop `UserPromptSubmit`, `PreToolUse` or `PostToolUse`, cleared by
+    /// `Stop`. `signal_activity` reads it to tell a foreground subagent, which
+    /// runs inside the turn, from a background one that outlives it.
+    turn_open: bool,
     /// Hook-fed content (see the `SessionSnapshot` fields of the same names).
     /// Actor-owned like `ide`/`muted`: re-stamped onto each refreshed snapshot.
     current_task: Option<String>,
@@ -862,7 +867,11 @@ fn apply_poll<R: Runtime>(
                 f.snap = snap; // refresh all poll-derived fields
                 f.poll_activity = poll_activity;
                 f.poll_ts = poll_ts;
-                f.bg_outstanding = poll_bg;
+                // `None` means this poll didn't read the transcript, so keep
+                // the value the `Stop` hook or an earlier poll set.
+                if let Some(bg) = poll_bg {
+                    f.bg_outstanding = bg;
+                }
                 if pid_changed {
                     log_resolve(f);
                 }
@@ -912,7 +921,8 @@ fn apply_poll<R: Runtime>(
                     // there's no Busy→Idle edge here, so the latch stays clear.
                     raw_activity: Activity::Unknown,
                     awaiting_input: false,
-                    bg_outstanding: poll_bg,
+                    bg_outstanding: poll_bg.unwrap_or(false),
+                    turn_open: false,
                     current_task: None,
                     waiting_message: None,
                     last_reply: None,
@@ -927,9 +937,7 @@ fn apply_poll<R: Runtime>(
                 // alike, in arrival order (last activity-bearing one wins).
                 if let Some(p) = st.pending.remove(&id) {
                     for sig in p.signals {
-                        if let Some(act) =
-                            Activity::from_hook(&sig.event, sig.tool_name.as_deref())
-                        {
+                        if let Some(act) = signal_activity(&mut f.turn_open, &sig) {
                             f.hook_activity = Some(act);
                             f.hook_ts = Some(sig.ts);
                         }
@@ -1068,6 +1076,39 @@ fn apply_hook_content(
     changed
 }
 
+/// The activity a hook signal asserts for its session, if any, and the update
+/// to the session's `turn_open` flag. Main-loop events are mapped by
+/// `Activity::from_hook` and open or close the turn.
+///
+/// Tool events from inside a subagent depend on whether the main turn is open:
+/// - Open: the subagent is a foreground one, so its work asserts `Busy` as the
+///   main loop's would. This also moves the session out of `Waiting` once you
+///   answer a subagent's question.
+/// - Closed: the subagent is a background agent that outlived the turn. Its
+///   work asserts nothing, because `Busy` would hide the turn end and the row
+///   would read "Working" until the agent finished. The one exception is the
+///   `PostToolUse` of a blocking tool: you just answered its question, so it
+///   asserts `Idle`, which `bg_overlay` then shows as `Background`.
+///
+/// In both cases a subagent's blocking tool (a question) asserts `Waiting`.
+fn signal_activity(turn_open: &mut bool, sig: &HookSignal) -> Option<Activity> {
+    let activity = Activity::from_hook(&sig.event, sig.tool_name.as_deref());
+    if sig.agent_id.is_none() {
+        match sig.event.as_str() {
+            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => *turn_open = true,
+            "Stop" => *turn_open = false,
+            _ => {}
+        }
+        return activity;
+    }
+    if *turn_open || activity == Some(Activity::Waiting) {
+        return activity;
+    }
+    let answered = sig.event == "PostToolUse"
+        && sig.tool_name.as_deref().is_some_and(|t| crate::watcher::BLOCKING_TOOLS.contains(&t));
+    answered.then_some(Activity::Idle)
+}
+
 /// Apply one hook event. May flip activity immediately (no poll wait) and emit.
 fn apply_hook<R: Runtime>(
     app: &AppHandle<R>,
@@ -1104,8 +1145,12 @@ fn apply_hook<R: Runtime>(
     }
 
     // SessionStart asserts no activity and carries no content — nothing to fuse.
-    let activity = Activity::from_hook(&sig.event, sig.tool_name.as_deref());
-    if activity.is_none() && sig.detail.is_none() && sig.agent_id.is_none() {
+    // Only `SessionStart` (and unknown events) carry none of these. The
+    // activity itself is decided below, because it depends on the session.
+    if Activity::from_hook(&sig.event, sig.tool_name.as_deref()).is_none()
+        && sig.detail.is_none()
+        && sig.agent_id.is_none()
+    {
         return;
     }
 
@@ -1118,6 +1163,7 @@ fn apply_hook<R: Runtime>(
             if let Some(bg) = sig.bg_outstanding {
                 f.bg_outstanding = bg;
             }
+            let activity = signal_activity(&mut f.turn_open, &sig);
             let mut changed =
                 apply_hook_content(f, &sig.event, sig.detail, sig.agent_id, sig.ts);
             let before = f.snap.activity.clone();
@@ -1946,6 +1992,48 @@ mod tests {
         assert_eq!(Activity::from_hook("Whatever", None), None);
     }
 
+    /// Subagent tool events follow the main turn: inside it they count as
+    /// work, after `Stop` they assert nothing, and a question from a subagent
+    /// always asks the user.
+    #[test]
+    fn signal_activity_follows_the_main_turn_for_subagents() {
+        use Activity::*;
+        let sig = |event: &str, tool: Option<&str>, agent: Option<&str>| HookSignal {
+            session_id: "s".into(),
+            event: event.into(),
+            ts: 1,
+            tool_name: tool.map(Into::into),
+            detail: None,
+            agent_id: agent.map(Into::into),
+            bg_outstanding: None,
+        };
+        let mut open = false;
+        // The main loop opens the turn; a foreground subagent's work is Busy.
+        assert_eq!(signal_activity(&mut open, &sig("UserPromptSubmit", None, None)), Some(Busy));
+        assert!(open);
+        assert_eq!(signal_activity(&mut open, &sig("PreToolUse", Some("Bash"), Some("a1"))), Some(Busy));
+        // Answering a foreground subagent's question resumes work.
+        assert_eq!(
+            signal_activity(&mut open, &sig("PostToolUse", Some("AskUserQuestion"), Some("a1"))),
+            Some(Busy)
+        );
+        // After Stop, a background agent's work asserts nothing...
+        assert_eq!(signal_activity(&mut open, &sig("Stop", None, None)), Some(Idle));
+        assert!(!open);
+        assert_eq!(signal_activity(&mut open, &sig("PreToolUse", Some("Bash"), Some("a1"))), None);
+        assert_eq!(signal_activity(&mut open, &sig("PostToolUse", Some("Bash"), Some("a1"))), None);
+        // ...but its question asks the user, and the answer ends the wait.
+        assert_eq!(
+            signal_activity(&mut open, &sig("PreToolUse", Some("AskUserQuestion"), Some("a1"))),
+            Some(Waiting)
+        );
+        assert_eq!(
+            signal_activity(&mut open, &sig("PostToolUse", Some("AskUserQuestion"), Some("a1"))),
+            Some(Idle)
+        );
+        assert!(!open, "subagent events never open the main turn");
+    }
+
     // apply_hook_content: the per-session content rules.
     fn test_fused() -> Fused {
         Fused {
@@ -1963,7 +2051,7 @@ mod tests {
                 custom_name: None,
                 activity: Activity::Unknown,
                 status_raw: None,
-                bg_outstanding: false,
+                bg_outstanding: None,
                 updated_at: None,
                 version: None,
                 kind: None,
@@ -1993,6 +2081,7 @@ mod tests {
             raw_activity: Activity::Unknown,
             awaiting_input: false,
             bg_outstanding: false,
+            turn_open: false,
             current_task: None,
             waiting_message: None,
             last_reply: None,

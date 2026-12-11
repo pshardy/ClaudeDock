@@ -33,7 +33,7 @@ import type { Activity, Session, TermInfo } from "@/types";
 
 /** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
 const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
-  waiting: { dot: "bg-amber-400", pulse: true, label: "waiting for you" },
+  waiting: { dot: "bg-amber-400", pulse: true, label: "needs you" },
   busy: { dot: "bg-emerald-400", pulse: true, label: "working" },
   background: { dot: "bg-sky-400", pulse: true, label: "running a background task" },
   idle: { dot: "bg-slate-400", pulse: false, label: "idle" },
