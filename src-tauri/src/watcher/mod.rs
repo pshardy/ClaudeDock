@@ -29,10 +29,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 pub enum Activity {
     Busy,
     Idle,
-    /// Blocked on the user (a Notification hook fired). This is the signal the
-    /// notification dispatcher (Phase 2) keys off — and the only activity that
-    /// IDE-hosted sessions, which never write `status`, can reach.
+    /// Blocked on the user: a question, a plan to approve, or a permission
+    /// prompt (a `Notification` hook). The panel reads it as "Needs you", and
+    /// it is the only state the tray badge counts.
     Waiting,
+    /// The turn finished while you weren't looking, and you haven't looked at
+    /// the session since. It needs nothing from you, so the panel reads it as a
+    /// brighter "Idle". The actor's done-latch sets it (see `update_latch`), and
+    /// it becomes `Idle` once you attend the session or `Busy` when new work
+    /// starts. Entering it raises the same "finished" toast as `Waiting`.
+    Unseen,
     /// The turn ended (would otherwise be `Idle`) but a background task the agent
     /// launched is still running — Claude will be re-invoked when it finishes, so
     /// this is "still working, but you can type", NOT "done, your move". Never

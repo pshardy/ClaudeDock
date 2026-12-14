@@ -45,12 +45,16 @@ import type { Activity, Session, TermInfo } from "@/types";
 /** Sort weight per activity: what needs you first, what is done last. */
 export const PRIORITY: Record<Activity, number> = {
   waiting: 0,
-  busy: 1,
+  // A turn that finished while you weren't looking. It needs nothing from you,
+  // so it sorts below a session that does, but above work still running, so a
+  // repo with news still rises until you look at it.
+  unseen: 1,
+  busy: 2,
   // Still doing work (a background task), just not blocking on you — sorts below
   // active work but above idle/done.
-  background: 2,
-  idle: 3,
-  unknown: 4,
+  background: 3,
+  idle: 4,
+  unknown: 5,
 };
 
 /** How long a group holds its old slot after its rank gets worse. Long enough

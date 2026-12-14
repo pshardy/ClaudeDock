@@ -12,16 +12,27 @@ interface BadgeStyle {
   text: string;
   /** Animate the dot for states that are actively changing / need attention. */
   pulse: boolean;
+  /** Tooltip, for a state whose look needs explaining. */
+  hint?: string;
 }
 
 const STYLES: Record<Activity, BadgeStyle> = {
-  // Blocked on the user: a question, a permission prompt, a plan to approve, or
-  // a finished turn. Work that runs on its own shows as "background" instead.
+  // Blocked on the user: a question, a permission prompt or a plan to approve.
+  // Work that runs on its own shows as "background" instead.
   waiting: { label: "Needs you", dot: "bg-amber-400", text: "text-amber-300", pulse: true },
   busy: { label: "Working", dot: "bg-emerald-400", text: "text-emerald-300", pulse: true },
   // A background task is still running — sky-blue, gently pulsing: live (not done)
   // but typeable. Distinct from Working (green) and Idle (grey).
   background: { label: "Background", dot: "bg-sky-400", text: "text-sky-300", pulse: true },
+  // A turn that finished while you weren't looking: Idle, drawn brighter until
+  // you look at the session. It needs nothing from you, so it doesn't pulse.
+  unseen: {
+    label: "Idle",
+    dot: "bg-foreground",
+    text: "text-foreground",
+    pulse: false,
+    hint: "Finished while you were away. It dims once you look at the session.",
+  },
   idle: { label: "Idle", dot: "bg-slate-400", text: "text-muted-foreground", pulse: false },
   unknown: { label: "Unknown", dot: "bg-slate-600", text: "text-muted-foreground", pulse: false },
 };
@@ -38,7 +49,7 @@ export function StatusBadge({
 }) {
   const s = STYLES[activity];
   return (
-    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap" title={s.hint}>
       <span className="relative flex h-2 w-2">
         {s.pulse && (
           <span

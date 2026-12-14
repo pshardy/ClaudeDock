@@ -342,7 +342,7 @@ export default function SettingsApp() {
         <Section title="Notifications">
           <Row
             title="Enable notifications"
-            description="Native toast when a session needs your input. Per-session mute still applies."
+            description="Native toast when a session needs your input, or finishes while you're away. Per-session mute still applies."
           >
             <Toggle
               label="Enable notifications"

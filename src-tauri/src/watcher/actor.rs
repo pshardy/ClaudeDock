@@ -138,20 +138,20 @@ struct Fused {
     /// User name override (right-click → Rename). Actor-owned and stamped like
     /// `muted`; wins over the poll-derived `ai_title`/`name` in the display.
     custom_name: Option<String>,
-    /// Last *raw* fused activity (Busy/Idle/Unknown, pre-latch). Kept so we can
-    /// detect the Busy→Idle "turn just finished" edge that arms the VS Code
-    /// "awaiting your input" latch below.
+    /// Last *raw* fused activity (Busy/Idle/Waiting/Unknown, before the latch).
+    /// Kept so we can detect the Busy→Idle "turn just finished" edge that arms
+    /// the latch below, and the Waiting→other edge that clears it.
     raw_activity: Activity,
     /// The "awaiting your input" latch for IDE-hosted, status-less (VS Code)
     /// sessions. Set when a turn finishes while you're not looking at the IDE
-    /// window; surfaces as `Waiting` (and fires the toast). Cleared when you
+    /// window; surfaces as `Unseen` (and fires the toast). Cleared when you
     /// acknowledge — the IDE window becomes foreground (incl. clicking the row to
     /// focus it) — or when new work starts. Always false for other session kinds.
     awaiting_input: bool,
     /// Background task still running for this session? Fed by the poll snapshot
     /// every cycle and refreshed at the `Stop` hook (closing the gap before the
     /// next poll). `resolve_display` reads it to turn a turn-end into `Background`
-    /// instead of `Idle`/`Waiting`, suppressing the "done — your move" toast.
+    /// instead of `Idle`/`Unseen`, suppressing the "done — your move" toast.
     bg_outstanding: bool,
     /// Whether the main loop's turn is still running, per its own hooks: set by
     /// a main-loop `UserPromptSubmit`, `PreToolUse` or `PostToolUse`, cleared by
@@ -214,21 +214,24 @@ struct PendingHooks {
 /// input" latch. Mutates `f.raw_activity` and `f.awaiting_input`.
 ///
 /// Why a latch instead of a pure map: when a turn finishes (`Stop` → Idle) while
-/// you're not looking, we want to surface a *transient* `Waiting` ("finished,
-/// your move") and raise the toast on that edge. Two independent reasons it can't
+/// you're not looking, we want to surface a *transient* `Unseen` ("finished,
+/// you haven't looked yet") and raise the toast on that edge. Two independent reasons it can't
 /// be a pure map. A VS Code (`claude-vscode`) session writes no `status`, and the
 /// extension suppresses Claude's `Notification` hook, so a plain `Stop` is the
 /// only "done" signal it gives us. And for CLI/dock sessions the only other
 /// "done" signal was Claude Code's idle-prompt `Notification`. It comes about 60
 /// seconds late and never clears when you look at the session, so the ipc layer
 /// drops it (see `ipc::is_idle_nag`), and this latch is the only prompt "done"
-/// signal. The synthesized `Waiting` stays transient: a finished turn
+/// signal. The synthesized `Unseen` stays transient: a finished turn
 /// you've already seen, or one already done when the app started, must read
 /// `Idle`. So we flag it only on the real Busy→Idle edge while the session isn't
 /// attended, and clear it the moment you attend it (focus its IDE window, or
-/// select its dock terminal in the shown viewport) or new work starts. (An
-/// explicit question — AskUserQuestion/ExitPlanMode — is a *real* `Waiting` via
-/// the `PreToolUse` hook or inference, not this latch.)
+/// select its dock terminal in the shown viewport) or new work starts.
+///
+/// A finished turn needs nothing from you, so the latch shows `Unseen`, not
+/// `Waiting`. `Waiting` ("Needs you") is kept for an explicit question
+/// (AskUserQuestion/ExitPlanMode, via the `PreToolUse` hook or inference) and a
+/// permission `Notification`. Those come from the raw activity, not this latch.
 fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
     let raw = fuse(f);
     let prev_raw = std::mem::replace(&mut f.raw_activity, raw.clone());
@@ -269,15 +272,18 @@ fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
 
 /// Fold the background-task overlay onto a freshly-resolved display state. A turn
 /// that ended while a background task is still running isn't "done — your move",
-/// so it must neither toast nor latch: a plain finish (`Idle`) and the synthetic
-/// done-latch `Waiting` both become `Background`. The one `Waiting`
-/// that survives is a *real* attention request — a question / permission / plan,
-/// which carries a `has_ask` (`waiting_message`): you genuinely are needed even
-/// mid-background-work, so it stays `Waiting` and notifies. Everything else
-/// (`Busy`, `Unknown`, no outstanding task) passes through untouched.
+/// so it must neither toast nor latch: a plain finish (`Idle`), the done-latch
+/// `Unseen`, and a `Waiting` with no message all become `Background`. The one
+/// `Waiting` that survives is a *real* attention request — a question /
+/// permission / plan, which carries a `has_ask` (`waiting_message`): you
+/// genuinely are needed even mid-background-work, so it stays `Waiting` and
+/// notifies. Everything else (`Busy`, `Unknown`, no outstanding task) passes
+/// through untouched.
 fn bg_overlay(display: Activity, bg_outstanding: bool, has_ask: bool) -> Activity {
     if bg_outstanding
-        && (display == Activity::Idle || (display == Activity::Waiting && !has_ask))
+        && (display == Activity::Idle
+            || display == Activity::Unseen
+            || (display == Activity::Waiting && !has_ask))
     {
         Activity::Background
     } else {
@@ -330,14 +336,21 @@ fn update_latch(
         // Turn just finished *per the Stop hook* (the reliable turn-end signal):
         // flag for attention unless you're already looking.
         !attended
+    } else if *prev_raw == Activity::Waiting && *raw != Activity::Waiting {
+        // You just answered a question, which means you looked at the session.
+        // Without this, a bare CLI session (never "attended") would go back to
+        // Unseen right after you answered a background subagent's question.
+        false
     } else if latch && attended {
         // Still flagged, but you've now attended the session — acknowledged.
         false
     } else {
         latch
     };
-    let display = if new_latch {
-        Activity::Waiting
+    // A real ask outranks the latch: a question raised after an unseen finish
+    // (a background subagent's, say) must still read "Needs you".
+    let display = if new_latch && *raw != Activity::Waiting {
+        Activity::Unseen
     } else {
         raw.clone()
     };
@@ -916,7 +929,7 @@ fn apply_poll<R: Runtime>(
                     dock_terminal_id,
                     muted: false,
                     custom_name: None,
-                    // A session discovered already-finished must NOT flag Waiting
+                    // A session discovered already-finished must NOT flag Unseen
                     // (the "old loaded session" case): starting from Unknown means
                     // there's no Busy→Idle edge here, so the latch stays clear.
                     raw_activity: Activity::Unknown,
@@ -970,7 +983,7 @@ fn apply_poll<R: Runtime>(
                 log_started(&f);
                 log_resolve(&f);
                 // A session discovered already Waiting (an adopted pending hook)
-                // is a fresh edge into Waiting from nothing.
+                // is a fresh edge into Waiting from nothing, so it toasts.
                 maybe_notify(app, &Activity::Unknown, &f.snap.activity.clone(), &f.snap);
                 st.sessions.insert(id, f);
             }
@@ -1378,18 +1391,22 @@ fn apply_dismiss_ended<R: Runtime>(
     }
 }
 
-/// Fire a notification when a session *enters* the Waiting state (the edge, not
-/// the level), and close its notify episode when it resumes work. Centralized so
-/// every transition site shares one rule. Entering Busy resets the per-episode
-/// toast dedupe so the *next* turn-end toasts again — without it, the dispatcher
-/// would only ever toast a session once for its whole lifetime.
+/// Fire a notification when a session *enters* `Waiting` or `Unseen` from any
+/// other state (the edge, not the level), and close its notify episode when it
+/// resumes work. Both states toast: `Waiting` because you are needed, `Unseen`
+/// because a turn finished while you weren't looking. A move between the two is
+/// not a new edge. Centralized so every transition site shares one rule.
+/// Entering Busy resets the per-episode toast dedupe so the *next* turn-end
+/// toasts again — without it, the dispatcher would only ever toast a session
+/// once for its whole lifetime.
 fn maybe_notify<R: Runtime>(
     app: &AppHandle<R>,
     before: &Activity,
     after: &Activity,
     snap: &SessionSnapshot,
 ) {
-    if *after == Activity::Waiting && *before != Activity::Waiting {
+    let toasts = |a: &Activity| matches!(a, Activity::Waiting | Activity::Unseen);
+    if toasts(after) && !toasts(before) {
         crate::notify::dispatcher::on_waiting(app, snap);
     } else if *after == Activity::Busy {
         crate::notify::dispatcher::on_active(&snap.session_id);
@@ -1407,8 +1424,10 @@ fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionR
     let _ = app.emit("sessions-update", &list);
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
 
-    // Tray attention: a badge while anything waits (insight with the panel
-    // closed). Only touch the tray when the count actually changes. Hidden
+    // Tray attention: a badge while any session needs you (`Waiting`), for
+    // insight with the panel closed. A finished turn you haven't seen
+    // (`Unseen`) needs nothing from you, so it toasts but doesn't badge. Only
+    // touch the tray when the count actually changes. Hidden
     // SDK/agent sessions are excluded so the badge matches what the panel shows.
     let hide_sdk = crate::settings::read(app).hide_sdk_sessions;
     let waiting = st
@@ -1586,9 +1605,9 @@ mod tests {
     #[test]
     fn latch_arms_on_finish_edge_when_not_attended() {
         use Activity::*;
-        // Busy→Idle via the Stop hook while you're NOT looking → Waiting (toast
+        // Busy→Idle via the Stop hook while you're NOT looking → Unseen (toast
         // edge). Same for any latching host: VS Code, CLI, dock.
-        assert_eq!(update_latch(&Busy, &Idle, true, false, true, false), (true, Waiting));
+        assert_eq!(update_latch(&Busy, &Idle, true, false, true, false), (true, Unseen));
     }
 
     #[test]
@@ -1618,10 +1637,28 @@ mod tests {
     #[test]
     fn latch_clears_when_you_look_at_the_window() {
         use Activity::*;
-        // Latched Waiting, still idle, but now the IDE is foreground → acknowledged.
+        // Latched Unseen, still idle, but now the IDE is foreground → acknowledged.
         assert_eq!(update_latch(&Idle, &Idle, true, true, false, true), (false, Idle));
         // Until then it persists across idle cycles.
-        assert_eq!(update_latch(&Idle, &Idle, true, false, false, true), (true, Waiting));
+        assert_eq!(update_latch(&Idle, &Idle, true, false, false, true), (true, Unseen));
+    }
+
+    #[test]
+    fn latch_never_hides_a_real_ask() {
+        use Activity::*;
+        // A question raised while the latch is set (a background subagent asks
+        // after an unseen finish) reads Waiting, not Unseen.
+        assert_eq!(update_latch(&Idle, &Waiting, true, false, false, true), (true, Waiting));
+        // Attending it clears the latch but the question still needs you.
+        assert_eq!(update_latch(&Waiting, &Waiting, true, true, false, true), (false, Waiting));
+    }
+
+    #[test]
+    fn answering_a_question_clears_the_latch() {
+        use Activity::*;
+        // Unseen, then a question (latch still set), then you answer it while
+        // the turn is closed: the session reads Idle, not Unseen again.
+        assert_eq!(update_latch(&Waiting, &Idle, true, false, false, true), (false, Idle));
     }
 
     #[test]
@@ -1638,11 +1675,13 @@ mod tests {
         // No outstanding task → everything passes through untouched.
         assert_eq!(bg_overlay(Idle, false, false), Idle);
         assert_eq!(bg_overlay(Waiting, false, false), Waiting);
+        assert_eq!(bg_overlay(Unseen, false, false), Unseen);
         assert_eq!(bg_overlay(Busy, false, false), Busy);
 
-        // Outstanding task: a plain finish and the synthetic done-latch Waiting
-        // (no real ask) both fold into Background — no toast, no latch.
+        // Outstanding task: a plain finish, the done-latch Unseen, and a Waiting
+        // with no real ask all fold into Background — no toast, no latch.
         assert_eq!(bg_overlay(Idle, true, false), Background);
+        assert_eq!(bg_overlay(Unseen, true, false), Background);
         assert_eq!(bg_overlay(Waiting, true, false), Background);
 
         // A *real* attention request (carries a waiting_message) stays Waiting

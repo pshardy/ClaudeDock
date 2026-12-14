@@ -1,39 +1,61 @@
-// Decide whether a "waiting" transition should raise a native toast, and raise
-// it. Before the per-session gates, two global ones: notifications disabled in
+// Decide whether a session entering `Waiting` (it needs you) or `Unseen` (its
+// turn finished while you were away) should raise a native toast, and raise it. Before the per-session gates, two global ones: notifications disabled in
 // Settings, and this PC hosting a Steam Remote Play stream (a toast would show
 // up on the streaming client's screen). Then three suppression gates, all logged:
 //   0. muted      — the user muted notifications for this session.
 //   1. foreground — the hosting IDE window is already the active window, or
 //                   (dock-hosted) its terminal is selected in the foregrounded
 //                   viewport. Either way the user is already looking at it.
-//   2. episode    — we already toasted this session's current waiting episode
-//                   (one toast per turn; resets only when it next goes Busy).
+//   2. episode    — we already toasted this session's current episode (one
+//                   toast per turn; resets only when it next goes Busy). A
+//                   "needs you" toast may still follow a "finished" one.
 
 use crate::logging;
-use crate::watcher::{short_cwd, SessionSnapshot};
+use crate::watcher::{short_cwd, Activity, SessionSnapshot};
 use crate::win;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager, Runtime};
 
-/// Sessions we've already toasted for in their *current* waiting episode. An
-/// entry means "toasted, still waiting"; it's removed when the session next goes
+/// Sessions we've already toasted for in their *current* episode, mapped to
+/// whether that episode has had a "needs you" toast (`true`) or only a
+/// "finished" one (`false`). An entry is removed when the session next goes
 /// Busy (`on_active`) — a new turn / the user responded — or when it ends
 /// (`on_gone`). This is what makes a toast fire once per turn rather than once
-/// per Waiting edge: the display can re-enter Waiting within one episode without
-/// toasting again. For example, you glance at a finished session, which clears
-/// the done-latch to Idle, and a permission `Notification` then raises Waiting
-/// before the next prompt.
-fn notified() -> &'static Mutex<HashSet<String>> {
-    static NOTIFIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    NOTIFIED.get_or_init(|| Mutex::new(HashSet::new()))
+/// per edge: the display can re-enter `Waiting` within one episode without
+/// toasting again. See `claim_episode` for the one exception.
+fn notified() -> &'static Mutex<HashMap<String, bool>> {
+    static NOTIFIED: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    NOTIFIED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a toast may fire for `sid` in its current episode, recording it if
+/// so. `needs_you` is true for a `Waiting` toast and false for an `Unseen`
+/// ("finished") one. The first toast of an episode always fires. After that,
+/// only a "needs you" toast that follows a "finished" one fires. That case is a
+/// session that finished while you were away, which you glanced at (so it went
+/// `Unseen` to `Idle`), and which then asked a question or a permission before
+/// the next prompt. The "finished" toast didn't say it needs you, so this one
+/// must.
+fn claim_episode(map: &mut HashMap<String, bool>, sid: &str, needs_you: bool) -> bool {
+    match map.get_mut(sid) {
+        None => {
+            map.insert(sid.to_string(), needs_you);
+            true
+        }
+        Some(had_needs_you) if needs_you && !*had_needs_you => {
+            *had_needs_you = true;
+            true
+        }
+        Some(_) => false,
+    }
 }
 
 /// A session resumed work (entered Busy) — the user responded or a new turn
 /// began. End its waiting episode so the next turn-end toasts again.
 pub fn on_active(session_id: &str) {
-    let mut set = notified().lock().unwrap_or_else(|p| p.into_inner());
-    if set.remove(session_id) {
+    let mut map = notified().lock().unwrap_or_else(|p| p.into_inner());
+    if map.remove(session_id).is_some() {
         logging::log(&format!("notify episode reset session={session_id} (busy)"));
     }
 }
@@ -47,7 +69,9 @@ pub fn on_gone(session_id: &str) {
         .remove(session_id);
 }
 
-/// A session just entered the Waiting state. Fire a toast unless suppressed.
+/// A session just entered `Waiting` (it needs you) or `Unseen` (its turn
+/// finished while you weren't looking), and `snap.activity` holds the new
+/// state. Fire a toast unless suppressed.
 pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     let sid = &snap.session_id;
 
@@ -104,13 +128,13 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         }
     }
 
-    // Gate 2: one toast per waiting episode. The entry persists from this toast
-    // until the session next goes Busy (`on_active`), so a display that re-enters
-    // Waiting within the same episode does not toast a second time. See
-    // `notified` for an example.
+    // Gate 2: one toast per episode, except that a "needs you" toast may follow
+    // a "finished" one. The entry persists from this toast until the session
+    // next goes Busy (`on_active`). See `claim_episode`.
+    let needs_you = snap.activity != Activity::Unseen;
     {
-        let mut set = notified().lock().unwrap_or_else(|p| p.into_inner());
-        if !set.insert(sid.clone()) {
+        let mut map = notified().lock().unwrap_or_else(|p| p.into_inner());
+        if !claim_episode(&mut map, sid, needs_you) {
             logging::log(&format!(
                 "SUPPRESS notify session={sid} reason=already-toasted-this-episode"
             ));
@@ -138,7 +162,11 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     .find(|n| !n.is_empty())
     .map(str::to_string)
     .unwrap_or_else(|| short_cwd(&snap.cwd));
-    let title = format!("Claude needs input — {location}");
+    let title = if needs_you {
+        format!("Claude needs input — {location}")
+    } else {
+        format!("Claude finished — {location}")
+    };
     // Say WHAT it needs, not just that it's waiting: the hook's message (or the
     // last reply for the "finished, awaiting you" latch), plus the task line so
     // same-folder sessions are tellable apart from the toast alone.
@@ -155,5 +183,28 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     match super::toast(app, sid, &title, &body) {
         Ok(()) => logging::log(&format!("NOTIFY session={sid} host={host} ({location})")),
         Err(e) => logging::log(&format!("NOTIFY failed session={sid}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_episode;
+    use std::collections::HashMap;
+
+    #[test]
+    fn one_toast_per_episode_except_needs_you_after_finished() {
+        let mut map = HashMap::new();
+        // A finished turn toasts once; a repeat finish in the episode doesn't.
+        assert!(claim_episode(&mut map, "a", false));
+        assert!(!claim_episode(&mut map, "a", false));
+        // A question after that "finished" toast still toasts, once.
+        assert!(claim_episode(&mut map, "a", true));
+        assert!(!claim_episode(&mut map, "a", true));
+        assert!(!claim_episode(&mut map, "a", false));
+
+        // An episode that opened with "needs you" never toasts again.
+        assert!(claim_episode(&mut map, "b", true));
+        assert!(!claim_episode(&mut map, "b", true));
+        assert!(!claim_episode(&mut map, "b", false));
     }
 }

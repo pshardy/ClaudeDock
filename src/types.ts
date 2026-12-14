@@ -8,7 +8,10 @@
 // "background" = the turn ended but a background task the agent launched is still
 // running; it'll be re-invoked when the task finishes. Distinct from "idle" so the
 // row reads "still working, you can type" rather than "done" — and it never toasts.
-export type Activity = "busy" | "idle" | "waiting" | "unknown" | "background";
+// "waiting" = the session needs you: a question, a plan or a permission prompt.
+// "unseen" = the turn finished while you weren't looking and you haven't looked
+// since. It needs nothing from you, so it reads as a brighter "Idle".
+export type Activity = "busy" | "idle" | "unseen" | "waiting" | "unknown" | "background";
 
 /** The IDE window hosting a session, resolved once at discovery (Phase 1d).
  *  `null` for CLI/Desktop/SDK sessions or when no window could be resolved. */

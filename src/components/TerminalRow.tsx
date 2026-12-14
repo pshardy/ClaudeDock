@@ -36,6 +36,7 @@ const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
   waiting: { dot: "bg-amber-400", pulse: true, label: "needs you" },
   busy: { dot: "bg-emerald-400", pulse: true, label: "working" },
   background: { dot: "bg-sky-400", pulse: true, label: "running a background task" },
+  unseen: { dot: "bg-foreground", pulse: false, label: "idle, finished while you were away" },
   idle: { dot: "bg-slate-400", pulse: false, label: "idle" },
   unknown: { dot: "bg-slate-600", pulse: false, label: "state unknown" },
 };
