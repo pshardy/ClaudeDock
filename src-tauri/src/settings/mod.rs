@@ -28,8 +28,12 @@ pub struct Settings {
     /// Hide SDK-hosted agent sessions (e.g. Rider's AI-Assistant ACP agent),
     /// which are headless and not terminals the user opened. Default on.
     pub hide_sdk_sessions: bool,
-    /// Master switch for native "needs input" toasts.
+    /// Master switch for native toasts.
     pub notifications_enabled: bool,
+    /// Which state changes raise a toast while notifications are on. See
+    /// `NOTIFY_ON_*` below. Per-session mute and the other gates in
+    /// `notify::dispatcher` still apply.
+    pub notify_on: String,
     /// Suppress toasts while this PC hosts a Steam Remote Play stream, so they
     /// do not appear on the streaming client's screen. Default on.
     pub silence_while_streaming: bool,
@@ -94,6 +98,13 @@ pub const MEDIA_STRIP_COLLAPSED: &str = "collapsed";
 /// The strip is not shown at all.
 pub const MEDIA_STRIP_OFF: &str = "off";
 
+/// Toast when a session needs you (a question, a plan to approve or a permission
+/// prompt) and when a turn finishes while you are away. The default.
+pub const NOTIFY_ON_ALL: &str = "all";
+/// Toast only when a session needs you. A turn that finishes while you are away
+/// still shows as a brighter "Idle" in the panel, but raises no toast.
+pub const NOTIFY_ON_NEEDS_YOU: &str = "needs-you";
+
 /// Only dock-managed terminals show their plan here. The default.
 pub const PLAN_REVIEW_DOCK: &str = "dock";
 /// Every session shows its plan here, whoever is hosting it.
@@ -106,6 +117,7 @@ impl Default for Settings {
         Settings {
             hide_sdk_sessions: true,
             notifications_enabled: true,
+            notify_on: NOTIFY_ON_ALL.to_string(),
             silence_while_streaming: true,
             pin_mode: "smart".to_string(),
             terminal_font_size: 14,
@@ -130,6 +142,7 @@ impl Default for Settings {
 pub struct SettingsPatch {
     pub hide_sdk_sessions: Option<bool>,
     pub notifications_enabled: Option<bool>,
+    pub notify_on: Option<String>,
     pub silence_while_streaming: Option<bool>,
     pub pin_mode: Option<String>,
     pub terminal_font_size: Option<u32>,
@@ -221,6 +234,14 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.notifications_enabled {
         next.notifications_enabled = v;
+    }
+    if let Some(v) = patch.notify_on {
+        // An unknown value falls back to the default, so a bad value never
+        // silences toasts the user did not choose to silence.
+        next.notify_on = match v.as_str() {
+            NOTIFY_ON_NEEDS_YOU => NOTIFY_ON_NEEDS_YOU.to_string(),
+            _ => NOTIFY_ON_ALL.to_string(),
+        };
     }
     if let Some(v) = patch.silence_while_streaming {
         next.silence_while_streaming = v;
@@ -333,6 +354,14 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"pinMode":"always"}"#).unwrap();
         assert_eq!(s.pin_mode, "always");
         assert_eq!(s.default_layout, None);
+    }
+
+    #[test]
+    fn settings_without_notify_on_toast_on_every_change() {
+        // A settings.json written before `notifyOn` existed keeps the old
+        // behavior: finished turns still toast.
+        let s: Settings = serde_json::from_str(r#"{"notificationsEnabled":true}"#).unwrap();
+        assert_eq!(s.notify_on, NOTIFY_ON_ALL);
     }
 
     #[test]

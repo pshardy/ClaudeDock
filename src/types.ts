@@ -187,8 +187,12 @@ export interface Session {
 export interface AppSettings {
   /** Hide SDK-hosted agent sessions (e.g. Rider's AI-Assistant ACP agent). */
   hideSdkSessions: boolean;
-  /** Master switch for native "needs input" toasts. */
+  /** Master switch for native toasts. */
   notificationsEnabled: boolean;
+  /** Which state changes raise a toast while notifications are on.
+   *  "needs-you" = only a question, a plan to approve or a permission prompt;
+   *  "all" = those, and a turn that finishes while the user is away. */
+  notifyOn: "needs-you" | "all";
   /** Suppress toasts while this PC hosts a Steam Remote Play stream. */
   silenceWhileStreaming: boolean;
   /** Dock window pinning. */

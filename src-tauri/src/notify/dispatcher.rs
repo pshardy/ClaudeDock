@@ -1,7 +1,9 @@
 // Decide whether a session entering `Waiting` (it needs you) or `Unseen` (its
-// turn finished while you were away) should raise a native toast, and raise it. Before the per-session gates, two global ones: notifications disabled in
-// Settings, and this PC hosting a Steam Remote Play stream (a toast would show
-// up on the streaming client's screen). Then three suppression gates, all logged:
+// turn finished while you were away) should raise a native toast, and raise it.
+// Before the per-session gates come the global ones: notifications disabled in
+// Settings, a finished turn when Settings asks for "needs you" toasts only, and
+// this PC hosting a Steam Remote Play stream (a toast would show up on the
+// streaming client's screen). Then three suppression gates, all logged:
 //   0. muted      — the user muted notifications for this session.
 //   1. foreground — the hosting IDE window is already the active window, or
 //                   (dock-hosted) its terminal is selected in the foregrounded
@@ -83,6 +85,16 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         ));
         return;
     }
+    // Gate -1': Settings asks for toasts only when a session needs you, and this
+    // is a finished turn. Runs before the episode gate, so a question asked
+    // later in the same episode still toasts.
+    let needs_you = snap.activity != Activity::Unseen;
+    if !needs_you && cfg.notify_on == crate::settings::NOTIFY_ON_NEEDS_YOU {
+        logging::log(&format!(
+            "SUPPRESS notify session={sid} reason=finished-turns-off"
+        ));
+        return;
+    }
     // Gate -1a: a Steam Remote Play stream is active → the toast would appear on
     // the TV or phone the user is streaming to. Checked per toast rather than
     // polled, so toasts resume as soon as the stream ends. Runs before the
@@ -131,7 +143,6 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     // Gate 2: one toast per episode, except that a "needs you" toast may follow
     // a "finished" one. The entry persists from this toast until the session
     // next goes Busy (`on_active`). See `claim_episode`.
-    let needs_you = snap.activity != Activity::Unseen;
     {
         let mut map = notified().lock().unwrap_or_else(|p| p.into_inner());
         if !claim_episode(&mut map, sid, needs_you) {

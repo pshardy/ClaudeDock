@@ -1391,11 +1391,27 @@ fn apply_dismiss_ended<R: Runtime>(
     }
 }
 
-/// Fire a notification when a session *enters* `Waiting` or `Unseen` from any
-/// other state (the edge, not the level), and close its notify episode when it
-/// resumes work. Both states toast: `Waiting` because you are needed, `Unseen`
-/// because a turn finished while you weren't looking. A move between the two is
-/// not a new edge. Centralized so every transition site shares one rule.
+/// Whether a display change from `before` to `after` should ask the dispatcher
+/// for a toast. Entering `Waiting` from any other state counts, including from
+/// `Unseen`: a question asked after an unseen finish needs its own toast,
+/// because the "finished" toast did not say the session needs you, and with
+/// Settings set to "needs you" only there was no "finished" toast at all.
+/// Entering `Unseen` counts only from a state that toasts neither way, so a
+/// return from `Waiting` to `Unseen` stays quiet. The dispatcher's per-episode
+/// dedupe (`claim_episode`) still limits each turn to one toast of each kind.
+fn is_notify_edge(before: &Activity, after: &Activity) -> bool {
+    match after {
+        Activity::Waiting => *before != Activity::Waiting,
+        Activity::Unseen => !matches!(before, Activity::Waiting | Activity::Unseen),
+        _ => false,
+    }
+}
+
+/// Fire a notification when a session *enters* `Waiting` or `Unseen` (the
+/// edge, not the level; see `is_notify_edge`), and close its notify episode
+/// when it resumes work. `Waiting` toasts because you are needed, `Unseen`
+/// because a turn finished while you weren't looking. Centralized so every
+/// transition site shares one rule.
 /// Entering Busy resets the per-episode toast dedupe so the *next* turn-end
 /// toasts again — without it, the dispatcher would only ever toast a session
 /// once for its whole lifetime.
@@ -1405,8 +1421,7 @@ fn maybe_notify<R: Runtime>(
     after: &Activity,
     snap: &SessionSnapshot,
 ) {
-    let toasts = |a: &Activity| matches!(a, Activity::Waiting | Activity::Unseen);
-    if toasts(after) && !toasts(before) {
+    if is_notify_edge(before, after) {
         crate::notify::dispatcher::on_waiting(app, snap);
     } else if *after == Activity::Busy {
         crate::notify::dispatcher::on_active(&snap.session_id);
@@ -1641,6 +1656,23 @@ mod tests {
         assert_eq!(update_latch(&Idle, &Idle, true, true, false, true), (false, Idle));
         // Until then it persists across idle cycles.
         assert_eq!(update_latch(&Idle, &Idle, true, false, false, true), (true, Unseen));
+    }
+
+    #[test]
+    fn notify_edges() {
+        use Activity::*;
+        // Entering either toasting state from a quiet one is an edge.
+        assert!(is_notify_edge(&Busy, &Waiting));
+        assert!(is_notify_edge(&Idle, &Unseen));
+        assert!(is_notify_edge(&Background, &Unseen));
+        // A question after an unseen finish is an edge of its own.
+        assert!(is_notify_edge(&Unseen, &Waiting));
+        // Staying put, or falling back from Waiting to Unseen, is not.
+        assert!(!is_notify_edge(&Waiting, &Waiting));
+        assert!(!is_notify_edge(&Unseen, &Unseen));
+        assert!(!is_notify_edge(&Waiting, &Unseen));
+        assert!(!is_notify_edge(&Waiting, &Idle));
+        assert!(!is_notify_edge(&Busy, &Idle));
     }
 
     #[test]

@@ -31,6 +31,17 @@ const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] =
   { value: "off", label: "Off" },
 ];
 
+const NOTIFY_ON_OPTIONS: { value: AppSettings["notifyOn"]; label: string }[] = [
+  { value: "needs-you", label: "Claude needs you" },
+  { value: "all", label: "Needs you or finished" },
+];
+
+const NOTIFY_ON_HINTS: Record<AppSettings["notifyOn"], string> = {
+  "needs-you":
+    "Only a question, a plan to approve, a permission prompt or another request for input. A turn that finishes while you're away shows as a brighter Idle in the panel, without a toast.",
+  all: "A question, a plan to approve, a permission prompt or another request for input. Also a turn that finishes in a terminal or IDE you're not looking at.",
+};
+
 const SESSION_ORDERS: { value: AppSettings["sessionOrder"]; label: string }[] = [
   { value: "auto", label: "Automatic" },
   { value: "manual", label: "Manual" },
@@ -342,7 +353,7 @@ export default function SettingsApp() {
         <Section title="Notifications">
           <Row
             title="Enable notifications"
-            description="Native toast when a session needs your input, or finishes while you're away. Per-session mute still applies."
+            description="Native toast when a session needs your attention. Per-session mute still applies."
           >
             <Toggle
               label="Enable notifications"
@@ -350,6 +361,20 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ notificationsEnabled: v })}
             />
           </Row>
+          {s.notificationsEnabled && (
+            <StackedRow
+              title="Notify when"
+              description="What makes a session raise a toast."
+              hint={NOTIFY_ON_HINTS[s.notifyOn]}
+            >
+              <Segmented
+                label="Notify when"
+                options={NOTIFY_ON_OPTIONS}
+                value={s.notifyOn}
+                onChange={(v) => void updateSettings({ notifyOn: v })}
+              />
+            </StackedRow>
+          )}
           <Row
             title="Silence while streaming"
             description="No toasts while this PC hosts a Steam Remote Play stream, so they don't appear on the TV."

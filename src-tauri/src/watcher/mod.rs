@@ -37,7 +37,8 @@ pub enum Activity {
     /// the session since. It needs nothing from you, so the panel reads it as a
     /// brighter "Idle". The actor's done-latch sets it (see `update_latch`), and
     /// it becomes `Idle` once you attend the session or `Busy` when new work
-    /// starts. Entering it raises the same "finished" toast as `Waiting`.
+    /// starts. Entering it raises a "finished" toast, unless Settings asks for
+    /// toasts only when a session needs you.
     Unseen,
     /// The turn ended (would otherwise be `Idle`) but a background task the agent
     /// launched is still running — Claude will be re-invoked when it finishes, so
