@@ -16,6 +16,14 @@
 // resolves them against the record's `cwd`, and reports each existing file
 // once. A video item points at the original file instead of a cached copy.
 //
+// Image files that Claude names without reading them, for example in a list
+// of files it sent to the user, are found the same way and reported as
+// `MediaSource::File`. That scan reads only prompts, text blocks and the file
+// list inputs of tools (see `collect_mention_strings`), so a directory listing
+// or a shell command does not fill the strip. An image is shown once: a Read
+// of a file already named in text adds nothing, and a name of a file Claude
+// already read adds nothing either.
+//
 // The reader keeps a byte offset, so each `poll` parses only the records that
 // were appended since the last one. Each image is decoded once into a cache
 // file, and the frontend loads it from there.
@@ -43,6 +51,9 @@ pub enum MediaSource {
     Tool { name: String },
     /// A video file named in the session's text. `file_path` is absolute.
     Video { file_path: String },
+    /// An image file named in the session's text that Claude did not read
+    /// first. `file_path` is absolute.
+    File { file_path: String },
 }
 
 /// One image from a session transcript, already written to the cache.
@@ -53,8 +64,8 @@ pub struct MediaItem {
     /// across reads, so a re-read of the same transcript produces the same ids.
     pub id: String,
     pub session_id: String,
-    /// Absolute path of the file to show: the cached image, or for a video,
-    /// the original file.
+    /// Absolute path of the file to show: the cached image, or for a video or
+    /// a named image file, the original file.
     pub path: String,
     /// The block's `media_type`, such as `image/png`.
     pub media_type: String,
@@ -75,8 +86,13 @@ pub struct MediaReader {
     partial: Vec<u8>,
     /// `tool_use` id to the tool's name and, for `Read`, its `file_path`.
     tools: HashMap<String, (String, Option<String>)>,
-    /// Lower-cased absolute paths of the videos already reported.
-    videos: HashSet<String>,
+    /// Lower-cased absolute paths that a text mention must not report again:
+    /// the videos and named images already reported, and the images that a
+    /// Read result showed.
+    named: HashSet<String>,
+    /// Lower-cased absolute paths of the images reported as
+    /// `MediaSource::File`. A later Read result for one of them is skipped.
+    mentioned: HashSet<String>,
 }
 
 impl MediaReader {
@@ -88,7 +104,8 @@ impl MediaReader {
             offset: 0,
             partial: Vec::new(),
             tools: HashMap::new(),
-            videos: HashSet::new(),
+            named: HashSet::new(),
+            mentioned: HashSet::new(),
         }
     }
 
@@ -112,7 +129,8 @@ impl MediaReader {
             self.offset = 0;
             self.partial.clear();
             self.tools.clear();
-            self.videos.clear();
+            self.named.clear();
+            self.mentioned.clear();
         }
         if len == self.offset {
             return Ok(Vec::new());
@@ -141,10 +159,8 @@ impl MediaReader {
         // bytes first skips parsing them, and image records can be megabytes.
         let has_tool_use = contains(line, b"\"tool_use\"");
         let has_image = contains(line, b"\"type\":\"image\"");
-        let has_video = VIDEO_EXTENSIONS
-            .iter()
-            .any(|ext| contains_ignore_case(line, format!(".{ext}").as_bytes()));
-        if !has_tool_use && !has_image && !has_video {
+        let (has_video, has_image_name) = names_extensions(line);
+        if !has_tool_use && !has_image && !has_video && !has_image_name {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
@@ -165,34 +181,45 @@ impl MediaReader {
             }
         }
         if has_video {
-            self.collect_videos(&record, message_content, out);
+            let mut texts = Vec::new();
+            collect_strings(message_content, &mut texts);
+            self.collect_named(&record, &texts, Named::Video, out);
+        }
+        // A meta record is text the harness or a hook added, such as the
+        // `[Image: source: ...]` note after a paste, and Claude never wrote it.
+        if has_image_name && record.get("isMeta").and_then(Value::as_bool) != Some(true) {
+            let mut texts = Vec::new();
+            collect_mention_strings(message_content, &mut texts);
+            self.collect_named(&record, &texts, Named::Image, out);
         }
     }
 
-    /// Reports each existing video file named in the record's message text,
-    /// once per file per session. A relative name resolves against the
-    /// record's `cwd`. Each place a name appears gives several candidates
-    /// (see `video_candidates`), and the first one that exists is used.
-    fn collect_videos(&mut self, record: &Value, content: &Value, out: &mut Vec<MediaItem>) {
+    /// Reports each existing file of `kind` named in `texts`, once per file
+    /// per session. A relative name resolves against the record's `cwd`. Each
+    /// place a name appears gives several candidates (see `file_candidates`),
+    /// and the first one that exists is used.
+    fn collect_named(&mut self, record: &Value, texts: &[&str], kind: Named, out: &mut Vec<MediaItem>) {
         let cwd = record.get("cwd").and_then(Value::as_str).unwrap_or_default();
         let timestamp = record
             .get("timestamp")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mut texts = Vec::new();
-        collect_strings(content, &mut texts);
+        let extensions: &[&str] = match kind {
+            Named::Video => &VIDEO_EXTENSIONS,
+            Named::Image => &IMAGE_EXTENSIONS,
+        };
         for text in texts {
-            for group in video_candidates(text) {
+            for group in file_candidates(text, extensions) {
                 let Some(path) = group
                     .iter()
-                    .filter_map(|name| resolve_video(cwd, name))
+                    .filter_map(|name| resolve_named(cwd, name))
                     .find(|p| p.is_file())
                 else {
                     continue;
                 };
                 let shown = path.to_string_lossy().into_owned();
                 let key = shown.to_lowercase();
-                if !self.videos.insert(key.clone()) {
+                if !self.named.insert(key.clone()) {
                     continue;
                 }
                 let ext = path
@@ -200,12 +227,27 @@ impl MediaReader {
                     .and_then(|e| e.to_str())
                     .unwrap_or_default()
                     .to_ascii_lowercase();
+                let (id, media_type, source) = match kind {
+                    Named::Video => (
+                        format!("video:{key}"),
+                        video_media_type(&ext),
+                        MediaSource::Video { file_path: shown.clone() },
+                    ),
+                    Named::Image => {
+                        self.mentioned.insert(key.clone());
+                        (
+                            format!("file:{key}"),
+                            image_media_type(&ext),
+                            MediaSource::File { file_path: shown.clone() },
+                        )
+                    }
+                };
                 out.push(MediaItem {
-                    id: format!("video:{key}"),
+                    id,
                     session_id: self.session_id.clone(),
-                    path: shown.clone(),
-                    media_type: video_media_type(&ext).to_string(),
-                    source: MediaSource::Video { file_path: shown },
+                    path: shown,
+                    media_type: media_type.to_string(),
+                    source,
                     timestamp: timestamp.to_string(),
                 });
             }
@@ -232,8 +274,9 @@ impl MediaReader {
         }
     }
 
-    fn collect_images(&self, record: &Value, content: &[Value], out: &mut Vec<MediaItem>) {
+    fn collect_images(&mut self, record: &Value, content: &[Value], out: &mut Vec<MediaItem>) {
         let uuid = record.get("uuid").and_then(Value::as_str).unwrap_or("record");
+        let cwd = record.get("cwd").and_then(Value::as_str).unwrap_or_default();
         let timestamp = record
             .get("timestamp")
             .and_then(Value::as_str)
@@ -258,9 +301,31 @@ impl MediaReader {
                         continue;
                     };
                     let source = self.tool_source(block.get("tool_use_id").and_then(Value::as_str));
-                    for img in inner {
-                        if img.get("type").and_then(Value::as_str) == Some("image") {
-                            self.emit(uuid, &mut k, timestamp, img, source.clone(), out);
+                    let images = || inner.iter().filter(|i| i.get("type").and_then(Value::as_str) == Some("image"));
+                    let read_key = match &source {
+                        MediaSource::Read { file_path } => {
+                            resolve_named(cwd, file_path).map(|p| p.to_string_lossy().to_lowercase())
+                        }
+                        _ => None,
+                    };
+                    if let Some(key) = &read_key {
+                        // The strip already shows this file from where Claude
+                        // named it. `k` still advances, so the ids of later
+                        // images in the record do not depend on this skip.
+                        if self.mentioned.contains(key) {
+                            k += images().count();
+                            continue;
+                        }
+                    }
+                    let before = out.len();
+                    for img in images() {
+                        self.emit(uuid, &mut k, timestamp, img, source.clone(), out);
+                    }
+                    // A later mention of a file Claude read adds nothing. A
+                    // Read that failed or returned no image does not count.
+                    if let Some(key) = read_key {
+                        if out.len() > before {
+                            self.named.insert(key);
                         }
                     }
                 }
@@ -343,12 +408,51 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+/// Whether `line` contains `.ext`, in any case, for a video extension and for
+/// an image extension. One pass that stops only at `.` characters, because
+/// image records can be megabytes long.
+fn names_extensions(line: &[u8]) -> (bool, bool) {
+    let starts = |rest: &[u8], exts: &[&str]| {
+        exts.iter()
+            .any(|e| rest.len() >= e.len() && rest[..e.len()].eq_ignore_ascii_case(e.as_bytes()))
+    };
+    let (mut video, mut image) = (false, false);
+    for (i, _) in line.iter().enumerate().filter(|(_, b)| **b == b'.') {
+        let rest = &line[i + 1..];
+        video = video || starts(rest, &VIDEO_EXTENSIONS);
+        image = image || starts(rest, &IMAGE_EXTENSIONS);
+        if video && image {
+            break;
+        }
+    }
+    (video, image)
 }
 
 /// Video extensions the webview plays without extra codecs.
 const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "webm", "mov", "m4v"];
+
+/// Image extensions the webview shows. The frontend's `IMAGE_EXT` in
+/// MediaPreview.tsx lists the same ones, plus `ico`.
+const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif"];
+
+/// Which kind of file `MediaReader::collect_named` looks for.
+#[derive(Clone, Copy)]
+enum Named {
+    Video,
+    Image,
+}
+
+fn image_media_type(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        _ => "image/png",
+    }
+}
 
 fn video_media_type(ext: &str) -> &'static str {
     match ext {
@@ -375,16 +479,76 @@ fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
+/// Tools whose input is not scanned for image names. A Read result shows the
+/// image itself, and the editing tools name files they write, which often do
+/// not exist yet when the record is read.
+const MENTION_SKIP_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// The tool input keys that hold file names, such as SendUserFile's `files`.
+/// Other keys, such as a Bash `command` or a script, name many files that
+/// Claude only produced or used, and a strip full of them hides the ones it
+/// meant to show.
+const MENTION_FILE_KEYS: [&str; 7] = ["files", "file", "paths", "path", "file_path", "filePath", "attachments"];
+
+/// The text the harness adds after a pasted image. It names the paste's
+/// temporary copy, which the strip already shows as the pasted image.
+const PASTE_SOURCE_NOTE: &str = "[Image: source:";
+
+/// The strings in a message's `content` that may name an image file Claude or
+/// the user meant to show: a plain-string prompt, `text` blocks, and the
+/// `MENTION_FILE_KEYS` values of tool inputs, except for `MENTION_SKIP_TOOLS`.
+/// Tool results are not scanned, so a directory listing or a search result
+/// adds nothing.
+fn collect_mention_strings<'a>(content: &'a Value, out: &mut Vec<&'a str>) {
+    let mut push = |s: &'a str| {
+        if !s.trim_start().starts_with(PASTE_SOURCE_NOTE) {
+            out.push(s);
+        }
+    };
+    match content {
+        Value::String(s) => push(s),
+        Value::Array(blocks) => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            push(text);
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or_default();
+                        if MENTION_SKIP_TOOLS.contains(&name) {
+                            continue;
+                        }
+                        let Some(input) = block.get("input").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        for (key, value) in input {
+                            if MENTION_FILE_KEYS.contains(&key.as_str()) {
+                                let mut strings = Vec::new();
+                                collect_strings(value, &mut strings);
+                                strings.into_iter().for_each(&mut push);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Characters that end a file name when they stand next to it in prose or a
 /// command line: quotes, backticks, brackets, `=`, `,`, `|` and `*`.
 const NAME_BREAKS: &str = "\"'`()[]{}<>=,|*";
 
-/// How many words before a video name a path with spaces may start.
+/// How many words before a file name a path with spaces may start.
 const MAX_SPACED_WORDS: usize = 4;
 
-fn ends_with_video_ext(name: &str) -> bool {
+fn ends_with_ext(name: &str, extensions: &[&str]) -> bool {
     let lower = name.to_ascii_lowercase();
-    VIDEO_EXTENSIONS
+    extensions
         .iter()
         .any(|ext| lower.len() > ext.len() + 1 && lower.ends_with(&format!(".{ext}")))
 }
@@ -425,24 +589,25 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The places in `text` that may name a video file. Each place gives a group
+/// The places in `text` that may name a file with one of `extensions`, such
+/// as a video. Each place gives a group
 /// of candidate names, longest first. The caller uses the first candidate in
 /// a group that exists, so a wrong candidate costs one existence check.
 ///
 /// - A span in double quotes, single quotes or backticks is one candidate, so
 ///   a quoted path may contain spaces.
 /// - The target of a markdown link, `[text](target)`, is one candidate.
-/// - An unquoted word that ends in a video extension gives the word itself,
+/// - An unquoted word that ends in one of the extensions gives the word itself,
 ///   and the word extended backwards across up to `MAX_SPACED_WORDS` words.
 ///   That finds `D:\My Videos\a.mp4` written without quotes.
 ///
 /// A candidate that contains `%` is followed by its percent-decoded form.
-fn video_candidates(text: &str) -> Vec<Vec<String>> {
+fn file_candidates(text: &str, extensions: &[&str]) -> Vec<Vec<String>> {
     let mut groups: Vec<Vec<String>> = Vec::new();
     let mut push = |names: Vec<String>| {
         let mut group: Vec<String> = Vec::new();
         for name in names {
-            if !ends_with_video_ext(&name) {
+            if !ends_with_ext(&name, extensions) {
                 continue;
             }
             let decoded = name.contains('%').then(|| percent_decode(&name));
@@ -458,7 +623,7 @@ fn video_candidates(text: &str) -> Vec<Vec<String>> {
     };
 
     // Quoted spans. An apostrophe in prose can pair with the wrong quote, but
-    // such a span rarely ends in a video extension, and if it does the
+    // such a span rarely ends in a file extension, and if it does the
     // existence check rejects it.
     for quote in ['"', '\'', '`'] {
         for inner in text.split(quote).skip(1).step_by(2) {
@@ -481,7 +646,7 @@ fn video_candidates(text: &str) -> Vec<Vec<String>> {
     for (i, word) in words.iter().enumerate() {
         let whole = clean_name(word);
         let last = after_break(whole);
-        if !ends_with_video_ext(last) {
+        if !ends_with_ext(last, extensions) {
             continue;
         }
         let mut names = Vec::new();
@@ -505,10 +670,10 @@ fn is_unc(path: &str) -> bool {
     b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
 }
 
-/// The absolute path for a video `name` found in a record whose working
+/// The absolute path for a file `name` found in a record whose working
 /// folder was `cwd`. A UNC path is refused, because checking whether it
 /// exists makes Windows contact that host.
-fn resolve_video(cwd: &str, name: &str) -> Option<PathBuf> {
+fn resolve_named(cwd: &str, name: &str) -> Option<PathBuf> {
     if is_unc(name) || is_unc(cwd) {
         return None;
     }
@@ -716,17 +881,17 @@ mod tests {
 
     #[test]
     fn candidates_trim_punctuation_and_try_longer_names_first() {
-        let groups = video_candidates("then b.MOV. (c.m4v) d.mp4x out=e.mp4:");
+        let groups = file_candidates("then b.MOV. (c.m4v) d.mp4x out=e.mp4:", &VIDEO_EXTENSIONS);
         let firsts: Vec<&str> = groups.iter().map(|g| g.last().unwrap().as_str()).collect();
         assert_eq!(firsts, vec!["b.MOV", "c.m4v", "e.mp4"]);
         // The longest extension across earlier words comes first.
-        let spaced = video_candidates(r"saved to D:\My Videos\a.mp4");
+        let spaced = file_candidates(r"saved to D:\My Videos\a.mp4", &VIDEO_EXTENSIONS);
         assert_eq!(spaced[0][0], r"saved to D:\My Videos\a.mp4");
         assert!(spaced[0].contains(&r"D:\My Videos\a.mp4".to_string()));
-        assert!(video_candidates(".mp4 alone").is_empty());
+        assert!(file_candidates(".mp4 alone", &VIDEO_EXTENSIONS).is_empty());
         assert_eq!(percent_decode("a%20b%2"), "a b%2");
-        assert_eq!(resolve_video(r"\\host\share", "a.mp4"), None);
-        assert_eq!(resolve_video("", r"\\host\a.mp4"), None);
+        assert_eq!(resolve_named(r"\\host\share", "a.mp4"), None);
+        assert_eq!(resolve_named("", r"\\host\a.mp4"), None);
     }
 
     /// Each way of writing a path with spaces finds the one real file.
@@ -753,6 +918,159 @@ mod tests {
             assert_eq!(items[0].path.to_lowercase(), abs.to_lowercase(), "{text}");
             std::fs::write(&fx.transcript, b"").unwrap();
         }
+    }
+
+    fn assistant_tool_use(uuid: &str, cwd: &str, id: &str, name: &str, input: Value) -> String {
+        let record = serde_json::json!({
+            "type": "assistant", "uuid": uuid, "cwd": cwd,
+            "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": id, "name": name, "input": input }
+            ] }
+        });
+        record.to_string() + "\n"
+    }
+
+    fn user_tool_result(uuid: &str, cwd: &str, id: &str, content: Value) -> String {
+        let record = serde_json::json!({
+            "type": "user", "uuid": uuid, "cwd": cwd,
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": id, "content": content }
+            ] }
+        });
+        record.to_string() + "\n"
+    }
+
+    /// The bug this covers: a session sent 11 review sheets but had read only
+    /// 2 of them, and the strip showed only the 2 it read.
+    #[test]
+    fn images_named_in_a_tool_input_are_reported_once_each() {
+        let fx = Fixture::new("named-images");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        for name in ["01_helm.webp", "02_map.webp", "03_deck.png"] {
+            std::fs::write(fx.root.join(name), b"x").unwrap();
+        }
+        let helm = fx.root.join("01_helm.webp").to_string_lossy().into_owned();
+        fx.append(&assistant_tool_use("a1", &cwd, "toolu_r", "Read", serde_json::json!({ "file_path": helm })));
+        fx.append(&tool_result("u1", "toolu_r", false));
+        let files: Vec<String> = ["01_helm.webp", "02_map.webp", "03_deck.png"]
+            .iter()
+            .map(|n| fx.root.join(n).to_string_lossy().into_owned())
+            .collect();
+        fx.append(&assistant_tool_use("a2", &cwd, "toolu_s", "SendUserFile", serde_json::json!({ "files": files })));
+        // The tool result lists the same files again, plus one that is only listed there.
+        std::fs::write(fx.root.join("04_only_listed.png"), b"x").unwrap();
+        fx.append(&user_tool_result(
+            "u2",
+            &cwd,
+            "toolu_s",
+            serde_json::json!(format!("{}\n04_only_listed.png", files.join("\n"))),
+        ));
+        fx.append(&assistant_text("a3", &cwd, "Sent `02_map.webp` and 03_deck.png."));
+        let items = fx.reader().poll().unwrap();
+        let labels: Vec<String> = items
+            .iter()
+            .map(|i| match &i.source {
+                MediaSource::Read { file_path } | MediaSource::File { file_path } => {
+                    Path::new(file_path).file_name().unwrap().to_string_lossy().into_owned()
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(labels, vec!["01_helm.webp", "02_map.webp", "03_deck.png"]);
+        assert!(matches!(items[0].source, MediaSource::Read { .. }));
+        assert!(matches!(items[1].source, MediaSource::File { .. }));
+        assert_eq!(items[1].media_type, "image/webp");
+        assert_eq!(items[2].media_type, "image/png");
+        assert!(items[1].path.to_lowercase().ends_with("02_map.webp"));
+    }
+
+    #[test]
+    fn a_read_of_an_image_already_named_adds_nothing() {
+        let fx = Fixture::new("named-then-read");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        std::fs::write(fx.root.join("shot.png"), b"x").unwrap();
+        fx.append(&assistant_text("a1", &cwd, "I'll look at shot.png next."));
+        fx.append(&assistant_tool_use("a2", &cwd, "toolu_r", "Read", serde_json::json!({ "file_path": "shot.png" })));
+        fx.append(&tool_result("u1", "toolu_r", false).replace(r#""uuid":"u1""#, &format!(r#""uuid":"u1","cwd":{}"#, serde_json::json!(cwd))));
+        let items = fx.reader().poll().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0].source, MediaSource::File { .. }));
+    }
+
+    #[test]
+    fn image_names_in_written_code_are_ignored() {
+        let fx = Fixture::new("named-in-code");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        std::fs::write(fx.root.join("logo.png"), b"x").unwrap();
+        let input = serde_json::json!({ "file_path": "app.html", "content": "<img src=\"logo.png\">" });
+        fx.append(&assistant_tool_use("a1", &cwd, "toolu_w", "Write", input));
+        let edit = serde_json::json!({ "file_path": "app.html", "old_string": "a.png", "new_string": "logo.png" });
+        fx.append(&assistant_tool_use("a2", &cwd, "toolu_e", "Edit", edit));
+        assert!(fx.reader().poll().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_paste_source_note_and_shell_commands_add_nothing() {
+        let fx = Fixture::new("named-noise");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        let pasted_copy = fx.root.join("1.png").to_string_lossy().into_owned();
+        std::fs::write(&pasted_copy, b"x").unwrap();
+        let note = serde_json::json!({
+            "type": "user", "uuid": "m1", "cwd": cwd,
+            "message": { "role": "user", "content": [
+                { "type": "text", "text": "look" },
+                { "type": "text", "text": format!("[Image: source: {pasted_copy}]") }
+            ] }
+        });
+        fx.append(&(note.to_string() + "\n"));
+        let meta = serde_json::json!({
+            "type": "user", "uuid": "m2", "cwd": cwd, "isMeta": true,
+            "message": { "role": "user", "content": "hook says 1.png" }
+        });
+        fx.append(&(meta.to_string() + "\n"));
+        let bash = serde_json::json!({ "command": "magick 1.png out.png", "description": "convert 1.png" });
+        fx.append(&assistant_tool_use("a1", &cwd, "toolu_b", "Bash", bash));
+        assert!(fx.reader().poll().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_read_does_not_hide_a_later_mention() {
+        let fx = Fixture::new("named-failed-read");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        std::fs::write(fx.root.join("big.png"), b"x").unwrap();
+        fx.append(&assistant_tool_use("a1", &cwd, "toolu_r", "Read", serde_json::json!({ "file_path": "big.png" })));
+        fx.append(&user_tool_result("u1", &cwd, "toolu_r", serde_json::json!("File too large")));
+        fx.append(&assistant_text("a2", &cwd, "Sent big.png."));
+        let items = fx.reader().poll().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0].source, MediaSource::File { .. }));
+    }
+
+    #[test]
+    fn a_skipped_read_keeps_the_ids_of_later_images_in_its_record() {
+        let fx = Fixture::new("named-ids");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        std::fs::write(fx.root.join("a.png"), b"x").unwrap();
+        fx.append(&assistant_text("a1", &cwd, "Comparing a.png with b.png."));
+        fx.append(&assistant_tool_use("a2", &cwd, "toolu_a", "Read", serde_json::json!({ "file_path": "a.png" })));
+        fx.append(&assistant_tool_use("a3", &cwd, "toolu_b", "Read", serde_json::json!({ "file_path": "b.png" })));
+        let block: Value = serde_json::from_str(&image_block()).unwrap();
+        let record = serde_json::json!({
+            "type": "user", "uuid": "u1", "cwd": cwd,
+            "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "toolu_a", "content": [block.clone()] },
+                { "type": "tool_result", "tool_use_id": "toolu_b", "content": [block] }
+            ] }
+        });
+        fx.append(&(record.to_string() + "\n"));
+        let items = fx.reader().poll().unwrap();
+        // a.png was named first, so its Read result is skipped. b.png did not
+        // exist when named, so it comes from its Read result, as the second
+        // image of the record.
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids[0].starts_with("file:"));
+        assert_eq!(ids[1], "u1-1");
     }
 
     #[test]

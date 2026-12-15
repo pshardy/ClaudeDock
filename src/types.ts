@@ -241,7 +241,8 @@ export interface DefaultLayout {
 
 /** Where a transcript image or video came from — mirrors the Rust
  *  `MediaSource`. "video": a video file named in the session's text;
- *  `filePath` is absolute.
+ *  `filePath` is absolute. "file": an image file named in the session's text
+ *  that Claude did not read; `filePath` is absolute.
  *  "paste": pasted by the user; `n` is the number the TUI shows as
  *  `[Image #N]`. "read": returned by the Read tool for `filePath`.
  *  "tool": returned by any other tool, such as an MCP screenshot tool. */
@@ -249,7 +250,8 @@ export type MediaSource =
   | { kind: "paste"; n: number | null }
   | { kind: "read"; filePath: string }
   | { kind: "tool"; name: string }
-  | { kind: "video"; filePath: string };
+  | { kind: "video"; filePath: string }
+  | { kind: "file"; filePath: string };
 
 /** One image from a session transcript — mirrors the Rust `MediaItem`.
  *  `path` is the cached image file, loaded through the asset protocol. */

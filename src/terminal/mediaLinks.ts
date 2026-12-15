@@ -63,18 +63,26 @@ function pasteItem(items: MediaItem[], n: number): MediaItem | undefined {
   return undefined;
 }
 
-/** The video item whose file `shown`, a file link's text, names. A trailing
- *  `:line` suffix is ignored. */
-export function videoItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
+/** The video or named image item whose file `shown`, a file link's text,
+ *  names. A trailing `:line` suffix is ignored. */
+export function namedItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
   const path = shown.replace(/:\d+(?:[-:]\d+)?$/, "");
-  return items.find((i) => i.source.kind === "video" && readPathMatches(path, i.source.filePath, cwd));
+  return items.find(
+    (i) =>
+      (i.source.kind === "video" || i.source.kind === "file") &&
+      readPathMatches(path, i.source.filePath, cwd),
+  );
 }
 
-/** The newest Read item whose path matches `shown`. */
+/** The newest Read item whose path matches `shown`. A named image file counts
+ *  too, because the strip skips a Read of a file it already shows from a
+ *  mention. */
 function readItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
   for (let i = items.length - 1; i >= 0; i--) {
     const s = items[i].source;
-    if (s.kind === "read" && readPathMatches(shown, s.filePath, cwd)) return items[i];
+    if ((s.kind === "read" || s.kind === "file") && readPathMatches(shown, s.filePath, cwd)) {
+      return items[i];
+    }
   }
   return undefined;
 }
@@ -145,8 +153,9 @@ const READ_SPAN_ROWS = 4;
 /** The rows (0-based buffer rows, first and last) of the newest terminal text
  *  that refers to `item`, or null if none is in the last SEARCH_ROWS rows.
  *  A pasted image matches `[Image #N]`. A Read matches a row with the file
- *  name that has `Read(` on it or on one of the rows just above it. A tool
- *  image has no reference text. */
+ *  name that has `Read(` on it or on one of the rows just above it. A video
+ *  or a named image file matches a row with its file name. A tool image has
+ *  no reference text. */
 export function findMediaLine(term: Terminal, item: MediaItem): { first: number; last: number } | null {
   const buf = term.buffer.active;
   const s = item.source;
@@ -161,7 +170,7 @@ export function findMediaLine(term: Terminal, item: MediaItem): { first: number;
     }
     return null;
   }
-  if (s.kind === "video") {
+  if (s.kind === "video" || s.kind === "file") {
     const name = basename(s.filePath).toLowerCase();
     for (let y = buf.length - 1; y >= stop; y--) {
       if (text(y).toLowerCase().includes(name)) return { first: y, last: y };

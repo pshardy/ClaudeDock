@@ -11,7 +11,7 @@ function toolName(name: string): string {
 }
 
 /** The badge on a thumbnail: `#2` for a pasted image, the file name for a
- *  Read result, or the tool name. */
+ *  Read result or a named file, or the tool name. */
 export function mediaLabel(item: MediaItem): string {
   const s = item.source;
   switch (s.kind) {
@@ -22,6 +22,7 @@ export function mediaLabel(item: MediaItem): string {
     case "tool":
       return toolName(s.name);
     case "video":
+    case "file":
       return basename(s.filePath);
   }
 }
@@ -43,14 +44,17 @@ export function mediaTitle(item: MediaItem): string {
       return `Result of ${toolName(s.name)}`;
     case "video":
       return `Video: ${s.filePath}`;
+    case "file":
+      return `Image: ${s.filePath}`;
   }
 }
 
 /** Opens `item` in its Windows default program, or with `reveal`, selects it
  *  in Explorer. For a Read result this is the file Claude looked at, if it
- *  still exists; otherwise it is the copy cached from the transcript. */
+ *  still exists; otherwise it is the copy cached from the transcript. A video
+ *  or a named file is always the original. */
 export function openMedia(item: MediaItem, reveal = false): void {
   const s = item.source;
-  const original = s.kind === "read" || s.kind === "video" ? s.filePath : null;
+  const original = s.kind === "read" || s.kind === "video" || s.kind === "file" ? s.filePath : null;
   void invoke("media_open", { cached: item.path, original, reveal }).catch(() => {});
 }

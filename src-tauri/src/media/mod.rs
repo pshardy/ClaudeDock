@@ -219,10 +219,14 @@ fn tick<R: Runtime>(
         }
         let Some(binding) = bindings.get_mut(terminal_id) else { continue };
         let new_items = poll_binding(binding, hinted, cache_root, projects_dir);
-        // A video is served from its original location, outside the cache
-        // folder the asset protocol allows by default. Allow each one file.
+        // A video or a named image file is served from its original location,
+        // outside the cache folder the asset protocol allows by default. Allow
+        // each one file.
         for item in &new_items {
-            if matches!(item.source, reader::MediaSource::Video { .. }) {
+            if matches!(
+                item.source,
+                reader::MediaSource::Video { .. } | reader::MediaSource::File { .. }
+            ) {
                 if let Err(e) = app.asset_protocol_scope().allow_file(&item.path) {
                     logging::log(&format!("media: scope refused {}: {e}", item.path));
                 }
