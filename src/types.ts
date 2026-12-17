@@ -233,7 +233,7 @@ export interface PixelRect {
 }
 
 /** Visible rects of the panel and the terminal viewport, as saved by
- *  "Set Default Position and Size". */
+ *  "Save" or "Save for all" under Settings > Default layout. */
 export interface DefaultLayout {
   panel: PixelRect;
   terminal: PixelRect;

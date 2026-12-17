@@ -470,7 +470,7 @@ pub fn run() {
             let reset_layout_item = MenuItem::with_id(
                 app,
                 "reset_layout",
-                "Reset to Default Position",
+                "Restore Default Layout",
                 true,
                 None::<&str>,
             )?;

@@ -7,23 +7,27 @@
 
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { PIN_MODES } from "@/lib/pinModes";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import type { AppSettings, DefaultLayout, PixelRect } from "@/types";
 
 const FONT_MIN = 9;
 const FONT_MAX = 28;
 
-const PIN_MODES: { value: AppSettings["pinMode"]; label: string }[] = [
-  { value: "always", label: "Always on top" },
-  { value: "smart", label: "Smart" },
-  { value: "off", label: "Unpinned" },
-];
-
 const PLAN_REVIEW_SCOPES: { value: AppSettings["planReviewScope"]; label: string }[] = [
   { value: "dock", label: "Dock terminals" },
-  { value: "all", label: "Every session" },
-  { value: "off", label: "Never" },
+  { value: "all", label: "All sessions" },
+  { value: "off", label: "Off" },
 ];
+
+/** What each plan window option means, shown under the picker. Every option
+ *  can be overridden for one session from its right-click menu, which the
+ *  row's description says once. */
+const PLAN_REVIEW_HINTS: Record<AppSettings["planReviewScope"], string> = {
+  dock: "Sessions in VS Code or another terminal ask where they run.",
+  all: "Also sessions in VS Code and terminals the dock didn't start.",
+  off: "Plans are answered in the terminal, unless a session overrides it.",
+};
 
 const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] = [
   { value: "expanded", label: "Thumbnails" },
@@ -32,14 +36,16 @@ const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] =
 ];
 
 const NOTIFY_ON_OPTIONS: { value: AppSettings["notifyOn"]; label: string }[] = [
-  { value: "needs-you", label: "Claude needs you" },
-  { value: "all", label: "Needs you or finished" },
+  { value: "needs-you", label: "Needs you" },
+  { value: "all", label: "Needs you or done" },
 ];
 
+/** What each "Notify when" option means. "Needs you" covers a question, a
+ *  plan to approve and a permission prompt; "done" is a turn that finishes
+ *  while you're looking at another window. */
 const NOTIFY_ON_HINTS: Record<AppSettings["notifyOn"], string> = {
-  "needs-you":
-    "Only a question, a plan to approve, a permission prompt or another request for input. A turn that finishes while you're away shows as a brighter Idle in the panel, without a toast.",
-  all: "A question, a plan to approve, a permission prompt or another request for input. Also a turn that finishes in a terminal or IDE you're not looking at.",
+  "needs-you": "Questions, plans and permission prompts. A finished turn only brightens in the panel.",
+  all: "Also when a turn finishes in a window you're not looking at.",
 };
 
 const SESSION_ORDERS: { value: AppSettings["sessionOrder"]; label: string }[] = [
@@ -48,46 +54,40 @@ const SESSION_ORDERS: { value: AppSettings["sessionOrder"]; label: string }[] = 
 ];
 
 const SESSION_ORDER_HINTS: Record<AppSettings["sessionOrder"], string> = {
-  auto: "A group with a session waiting for you moves to the top. Nothing moves while the pointer is over the list.",
-  manual: "Drag a session or a group heading to move it, or press Alt+Up/Down on it. New sessions and groups go at the end.",
+  auto: "Groups with a waiting session move up, but not while the pointer is over the list.",
+  manual: "Drag sessions and groups, or press Alt+Up/Down. New ones go at the end.",
 };
 
-/** What the chosen option actually means, spelled out under the picker. The
- *  labels have to be short to fit; these carry the part that matters. */
-const PLAN_REVIEW_HINTS: Record<AppSettings["planReviewScope"], string> = {
-  dock: "Only terminals Claude Dock started. A session in VS Code, or in a terminal you opened yourself, keeps asking where it is running. Right-click a session to change it for that one.",
-  all: "Every session, whatever is hosting it — including VS Code and terminals Claude Dock did not start. Right-click a session to change it for that one.",
-  off: "No session opens the plan window; every plan is answered in its own terminal. Per-session overrides still apply.",
-};
-
-/** A labeled row: title + description on the left, a control on the right.
- *  Right for a small control (a toggle, a number box) that leaves the text
- *  most of the width. A control with several labelled options crushes the
- *  description into a narrow column instead — use `StackedRow` for those. */
+/** A labeled row: title and an optional description on the left, a control on
+ *  the right. Right for a small control (a toggle, a number box) that leaves
+ *  the text most of the width. A control with several labelled options crushes
+ *  the description into a narrow column instead, so use `StackedRow` for
+ *  those. Leave the description out when the title already says everything. */
 function Row({
   title,
   description,
   children,
 }: {
   title: string;
-  description: string;
+  description?: string;
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-4 py-2.5">
+    <div className="flex items-center justify-between gap-4 py-2.5">
       <div className="flex min-w-0 flex-col">
         <span className="text-sm font-medium text-foreground">{title}</span>
-        <span className="text-xs text-muted-foreground">{description}</span>
+        {description && <span className="text-xs text-muted-foreground">{description}</span>}
       </div>
-      <div className="shrink-0 pt-0.5">{children}</div>
+      <div className="shrink-0">{children}</div>
     </div>
   );
 }
 
-/** A labeled row that gives the control its own line. The description then runs
- *  the full width of the window instead of wrapping inside a narrow column, and
- *  the control can spread to match. `hint` sits under the control, for the thing
- *  you only need once you know what the setting does. */
+/** A labeled row that gives the control its own line. The description then
+ *  runs the full width of the window instead of wrapping inside a narrow
+ *  column, and the control can spread to match. `hint` sits under the control
+ *  and explains the option that is chosen. Keep each of them to about one line
+ *  at the window's default width. */
 function StackedRow({
   title,
   description,
@@ -95,7 +95,7 @@ function StackedRow({
   children,
 }: {
   title: string;
-  description: string;
+  description?: string;
   hint?: string;
   children: React.ReactNode;
 }) {
@@ -103,7 +103,9 @@ function StackedRow({
     <div className="flex flex-col gap-2 py-3">
       <div className="flex flex-col gap-0.5">
         <span className="text-sm font-medium text-foreground">{title}</span>
-        <span className="text-xs leading-relaxed text-muted-foreground">{description}</span>
+        {description && (
+          <span className="text-xs leading-relaxed text-muted-foreground">{description}</span>
+        )}
       </div>
       {children}
       {hint && <span className="text-xs leading-relaxed text-muted-foreground">{hint}</span>}
@@ -212,9 +214,9 @@ function terminalSide(l: DefaultLayout): string {
   return dy >= 0 ? "below the dock" : "above the dock";
 }
 
-/** The "Set Default Position and Size", "Reset to Default Position and Size"
- *  and "Set Default and Apply to All Terminals" buttons, with what is saved
- *  and the last error under them. */
+/** The "Default layout" row: the "Save", "Restore" and "Save for all" buttons,
+ *  with what is saved and the last error under them. Each button's tooltip
+ *  says what it does in full. */
 function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -239,12 +241,12 @@ function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
 
   return (
     <StackedRow
-      title="Default position and size"
+      title="Default layout"
       description="Where the dock and its terminal open."
       hint={
         layout
           ? `Dock: ${describeRect(layout.panel)}. Terminal: ${describeRect(layout.terminal)}, ${terminalSide(layout)}.`
-          : "No default is saved yet."
+          : "No default saved yet."
       }
     >
       <div className="flex w-full gap-2">
@@ -253,29 +255,29 @@ function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
           disabled={busy}
           onClick={() => void run("save_default_layout", { applyToAll: false })}
           className={`${button} flex-1`}
-          title="Save the current position and size of the dock and the open terminal. New terminals open at the saved position."
+          title="Save the current position and size of the dock and the open terminal as the default. New terminals open there."
         >
-          Set Default Position and Size
+          Save
         </button>
         <button
           type="button"
           disabled={busy || !layout}
-          title="Move the dock and the terminal back to the saved position. Every terminal uses it and is linked to the dock again."
+          title="Move the dock and the terminal back to the default. Every terminal uses it and is linked to the dock again."
           onClick={() => void run("reset_layout")}
           className={`${button} flex-1`}
         >
-          Reset to Default Position and Size
+          Restore
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run("save_default_layout", { applyToAll: true })}
+          className={`${button} flex-1`}
+          title="Save the current position and size as the default, and give it to every open terminal. Every terminal is linked to the dock again."
+        >
+          Save for all
         </button>
       </div>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void run("save_default_layout", { applyToAll: true })}
-        className={button}
-        title="Save the current position and size as the default, and give it to every open terminal. Every terminal is linked to the dock again."
-      >
-        Set Default and Apply to All Terminals
-      </button>
       {error && <span className="text-xs text-destructive">{error}</span>}
     </StackedRow>
   );
@@ -301,31 +303,21 @@ export default function SettingsApp() {
         <h1 className="text-base font-semibold tracking-tight">Settings</h1>
 
         <Section title="Sessions">
-          <Row
-            title="Hide agent (SDK) sessions"
-            description="Headless Claude agents launched by IDEs (e.g. Rider's AI Assistant) and SDK scripts — not terminals you opened."
-          >
+          <Row title="Hide SDK sessions" description="Headless agents run by IDEs and scripts.">
             <Toggle
-              label="Hide agent sessions"
+              label="Hide SDK sessions"
               checked={s.hideSdkSessions}
               onChange={(v) => void updateSettings({ hideSdkSessions: v })}
             />
           </Row>
-          <Row
-            title="Show model and context"
-            description="Show the model and how full the context is under each session. A context of 90% or more always shows."
-          >
+          <Row title="Show model and context" description="Context at 90% or more always shows.">
             <Toggle
               label="Show model and context"
               checked={s.showSessionModel}
               onChange={(v) => void updateSettings({ showSessionModel: v })}
             />
           </Row>
-          <StackedRow
-            title="Session order"
-            description="How the panel orders sessions and their repo groups."
-            hint={SESSION_ORDER_HINTS[s.sessionOrder]}
-          >
+          <StackedRow title="Order" hint={SESSION_ORDER_HINTS[s.sessionOrder]}>
             <Segmented
               label="Session order"
               options={SESSION_ORDERS}
@@ -333,16 +325,13 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ sessionOrder: v })}
             />
           </StackedRow>
-        </Section>
-
-        <Section title="Plan review">
           <StackedRow
-            title="Open plans in a window"
-            description="Which sessions hand their plan to the plan window, instead of asking in the terminal they are running in."
+            title="Plan window"
+            description="Which sessions show plans in a window. Right-click a session to override."
             hint={PLAN_REVIEW_HINTS[s.planReviewScope]}
           >
             <Segmented
-              label="Which sessions open plans in a window"
+              label="Which sessions show plans in a window"
               options={PLAN_REVIEW_SCOPES}
               value={s.planReviewScope}
               onChange={(v) => void updateSettings({ planReviewScope: v })}
@@ -351,60 +340,52 @@ export default function SettingsApp() {
         </Section>
 
         <Section title="Notifications">
-          <Row
-            title="Enable notifications"
-            description="Native toast when a session needs your attention. Per-session mute still applies."
-          >
+          <Row title="Notifications" description="Muted sessions stay silent.">
             <Toggle
-              label="Enable notifications"
+              label="Notifications"
               checked={s.notificationsEnabled}
               onChange={(v) => void updateSettings({ notificationsEnabled: v })}
             />
           </Row>
           {s.notificationsEnabled && (
-            <StackedRow
-              title="Notify when"
-              description="What makes a session raise a toast."
-              hint={NOTIFY_ON_HINTS[s.notifyOn]}
-            >
-              <Segmented
-                label="Notify when"
-                options={NOTIFY_ON_OPTIONS}
-                value={s.notifyOn}
-                onChange={(v) => void updateSettings({ notifyOn: v })}
-              />
-            </StackedRow>
+            <>
+              <StackedRow title="Notify when" hint={NOTIFY_ON_HINTS[s.notifyOn]}>
+                <Segmented
+                  label="Notify when"
+                  options={NOTIFY_ON_OPTIONS}
+                  value={s.notifyOn}
+                  onChange={(v) => void updateSettings({ notifyOn: v })}
+                />
+              </StackedRow>
+              <Row
+                title="Quiet while streaming"
+                description="While this PC hosts a Steam Remote Play stream."
+              >
+                <Toggle
+                  label="Quiet while streaming"
+                  checked={s.silenceWhileStreaming}
+                  onChange={(v) => void updateSettings({ silenceWhileStreaming: v })}
+                />
+              </Row>
+            </>
           )}
-          <Row
-            title="Silence while streaming"
-            description="No toasts while this PC hosts a Steam Remote Play stream, so they don't appear on the TV."
-          >
-            <Toggle
-              label="Silence while streaming"
-              checked={s.silenceWhileStreaming}
-              onChange={(v) => void updateSettings({ silenceWhileStreaming: v })}
-            />
-          </Row>
         </Section>
 
         <Section title="Window">
           <StackedRow
-            title="Pin behavior"
-            description="How the dock stacks against other windows."
+            title="Pin"
+            hint={PIN_MODES.find((m) => m.value === s.pinMode)?.hint}
           >
             <Segmented
-              label="Pin behavior"
+              label="Pin"
               options={PIN_MODES}
               value={s.pinMode}
               onChange={(v) => void updateSettings({ pinMode: v })}
             />
           </StackedRow>
-          <Row
-            title="Launch at startup"
-            description="Start Claude Dock automatically when you log in."
-          >
+          <Row title="Start at login">
             <Toggle
-              label="Launch at startup"
+              label="Start at login"
               checked={s.autostart}
               onChange={(v) => void updateSettings({ autostart: v })}
             />
@@ -413,17 +394,14 @@ export default function SettingsApp() {
         </Section>
 
         <Section title="Terminal">
-          <Row
-            title="Auto-run claude"
-            description="Type `claude` into newly created dock terminals."
-          >
+          <Row title="Auto-run claude" description="Start Claude in each new terminal.">
             <Toggle
               label="Auto-run claude"
               checked={s.autoRunClaude}
               onChange={(v) => void updateSettings({ autoRunClaude: v })}
             />
           </Row>
-          <Row title="Font size" description={`${FONT_MIN}–${FONT_MAX} px.`}>
+          <Row title="Font size">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -458,10 +436,10 @@ export default function SettingsApp() {
           </Row>
           <StackedRow
             title="Media strip"
-            description="Images from the terminal's Claude session, under the terminal: screenshots you paste and images Claude reads."
+            description="Images from this terminal's Claude session, under the terminal."
             hint={
               s.mediaStrip === "expanded"
-                ? "The strip keeps its height even with no images, so a new image never resizes the terminal."
+                ? "Keeps its height when empty, so a new image doesn't resize the terminal."
                 : undefined
             }
           >

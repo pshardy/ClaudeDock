@@ -1,6 +1,6 @@
-// The default position and size of the dock: "Set Default Position and Size"
-// and "Reset to Default Position and Size" in Settings, and "Reset to Default
-// Position" in the tray menu.
+// The default position and size of the dock: the "Save", "Save for all" and
+// "Restore" buttons under Settings > Default layout, and "Restore Default
+// Layout" in the tray menu.
 //
 // The default is the visible rects of the panel and the terminal viewport,
 // stored in `Settings::default_layout`. Resetting moves the panel back to its

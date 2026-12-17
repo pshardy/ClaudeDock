@@ -372,20 +372,20 @@ export function SessionRow({
           <span
             title={
               session.plan_review
-                ? "Plans open in a window for this session, overriding the Plan review setting — right-click to change"
-                : "Plans are answered in this session's terminal, overriding the Plan review setting — right-click to change"
+                ? "Plans open in a window for this session, overriding the Plan window setting. Right-click to change."
+                : "Plans are answered in this session's terminal, overriding the Plan window setting. Right-click to change."
             }
             className="text-muted-foreground"
           >
             {session.plan_review ? (
               <FileText
                 className="h-3.5 w-3.5"
-                aria-label="Plan review overridden: opens in a window"
+                aria-label="Plan window overridden: opens in a window"
               />
             ) : (
               <FileX
                 className="h-3.5 w-3.5"
-                aria-label="Plan review overridden: answered in its terminal"
+                aria-label="Plan window overridden: answered in its terminal"
               />
             )}
           </span>

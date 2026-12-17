@@ -68,8 +68,8 @@ pub struct Settings {
     /// session is close to compaction.
     pub show_session_model: bool,
     /// The default position and size of the panel and the terminal viewport,
-    /// saved by "Set Default Position and Size" and restored by "Reset to
-    /// Default Position and Size". `None` until the user saves one. A terminal
+    /// saved by "Save" under Settings > Default layout and restored by
+    /// "Restore". `None` until the user saves one. A terminal
     /// with no remembered geometry of its own, such as a new one, also opens
     /// at this viewport's offset from the panel. Not part of `SettingsPatch`,
     /// because `set_default_layout` is its only writer.

@@ -25,19 +25,10 @@ import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
+import { PIN_MODES } from "@/lib/pinModes";
 import { seedWithRetry } from "@/lib/seed";
 import { useUsage } from "@/store/usage";
 import type { ConsentState, Session, TerminalsPayload, UsageState } from "@/types";
-
-// Pin behavior. "always" floats above every window; "smart" floats but yields
-// below whichever window you're actively using; "off" is a normal window. The
-// backend (win::topmost) enforces it; the persisted choice lives in the shared
-// settings store (also editable from the Settings window).
-const PIN_MODES: { value: "always" | "smart" | "off"; label: string; hint: string }[] = [
-  { value: "always", label: "Always on top", hint: "Float above every window." },
-  { value: "smart", label: "Smart", hint: "Yield to the window you're using." },
-  { value: "off", label: "Unpinned", hint: "Normal window — others can cover it." },
-];
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);

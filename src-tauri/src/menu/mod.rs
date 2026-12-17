@@ -197,7 +197,7 @@ fn plan_submenu<R: Runtime>(
     session_id: &str,
     row: &Row,
 ) -> tauri::Result<Submenu<R>> {
-    // What the global Plan review setting alone would say for this session —
+    // What the global Plan window setting alone would say for this session —
     // the same rule the hook path runs, with the override left out.
     let scope = plan_scope(app);
     let inherited = plan::decide_review(&scope, Some((None, row.dock_terminal))).is_yes();
@@ -274,7 +274,7 @@ fn shared<T: PartialEq>(values: impl IntoIterator<Item = T>) -> Option<T> {
     it.all(|v| v == first).then_some(first)
 }
 
-/// The global Plan review setting, or the built-in default when settings are
+/// The global Plan window setting, or the built-in default when settings are
 /// unreadable. Shared by both menus so they can't disagree about it.
 fn plan_scope<R: Runtime>(app: &AppHandle<R>) -> String {
     app.try_state::<SettingsStore>()
