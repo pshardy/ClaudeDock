@@ -20,8 +20,6 @@ dist-ssr
 
 # Ad-hoc debug screenshots (repo root only; real icons live under src-tauri/icons)
 /*.png
-# The README screenshot is the one root image that is tracked.
-!/ClaudeDockImage.png
 
 # Editor directories and files
 .vscode/*

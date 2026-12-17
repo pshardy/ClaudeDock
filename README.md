@@ -2,7 +2,7 @@
 
 Claude Dock is a small Windows panel that shows every Claude Code session on your machine and what each one is doing. It can also run Claude in terminals that open beside the panel.
 
-![Claude Dock: the session list on the left and an embedded terminal on the right](ClaudeDockImage.png)
+![Claude Dock: the session list on the left and an embedded terminal on the right](docs/images/ClaudeDockImage.png)
 
 ## What it does
 
@@ -12,6 +12,10 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 - Shows your weekly plan usage and when it resets.
 - Shows the images and videos a session produces, and can open a session's plan in its own window for review.
 - Lives in the system tray. The panel can stay on top of other windows, or not.
+
+To open a Claude terminal in a folder, drag the + button beside Terminals onto that folder in File Explorer. You can also drag a folder from Explorer and drop it anywhere on the dock.
+
+![Dragging the + button onto a folder in File Explorer opens a Claude terminal in that folder](docs/images/ClaudeDockNewTerminal.gif)
 
 The first time it runs, Claude Dock asks before it adds its hooks to your Claude Code `settings.json`. It backs up that file before changing it.
 
