@@ -1,8 +1,9 @@
 [package]
 name = "claudedock"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "A Windows tray app that shows all your Claude Code sessions in one docked panel"
+authors = ["pshardy"]
+license = "MIT"
 edition = "2021"
 # The crate ships two binaries: the app (`claudedock`, from src/main.rs) and the
 # bundled hook helper (`claude-dock-hook`, from src/bin/). `tauri dev` runs a bare

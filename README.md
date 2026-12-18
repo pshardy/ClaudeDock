@@ -63,3 +63,7 @@ For development, run `dev.bat` instead. It starts a debug build that can run bes
 ## Scripting
 
 Scripts and Claude sessions can open and close dock terminals with `claude-dock-ctl.exe`, or through the named pipe `\\.\pipe\claude-dock`. See [docs/terminal-api.md](docs/terminal-api.md), or run `claude-dock-ctl --help`.
+
+## License
+
+Claude Dock is released under the [MIT License](LICENSE).
