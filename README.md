@@ -52,7 +52,7 @@ Don't restore `settings.json.bak` for this. It holds the file as it was before t
 
 - Windows 10 or 11
 - [Claude Code](https://claude.com/claude-code)
-- To build it: [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/) 10
+- To build it: [Rust](https://rustup.rs/) 1.88 or later, [Node.js](https://nodejs.org/) 20.19 or later in version 20, or 22.12 or later, and [pnpm](https://pnpm.io/) 10
 
 ## Build and run
 

@@ -1,6 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
-@import "shadcn/tailwind.css";
+@import "./shadcn.css";
 @import "@fontsource-variable/geist";
 /* Prose styling for rendered plan markdown (the `plan` window). Tailwind v4
    loads plugins from CSS, not a config file. */
