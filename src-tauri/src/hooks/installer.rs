@@ -1,8 +1,9 @@
-// Idempotent merge of our hook entries into settings.json, with a safe write.
+// Idempotent merge of our hook entries into settings.json, and their removal,
+// both with a safe write.
 //
 // Safety contract (the plan's highest-impact "don't corrupt the user's config"
 // risk): never overwrite on parse failure (a non-JSON settings.json aborts the
-// install untouched); back up the original to settings.json.bak before the
+// install or removal untouched); back up the original to settings.json.bak before the
 // first mutation; write to settings.json.new + fsync + atomic rename so a crash
 // mid-write can't truncate the live file.
 
@@ -76,11 +77,7 @@ pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, Str
             };
             let mut rewrite_group_matcher = false;
             for hook in hook_list.iter_mut() {
-                let is_ours = hook
-                    .get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(|c| c.contains(MARKER));
-                if !is_ours {
+                if !is_ours(hook) {
                     continue;
                 }
                 found = true;
@@ -181,6 +178,80 @@ pub fn install(settings_path: &Path, helper: &Path) -> Result<InstallReport, Str
     })
 }
 
+/// Removes every entry of ours from settings.json and returns their names: the
+/// hook events, and "statusLine" for the status line. Entries that belong to
+/// the user or to another tool stay as they are. When there is nothing of ours
+/// to remove, the file is not written and the list is empty.
+pub fn uninstall(settings_path: &Path) -> Result<Vec<String>, String> {
+    let mut root = read_settings(settings_path)?;
+    let removed = strip_entries(&mut root);
+    if !removed.is_empty() {
+        atomic_write(settings_path, &root)?;
+    }
+    Ok(removed)
+}
+
+/// Whether settings.json holds any entry that `uninstall` would remove. This
+/// reads the file and never changes it.
+pub fn is_installed(settings_path: &Path) -> Result<bool, String> {
+    let mut root = read_settings(settings_path)?;
+    Ok(!strip_entries(&mut root).is_empty())
+}
+
+/// Whether a hook object, or the `statusLine` object, runs our helper.
+fn is_ours(entry: &Value) -> bool {
+    entry
+        .get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(|c| c.contains(MARKER))
+}
+
+/// Removes our entries from parsed settings and returns their names, as
+/// `uninstall` describes. It looks under every event instead of only
+/// `HOOK_EVENTS`, so it also finds a hook that an older version installed. A
+/// group, an event or the `hooks` object is removed only if taking our entries
+/// out left it empty.
+fn strip_entries(root: &mut Value) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Some(obj) = root.as_object_mut() else {
+        return removed;
+    };
+
+    if let Some(hooks) = obj.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        hooks.retain(|event, groups| {
+            let Some(groups) = groups.as_array_mut() else {
+                return true;
+            };
+            let mut found = false;
+            groups.retain_mut(|group| {
+                let Some(list) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+                    return true;
+                };
+                let before = list.len();
+                list.retain(|hook| !is_ours(hook));
+                if list.len() == before {
+                    return true;
+                }
+                found = true;
+                !list.is_empty()
+            });
+            if found {
+                removed.push(event.to_string());
+            }
+            !found || !groups.is_empty()
+        });
+        if !removed.is_empty() && hooks.is_empty() {
+            obj.remove("hooks");
+        }
+    }
+
+    if obj.get("statusLine").is_some_and(is_ours) {
+        obj.remove("statusLine");
+        removed.push(STATUSLINE_EVENT.to_string());
+    }
+    removed
+}
+
 /// Read + parse settings.json. Missing or empty file → empty object (a fresh
 /// install). A non-empty file that fails to parse is an error: we must not
 /// clobber a config we don't understand.
@@ -229,7 +300,7 @@ fn atomic_write(path: &Path, root: &Value) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::install;
+    use super::{install, is_installed, uninstall};
     use crate::hooks::{verifier, HELPER_EXE, HOOK_EVENTS};
     use std::path::{Path, PathBuf};
 
@@ -386,6 +457,97 @@ mod tests {
             .iter()
             .any(|g| g["hooks"][0]["command"] == "echo hi");
         assert!(kept_echo, "user's own hook must survive");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_restores_the_settings_from_before_the_install() {
+        let dir = temp_dir("uninstall");
+        let settings = dir.join("settings.json");
+        let original = r#"{"model":"sonnet","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#;
+        std::fs::write(&settings, original).unwrap();
+        let before = read_json(&settings);
+
+        install(&settings, &helper(&dir)).unwrap();
+        assert!(is_installed(&settings).unwrap());
+
+        let removed = uninstall(&settings).unwrap();
+        assert_eq!(removed.len(), ALL_ENTRIES);
+        assert_eq!(read_json(&settings), before);
+        assert!(!is_installed(&settings).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_after_a_fresh_install_leaves_an_empty_object() {
+        let dir = temp_dir("uninstall_fresh");
+        let settings = dir.join("settings.json");
+
+        install(&settings, &helper(&dir)).unwrap();
+        uninstall(&settings).unwrap();
+        assert_eq!(read_json(&settings), serde_json::json!({}));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_keeps_a_user_hook_in_the_same_group_and_finds_unknown_events() {
+        let dir = temp_dir("uninstall_mixed");
+        let settings = dir.join("settings.json");
+        // The user added a hook to our group, an older version used an event
+        // we no longer register, and the user left an event list empty.
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{
+                "Stop":[{"hooks":[
+                    {"type":"command","command":"\"C:\\x\\claude-dock-hook.exe\" Stop"},
+                    {"type":"command","command":"echo hi"}]}],
+                "OldEvent":[{"hooks":[
+                    {"type":"command","command":"\"C:\\x\\claude-dock-hook.exe\" OldEvent"}]}],
+                "PreCompact":[]},
+                "statusLine":{"type":"command","command":"my-statusline.exe"}}"#,
+        )
+        .unwrap();
+
+        let mut removed = uninstall(&settings).unwrap();
+        removed.sort();
+        assert_eq!(removed, ["OldEvent", "Stop"]);
+        assert_eq!(
+            read_json(&settings),
+            serde_json::json!({
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}],
+                    "PreCompact": []
+                },
+                "statusLine": {"type": "command", "command": "my-statusline.exe"}
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_writes_nothing_when_there_is_nothing_to_remove() {
+        let dir = temp_dir("uninstall_noop");
+        let settings = dir.join("settings.json");
+
+        assert!(uninstall(&settings).unwrap().is_empty());
+        assert!(!settings.exists(), "a missing file must not be created");
+
+        let text = r#"{"hooks":{},"model":"sonnet"}"#;
+        std::fs::write(&settings, text).unwrap();
+        assert!(uninstall(&settings).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+        assert!(!settings.with_file_name("settings.json.bak").exists());
+
+        std::fs::write(&settings, "{ not valid json ").unwrap();
+        assert!(uninstall(&settings).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "{ not valid json "
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

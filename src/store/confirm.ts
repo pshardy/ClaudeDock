@@ -1,11 +1,11 @@
-// The one confirmation popover the panel can show at a time. Code that needs a
+// The one confirmation popover a window can show at a time. Code that needs a
 // yes or no from the user calls `askConfirm`, which opens the popover and
-// resolves when the user answers. ConfirmPopover, mounted once in App, renders
-// the open request.
+// resolves when the user answers. ConfirmPopover renders the open request, so
+// a window that calls `askConfirm` must mount it once. App and SettingsApp do.
 
 import { create } from "zustand";
 
-/** Where the popover opens, in CSS pixels from the top left of the panel's
+/** Where the popover opens, in CSS pixels from the top left of the window's
  *  viewport. */
 export interface ConfirmAnchor {
   x: number;

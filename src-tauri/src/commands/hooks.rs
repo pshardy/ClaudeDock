@@ -1,4 +1,5 @@
-// Frontend-facing hook commands backing the first-run consent flow (Phase 4).
+// Frontend-facing hook commands backing the first-run consent flow (Phase 4)
+// and the Settings window's "Remove" button.
 //
 // On launch the panel calls `hook_consent_state`. If it reports "needs_consent"
 // the panel shows ConsentDialog with the exact commands we'd write, and the user
@@ -6,6 +7,8 @@
 // drops a marker in the app data dir so we don't nag every launch; once the
 // hooks are actually present-and-current the state reads "ok" regardless of the
 // marker, so a later manual/menu install silently satisfies the prompt too.
+// `remove_hooks` drops the same marker, so the next launch does not offer to
+// install the hooks the user just removed.
 //
 // The heavy lifting (idempotent merge, atomic write, read-only verify) stays in
 // `crate::hooks`; these are thin wrappers that also own the consent marker, which
@@ -44,7 +47,7 @@ pub struct ConsentState {
     pub detail: String,
 }
 
-/// Marker file recording an explicit user skip. Presence = "don't prompt".
+/// Marker file recording an explicit user skip or removal. Presence = "don't prompt".
 fn skip_marker(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .app_data_dir()
@@ -56,6 +59,11 @@ fn skip_marker(app: &AppHandle) -> Option<PathBuf> {
 /// release build, and installing would point its hooks at the debug helper.
 const DEBUG_INSTALL_REFUSED: &str = "Debug build: hooks are not installed, because that \
      would repoint the release build's hooks in settings.json at the debug helper.";
+
+/// Why a debug build does not remove hooks. The hooks in settings.json belong
+/// to the release build.
+const DEBUG_REMOVE_REFUSED: &str = "Debug build: hooks are not removed, because the \
+     ones in settings.json belong to the release build.";
 
 /// Report whether the consent dialog should show, and the data to show in it.
 #[tauri::command]
@@ -109,7 +117,7 @@ pub fn hook_consent_state(app: AppHandle) -> ConsentState {
             } else if skip_marker(&app).map(|p| p.exists()).unwrap_or(false) {
                 (
                     "skipped",
-                    "Hook setup was skipped; install later from the tray menu.".to_string(),
+                    "Hooks were skipped or removed; install them from the tray menu.".to_string(),
                 )
             } else {
                 ("needs_consent", st.summary())
@@ -175,16 +183,52 @@ pub fn install_hooks(app: AppHandle) -> Result<String, String> {
     }
 }
 
+/// Whether Claude Code's settings.json holds any entry that `remove_hooks`
+/// would remove. Fails when the file cannot be read or is not valid JSON.
+#[tauri::command]
+pub fn hooks_installed(app: AppHandle) -> Result<bool, String> {
+    let settings = hooks::settings_path(&app).ok_or("Could not resolve settings.json.")?;
+    installer::is_installed(&settings)
+}
+
+/// Remove our hooks and status line from Claude Code's settings.json, and
+/// record a skip so the next launch does not offer to install them again. The
+/// user can still install them from the tray menu.
+#[tauri::command]
+pub fn remove_hooks(app: AppHandle) -> Result<(), String> {
+    if crate::devbuild::IS_DEBUG {
+        logging::log("hook removal refused: debug build");
+        return Err(DEBUG_REMOVE_REFUSED.into());
+    }
+    let settings = hooks::settings_path(&app).ok_or("Could not resolve settings.json.")?;
+    match installer::uninstall(&settings) {
+        Ok(removed) => logging::log(&format!("hook removal OK: removed={removed:?}")),
+        Err(e) => {
+            logging::log(&format!("hook removal FAILED (settings.json untouched): {e}"));
+            return Err(e);
+        }
+    }
+    write_skip_marker(&app).map_err(|e| {
+        logging::log(&format!("hook removal: {e}"));
+        format!("The hooks are removed, but the dock will offer to install them at its next start. {e}")
+    })
+}
+
 /// Record that the user declined the first-run install so we stop prompting.
 #[tauri::command]
 pub fn skip_hook_consent(app: AppHandle) -> Result<(), String> {
-    let Some(marker) = skip_marker(&app) else {
+    write_skip_marker(&app)?;
+    logging::log("hook consent skipped by user");
+    Ok(())
+}
+
+/// Create the marker file that `skip_marker` names.
+fn write_skip_marker(app: &AppHandle) -> Result<(), String> {
+    let Some(marker) = skip_marker(app) else {
         return Err("Could not resolve the app data directory.".into());
     };
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&marker, b"skipped\n").map_err(|e| format!("Could not record the skip: {e}"))?;
-    logging::log("hook consent skipped by user");
-    Ok(())
+    std::fs::write(&marker, b"skipped\n").map_err(|e| format!("Could not record the skip: {e}"))
 }

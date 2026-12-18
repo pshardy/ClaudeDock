@@ -67,8 +67,8 @@ export function ConsentDialog({
           To know the moment a Claude session needs you — and how much of your plan
           it&rsquo;s using — Claude Dock adds hooks and a status line entry to your
           Claude settings. They run a small bundled helper that reports session
-          events and plan usage locally — no network, no AI calls. Remove them any
-          time by editing <code className={code}>settings.json</code>.
+          events and plan usage locally — no network, no AI calls. You can remove
+          them any time in Settings.
         </p>
 
         <div className="flex items-start gap-2 rounded-md border border-amber-400/30 bg-amber-400/10 p-2 text-xs leading-relaxed text-amber-200">

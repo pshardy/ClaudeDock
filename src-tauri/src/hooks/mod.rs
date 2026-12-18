@@ -18,8 +18,9 @@
 //
 // Install is user-driven: the first-run consent dialog and the tray's
 // "Install / update Claude hooks" item both route through the `install_hooks`
-// command (commands::hooks). We never mutate settings.json on startup — the
-// startup pass is the read-only verifier below.
+// command (commands::hooks). Removal is user-driven too: the Settings window's
+// "Remove" button calls the `remove_hooks` command. We never mutate
+// settings.json on startup — the startup pass is the read-only verifier below.
 
 pub mod installer;
 pub mod verifier;

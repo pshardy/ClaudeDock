@@ -5,9 +5,12 @@
 // change made here or in the tray (autostart) or the header (pin) reflects
 // everywhere immediately.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ConfirmPopover } from "@/components/ConfirmPopover";
 import { PIN_MODES } from "@/lib/pinModes";
+import { anchorOf, askConfirm } from "@/store/confirm";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import type { AppSettings, DefaultLayout, PixelRect } from "@/types";
 
@@ -283,6 +286,86 @@ function DefaultLayoutControls({ layout }: { layout: DefaultLayout | null }) {
   );
 }
 
+/** The "Hooks and status line" row: a button that removes the dock's entries
+ *  from Claude Code's settings.json, after a confirmation. The window is only
+ *  hidden when it closes, and the hooks can change outside it, so the row
+ *  checks settings.json again each time the window gets focus. */
+function ClaudeHooksControls() {
+  /** Null until the first check finishes, or when the check failed. */
+  const [installed, setInstalled] = useState<boolean | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  /** Why the last removal failed. A later check does not clear it, so it is
+   *  still there after the user switches to another window and back. */
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const check = async () => {
+    try {
+      setInstalled(await invoke<boolean>("hooks_installed"));
+      setCheckError(null);
+    } catch (e) {
+      setInstalled(null);
+      setCheckError(String(e));
+    }
+  };
+
+  useEffect(() => {
+    void check();
+    const pending = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (focused) void check();
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  const remove = async (e: React.MouseEvent) => {
+    const ok = await askConfirm({
+      anchor: anchorOf(e),
+      title: "Remove the hooks?",
+      message:
+        "The dock will stop showing plans and updating plan usage, models and context. It won't notify you when a turn finishes, and session states will be less accurate. Hooks from other tools stay.",
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    setRemoveError(null);
+    try {
+      await invoke("remove_hooks");
+    } catch (err) {
+      setRemoveError(String(err));
+    }
+    await check();
+    setBusy(false);
+  };
+
+  const error = removeError ?? checkError;
+
+  return (
+    <div>
+      <Row
+        title="Hooks and status line"
+        description={
+          installed === false
+            ? "Not installed. To install them, right-click the tray icon."
+            : "The dock's entries in Claude Code's settings.json."
+        }
+      >
+        <button
+          type="button"
+          disabled={busy || !installed}
+          onClick={(e) => void remove(e)}
+          className="rounded-md border border-border px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-40 disabled:hover:bg-transparent"
+        >
+          Remove
+        </button>
+      </Row>
+      {error && <p className="break-words pb-2.5 text-xs text-destructive">{error}</p>}
+    </div>
+  );
+}
+
 export default function SettingsApp() {
   useSettingsSync();
   const settings = useSettings((s) => s.settings);
@@ -451,7 +534,13 @@ export default function SettingsApp() {
             />
           </StackedRow>
         </Section>
+
+        <Section title="Claude Code">
+          <ClaudeHooksControls />
+        </Section>
       </div>
+
+      <ConfirmPopover />
     </main>
   );
 }

@@ -223,6 +223,8 @@ pub fn run() {
             commands::hooks::hook_consent_state,
             commands::hooks::install_hooks,
             commands::hooks::skip_hook_consent,
+            commands::hooks::hooks_installed,
+            commands::hooks::remove_hooks,
             commands::plan::plan_get,
             commands::plan::plan_accept,
             commands::plan::plan_reject,

@@ -38,12 +38,13 @@ The hooks are how the dock learns what each session is doing. One of them, on pl
 
 The usage numbers come from Claude Code's status line, so the dock also sets `statusLine` to its own helper. If you already have a status line of your own, the dock leaves it alone, and the usage display stays empty.
 
-To remove Claude Dock from Claude Code:
+To remove Claude Dock from Claude Code, open the dock's Settings and click **Remove** under **Claude Code**. This removes the dock's hooks and its status line, and keeps everything else in the file. The dock doesn't offer to install them again when it starts, but you can do that from the tray menu.
 
-1. Quit the dock, and turn off **Start at login** in its Settings if it is on. Otherwise it offers to install the hooks again the next time it starts.
-2. Open `~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` if you set that variable.
-3. Under `hooks`, delete each group that has a command containing `claude-dock-hook`. Then delete any event whose list is now empty.
-4. Delete the `statusLine` entry if its command contains `claude-dock-hook`.
+If you have already deleted the dock, remove its entries by hand:
+
+1. Open `~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` if you set that variable.
+2. Under `hooks`, delete each hook whose command contains `claude-dock-hook`. Then delete any group or event that is now empty.
+3. Delete the `statusLine` entry if its command contains `claude-dock-hook`.
 
 Don't restore `settings.json.bak` for this. It holds the file as it was before the dock's most recent change, not before its first one.
 

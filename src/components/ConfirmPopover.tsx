@@ -1,15 +1,16 @@
-// The panel's confirmation popover, opened by `askConfirm` in @/store/confirm.
-// It uses the panel's theme, and it opens where the user clicked, so the
-// answer is a short mouse move away. useTerminalActions uses it before it
-// closes or promotes a dock terminal.
+// The confirmation popover, opened by `askConfirm` in @/store/confirm. It uses
+// the dock's theme, and it opens where the user clicked, so the answer is a
+// short mouse move away. The panel and the Settings window each mount one. The
+// panel asks before it closes or promotes a dock terminal, and the Settings
+// window asks before it removes the hooks.
 //
 // Placement: the popover's title line covers the click point, which sits
 // CLICK_INSET_X in from the popover's right edge, because the buttons that open
 // it are at the right end of their row. The confirm button is then a little
 // below and to the left of the pointer, but never under it. The second click
 // of a double-click lands on the title, which does nothing. If the popover
-// would run past the bottom of the panel, it opens above the click point
-// instead. It always stays MARGIN inside the panel's edges.
+// would run past the bottom of the window, it opens above the click point
+// instead. It always stays MARGIN inside the window's edges.
 //
 // Escape, Cancel, or a click outside the popover cancels. A click outside in
 // the first DISMISS_GRACE_MS is ignored, so the second click of a double-click
@@ -21,7 +22,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useConfirm, type OpenConfirm } from "@/store/confirm";
 
-/** Smallest distance between the popover and the panel's edges, in px. */
+/** Smallest distance between the popover and the window's edges, in px. */
 const MARGIN = 8;
 /** How far the click point sits in from the popover's right edge, in px. */
 const CLICK_INSET_X = 20;
@@ -66,7 +67,7 @@ function Popover({ req }: { req: OpenConfirm }) {
     });
   }, [req.anchor]);
 
-  // Escape cancels from anywhere in the panel. The listener is on the window,
+  // Escape cancels from anywhere in the window. The listener is on the window,
   // so it works even if focus has left the popover.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
