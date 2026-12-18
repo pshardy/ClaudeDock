@@ -5,8 +5,8 @@
 // The source is `~/.claude/projects`, which holds one directory per working
 // directory Claude has run in. That directory's NAME cannot be turned back into
 // a path: `jsonl_infer::encode_cwd` maps every non-alphanumeric character to
-// '-', so "D:\Dev\ClaudeDock" and "D-Dev-ClaudeDock" encode identically. We read
-// the real `cwd` back out of a transcript record instead, which is exact.
+// '-', so "C:\Projects\My-App" and "C:\Projects\My App" encode identically. We
+// read the real `cwd` back out of a transcript record instead, which is exact.
 //
 // The list is built on demand, when the user opens the menu. It costs one
 // directory walk plus one small read per project, and nothing needs it while the
@@ -354,9 +354,9 @@ mod tests {
 
     #[test]
     fn leaf_and_tidy_handle_roots_and_separators() {
-        assert_eq!(tidy("D:/Dev/ClaudeDock//"), r"D:\Dev\ClaudeDock");
+        assert_eq!(tidy("C:/Projects/ClaudeDock//"), r"C:\Projects\ClaudeDock");
         assert_eq!(tidy(r"C:\"), r"C:\");
-        assert_eq!(leaf(r"D:\Dev\ClaudeDock"), "ClaudeDock");
+        assert_eq!(leaf(r"C:\Projects\ClaudeDock"), "ClaudeDock");
         assert_eq!(leaf(r"C:\"), "C:");
     }
 }

@@ -95,8 +95,8 @@ Keep `id`, because it is the handle that `term close` takes. `shell_pid` is the 
 PowerShell, starting a script that launches a Claude session, and closing it later:
 
 ```powershell
-# The folder that holds claudedock.exe. Inside a dock terminal, use $env:CLAUDE_DOCK_CTL instead.
-$ctl = 'D:\Dev\ClaudeDock\src-tauri\target\release\claude-dock-ctl.exe'
+# The path of claude-dock-ctl.exe, which sits beside claudedock.exe. Inside a dock terminal, use $env:CLAUDE_DOCK_CTL instead.
+$ctl = 'C:\Projects\ClaudeDock\src-tauri\target\release\claude-dock-ctl.exe'
 $t = & $ctl term open --cwd 'D:\Dev\MyRepo' --title 'Agent 3' --command '.\start-agent.ps1 -Task 3' | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'Claude Dock did not open the terminal' }
 # ... later ...
@@ -112,7 +112,7 @@ PowerShell, using the `--` form so that no quoting is needed for the arguments:
 Bash (Git Bash on Windows):
 
 ```bash
-CTL=/d/Dev/ClaudeDock/src-tauri/target/release/claude-dock-ctl.exe
+CTL=/c/Projects/ClaudeDock/src-tauri/target/release/claude-dock-ctl.exe
 out=$("$CTL" term open --cwd /d/Dev/MyRepo --command 'claude "review the last commit"')
 id=$(printf '%s' "$out" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 "$CTL" term close "$id"

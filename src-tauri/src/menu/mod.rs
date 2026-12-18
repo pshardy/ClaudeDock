@@ -710,13 +710,13 @@ mod tests {
     /// the generation are each cut off the front, and everything left is the key.
     #[test]
     fn group_ids_round_trip_a_path_with_a_drive_colon() {
-        let id = group_item_id("plan-window", 7, "d:\\dev\\claudedock");
+        let id = group_item_id("plan-window", 7, "c:\\projects\\claudedock");
         let rest = id.strip_prefix(GROUP_PREFIX).expect("prefix");
         let (action, rest) = rest.split_once(':').expect("action");
         let (generation, key) = rest.split_once(':').expect("generation");
         assert_eq!(action, "plan-window");
         assert_eq!(generation.parse::<u64>().unwrap(), 7);
-        assert_eq!(key, "d:\\dev\\claudedock");
+        assert_eq!(key, "c:\\projects\\claudedock");
     }
 
     /// The two prefixes have to be told apart before either is parsed, or a

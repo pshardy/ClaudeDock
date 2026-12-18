@@ -24,7 +24,7 @@ export function sessionName(
   );
 }
 
-/** Everything above the last segment — "D:\Dev" for "D:\Dev\ClaudeDock".
+/** Everything above the last segment — "C:\Projects" for "C:\Projects\ClaudeDock".
  *  Empty when the path has no parent. A bare drive keeps its separator, so it
  *  reads "D:\" rather than "D:". */
 export function parentPath(path: string): string {

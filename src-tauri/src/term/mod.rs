@@ -1624,7 +1624,7 @@ mod tests {
         cmd.env("CLAUDE_CODE_CHILD_SESSION", "1");
         cmd.env("CLAUDE_CODE_MESSAGING_TOKEN", "secret");
         cmd.env("CLAUDECODE", "1");
-        cmd.env("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome");
+        cmd.env("CLAUDE_CONFIG_DIR", r"D:\ClaudeConfig");
         cmd.env("CLAUDE_CODE_USE_BEDROCK", "1");
         clear_parent_session_env(&mut cmd);
         assert!(cmd.get_env("CLAUDE_CODE_CHILD_SESSION").is_none());
@@ -1647,7 +1647,7 @@ mod tests {
             ("claudecode", "1"),
             ("CLAUDE_CODE_SESSION_ID", "abc"),
             ("force_hyperlink", "0"),
-            ("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome"),
+            ("CLAUDE_CONFIG_DIR", r"D:\ClaudeConfig"),
         ]);
         let extra = pairs(&[("FORCE_HYPERLINK", "1"), ("CLAUDE_DOCK_TERMINAL_ID", "t1-0")]);
         let env = build_env(base.into_iter(), extra);
@@ -1655,7 +1655,7 @@ mod tests {
             env,
             pairs(&[
                 ("Path", r"C:\bin"),
-                ("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome"),
+                ("CLAUDE_CONFIG_DIR", r"D:\ClaudeConfig"),
                 ("FORCE_HYPERLINK", "1"),
                 ("CLAUDE_DOCK_TERMINAL_ID", "t1-0"),
             ])
@@ -1667,9 +1667,9 @@ mod tests {
     #[test]
     fn term_meta_round_trips_and_tolerates_missing_fields() {
         let meta = TermMeta {
-            cwd: r"D:\Dev\ClaudeDock".into(),
+            cwd: r"C:\Projects\ClaudeDock".into(),
             title: "ClaudeDock (2)".into(),
-            repo_root: Some(r"D:\Dev\ClaudeDock".into()),
+            repo_root: Some(r"C:\Projects\ClaudeDock".into()),
             created_at: 1_700_000_000_000,
             linked: false,
             geometry: Some([[10, 20, 800, 600], [0, 0, 300, 900]]),
@@ -1692,7 +1692,7 @@ mod tests {
 
     #[test]
     fn default_title_is_the_leaf_folder() {
-        assert_eq!(default_title("D:\\Dev\\ClaudeDock"), "ClaudeDock");
+        assert_eq!(default_title("C:\\Projects\\ClaudeDock"), "ClaudeDock");
         assert_eq!(default_title("C:\\"), "C:");
     }
 }

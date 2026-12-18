@@ -2325,7 +2325,7 @@ mod tests {
         other.cwd = r"C:\AppData\com.claudedock.dev\refresh-devbuild".into();
         let mut real = test_fused().snap;
         real.session_id = "real".into();
-        real.cwd = r"D:\Dev\ClaudeDock".into();
+        real.cwd = r"C:\Projects\ClaudeDock".into();
         let mut foreign = HashSet::new();
         let out = hide_refresh(vec![other, real], &reg, &roots, &mut foreign);
         assert_eq!(out.len(), 1);

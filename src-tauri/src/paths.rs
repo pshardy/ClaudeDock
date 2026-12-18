@@ -42,8 +42,8 @@ mod tests {
     // keep the set and unset sequences from interleaving across test threads.
     #[test]
     fn env_var_is_read_trimmed_and_empty_means_unset() {
-        std::env::set_var("CLAUDE_CONFIG_DIR", r"D:\ClaudeHome");
-        assert_eq!(from_env(), Some(std::path::PathBuf::from(r"D:\ClaudeHome")));
+        std::env::set_var("CLAUDE_CONFIG_DIR", r"D:\ClaudeConfig");
+        assert_eq!(from_env(), Some(std::path::PathBuf::from(r"D:\ClaudeConfig")));
 
         std::env::set_var("CLAUDE_CONFIG_DIR", "   ");
         assert_eq!(from_env(), None, "whitespace-only must read as unset");

@@ -958,7 +958,7 @@ mod tests {
         assert!(is_hidden_cwd(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh\sub", &roots));
         // A sibling whose name only starts with a root's name is not hidden.
         assert!(!is_hidden_cwd(r"C:\Users\u\AppData\Roaming\com.claudedock.dev\refresh2", &roots));
-        assert!(!is_hidden_cwd(r"D:\Dev\ClaudeDock", &roots));
+        assert!(!is_hidden_cwd(r"C:\Projects\ClaudeDock", &roots));
     }
 
     /// `plan` with the fixed timing knobs; tests vary only the interesting axes

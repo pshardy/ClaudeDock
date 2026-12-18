@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn encode_cwd_matches_claude_layout() {
         assert_eq!(encode_cwd(r"d:\Dev\My Projects\WebApp"), "d--Dev-My-Projects-WebApp");
-        assert_eq!(encode_cwd(r"D:\Dev\ClaudeDock"), "D--Dev-ClaudeDock");
+        assert_eq!(encode_cwd(r"C:\Projects\ClaudeDock"), "C--Projects-ClaudeDock");
         assert_eq!(
             encode_cwd(r"D:\Dev\SampleApp\worktrees\feature-a-5.8\project"),
             "D--Dev-SampleApp-worktrees-feature-a-5-8-project"
@@ -643,7 +643,7 @@ mod tests {
     fn transcript_exists_via_fast_path_and_scan() {
         let root =
             std::env::temp_dir().join(format!("cd-jsonl-exists-{}", std::process::id()));
-        let cwd = r"D:\Dev\ClaudeDock";
+        let cwd = r"C:\Projects\ClaudeDock";
         let id = "11111111-2222-3333-4444-555555555555";
         let encoded = root.join(encode_cwd(cwd));
         std::fs::create_dir_all(&encoded).unwrap();
@@ -657,7 +657,7 @@ mod tests {
 
         // Fallback scan: same id under a differently-named project dir (e.g. a
         // drive-letter-case mismatch) is still found by the unique id.
-        let other = root.join("d--Dev-ClaudeDock");
+        let other = root.join("c--Projects-ClaudeDock");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join(format!("{id}.jsonl")), b"{}").unwrap();
         assert!(transcript_exists(&root, id, r"d:\Other\Path"));

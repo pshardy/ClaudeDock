@@ -288,7 +288,7 @@ mod tests {
             win(0x333, "index.ts — webapp — Visual Studio Code"),
         ];
 
-        let pick = select_window(candidates.clone(), "D:\\Dev\\ClaudeDock").unwrap();
+        let pick = select_window(candidates.clone(), "C:\\Projects\\ClaudeDock").unwrap();
         assert_eq!(pick.0, 0x111, "ClaudeDock session must focus its own window");
 
         let pick = select_window(candidates, "C:\\code\\webapp").unwrap();
@@ -304,7 +304,7 @@ mod tests {
             win(0x111, "lib.rs — ClaudeDock — Visual Studio Code"),
             win(0x222, "App.tsx — other-project — Visual Studio Code"),
         ];
-        let pick = select_window(candidates, "D:\\Dev\\ClaudeDock\\src-tauri").unwrap();
+        let pick = select_window(candidates, "C:\\Projects\\ClaudeDock\\src-tauri").unwrap();
         assert_eq!(pick.0, 0x111);
     }
 
