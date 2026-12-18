@@ -254,9 +254,9 @@ mod tests {
         .unwrap();
         assert_eq!(pick.0, 0xED1634);
 
-        // feature-b session: tier 1 fails (no window names its path); tier 2
-        // rejects the window that advertises the *feature-a* path, leaving the
-        // path-less sibling — the correct frame.
+        // feature-b session: no title contains its path (tier 1), and the
+        // path-free title has none of its folder names (tier 2). Tier 3 drops the
+        // window that advertises the feature-a path, which leaves the right one.
         let pick = select_window(
             candidates,
             "D:\\Dev\\SampleApp\\worktrees\\feature-b-5.7\\project",

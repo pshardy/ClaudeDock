@@ -178,7 +178,8 @@ impl Inferencer {
 }
 
 /// Claude's project-dir encoding: every non-alphanumeric character becomes `-`.
-/// Verified against live dirs: `d:\Dev\My Projects\WebApp` -> `d--Dev-My-Projects-WebApp`
+/// Matches the directories Claude Code creates, for example
+/// `d:\Dev\My Projects\WebApp` -> `d--Dev-My-Projects-WebApp`
 /// and `...\worktrees\feature-a-5.8\project` -> `...-worktrees-feature-a-5-8-project`
 /// (note `.` and spaces collapse to `-` too). Drive-letter case is preserved as
 /// it appears in `cwd`; the fallback scan covers the rare case mismatch.
