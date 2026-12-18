@@ -23,10 +23,10 @@ export default defineConfig(async () => ({
     rollupOptions: {
       input: {
         index: fileURLToPath(new URL("./index.html", import.meta.url)),
-        terminal: fileURLToPath(new URL("./terminal.html", import.meta.url)),
-        badge: fileURLToPath(new URL("./badge.html", import.meta.url)),
-        settings: fileURLToPath(new URL("./settings.html", import.meta.url)),
-        plan: fileURLToPath(new URL("./plan.html", import.meta.url)),
+        terminal: fileURLToPath(new URL("./pages/terminal.html", import.meta.url)),
+        badge: fileURLToPath(new URL("./pages/badge.html", import.meta.url)),
+        settings: fileURLToPath(new URL("./pages/settings.html", import.meta.url)),
+        plan: fileURLToPath(new URL("./pages/plan.html", import.meta.url)),
       },
     },
   },

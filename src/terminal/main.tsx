@@ -1,4 +1,5 @@
-// Entry for the terminal-viewport webview (terminal.html → "terminal" window).
+// Entry for the terminal-viewport webview (pages/terminal.html → "terminal"
+// window).
 //
 // Deliberately NO StrictMode: its dev-mode double-mounted effects would attach
 // two output channels per PTY and double xterm instances. The panel keeps

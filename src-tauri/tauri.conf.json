@@ -30,7 +30,7 @@
       {
         "label": "terminal",
         "title": "Claude Dock Terminal",
-        "url": "terminal.html",
+        "url": "pages/terminal.html",
         "width": 1230,
         "height": 695.34,
         "minWidth": 360,
@@ -44,7 +44,7 @@
       {
         "label": "settings",
         "title": "Claude Dock Settings",
-        "url": "settings.html",
+        "url": "pages/settings.html",
         "width": 480,
         "height": 600,
         "minWidth": 380,
@@ -57,7 +57,7 @@
       {
         "label": "plan",
         "title": "Claude Dock Plan",
-        "url": "plan.html",
+        "url": "pages/plan.html",
         "width": 900,
         "height": 700,
         "minWidth": 480,
@@ -70,7 +70,7 @@
       {
         "label": "dragbadge",
         "title": "",
-        "url": "badge.html",
+        "url": "pages/badge.html",
         "width": 28,
         "height": 28,
         "x": -32000,
