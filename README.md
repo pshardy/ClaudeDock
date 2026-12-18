@@ -1,4 +1,4 @@
-# Claude Dock
+# <img src="src-tauri/icons/icon.svg" alt="" width="40" align="top"> Claude Dock
 
 Claude Dock is a small Windows panel that shows every Claude Code session on your machine and what each one is doing. It can also run Claude in terminals that open beside the panel.
 
@@ -6,10 +6,11 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 
 ## What it does
 
-- Lists your Claude Code sessions, grouped by project. Each one shows whether it is working, idle or waiting for you.
+- Lists your Claude Code sessions, grouped by project. Each one shows whether it is working, idle or waiting for you. Sessions in git worktrees are listed under their main repo.
+- Brings a session's window to the front when you click it.
 - Counts how many sessions need your attention, and can send a Windows notification when one does.
 - Opens Claude in embedded terminals beside the panel. These terminals keep running when the dock is upgraded.
-- Shows your weekly plan usage and when it resets.
+- Shows your 5-hour and weekly plan usage, and when each resets.
 - Shows the images and videos a session produces, and can open a session's plan in its own window for review.
 - Lives in the system tray. The panel can stay on top of other windows, or not.
 
@@ -17,19 +18,46 @@ To open a Claude terminal in a folder, drag the + button beside Terminals onto t
 
 ![Dragging the + button onto a folder in File Explorer opens a Claude terminal in that folder](docs/images/ClaudeDockNewTerminal.gif)
 
-The first time it runs, Claude Dock asks before it adds its hooks to your Claude Code `settings.json`. It backs up that file before changing it.
+## Where it finds sessions
+
+Claude Dock lists every Claude Code session that runs on Windows, wherever it was started. Sessions inside WSL are not listed. It has been tested with:
+
+- Claude in a terminal, including Windows Terminal and the dock's own terminals
+- the Claude Code extension for VS Code
+- Claude in JetBrains Rider's built-in terminal
+
+Clicking a session brings its IDE window or dock terminal to the front. The dock also recognizes Cursor, Windsurf, IntelliJ IDEA, WebStorm, PyCharm, CLion, GoLand, PhpStorm and RubyMine, so clicking should work there too, but those are untested. Sessions in any other program are listed, but clicking them does nothing. That includes Windows Terminal, because it doesn't say which window or tab runs which program.
+
+Some tools run Claude Code in the background through the TypeScript Agent SDK, for example Rider's AI Assistant. The dock hides those sessions by default. To show them, turn off **Hide SDK sessions** in Settings.
+
+## Changes to your Claude Code settings
+
+The first time it runs, Claude Dock asks before it adds its hooks to your Claude Code `settings.json`. Each time it changes that file, it first copies it to `settings.json.bak`. You can run the install again later from the tray menu.
+
+The hooks are how the dock learns what each session is doing. One of them, on plan approval, lets you approve a plan from the dock's plan window.
+
+The usage numbers come from Claude Code's status line, so the dock also sets `statusLine` to its own helper. If you already have a status line of your own, the dock leaves it alone, and the usage display stays empty.
+
+To remove Claude Dock from Claude Code:
+
+1. Quit the dock, and turn off **Start at login** in its Settings if it is on. Otherwise it offers to install the hooks again the next time it starts.
+2. Open `~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` if you set that variable.
+3. Under `hooks`, delete each group that has a command containing `claude-dock-hook`. Then delete any event whose list is now empty.
+4. Delete the `statusLine` entry if its command contains `claude-dock-hook`.
+
+Don't restore `settings.json.bak` for this. It holds the file as it was before the dock's most recent change, not before its first one.
 
 ## Requirements
 
 - Windows 10 or 11
 - [Claude Code](https://claude.com/claude-code)
-- To build it: [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/)
+- To build it: [Rust](https://rustup.rs/), [Node.js](https://nodejs.org/) and [pnpm](https://pnpm.io/) 10
 
 ## Build and run
 
-1. Run `pnpm install` once.
-2. Run `build-and-run.bat` to build the release version and start it. Run it again later to upgrade a running dock in place.
-3. For development, run `dev.bat` instead. It starts a debug build that can run beside the release build.
+Run `build-and-run.bat` to build the release version and start it. It installs the Node packages it needs first. Run it again later to upgrade a running dock in place.
+
+For development, run `dev.bat` instead. It starts a debug build that can run beside the release build.
 
 ## Scripting
 

@@ -9,6 +9,7 @@ process can be replaced while the shells and any Claude sessions in them keep
 running. This script:
 
   1. Builds the release binaries (or, with -DebugBuild, the debug binaries).
+     A release build first runs `pnpm install --frozen-lockfile`.
   2. Copies the build into a new folder under %LOCALAPPDATA%\ClaudeDock\app\,
      and the hook and control helpers into %LOCALAPPDATA%\ClaudeDock\bin\.
      Nothing runs from src-tauri\target any more, so a build never has to stop
@@ -366,6 +367,18 @@ if (-not $SkipBuild -and -not $UseStaged -and -not $DryRun) {
             & cargo build --manifest-path src-tauri\Cargo.toml --bins
             if ($LASTEXITCODE -ne 0) { throw 'The debug build failed.' }
         } else {
+            if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
+                throw 'pnpm is not installed or not on the PATH. See Requirements in README.md.'
+            }
+            # Install the Node packages every time, so a pull that adds or
+            # changes a dependency builds without a manual `pnpm install`. When
+            # nothing changed, pnpm only checks and returns in a second or two.
+            # --frozen-lockfile installs exactly what pnpm-lock.yaml lists and
+            # fails, rather than rewriting the lockfile, if package.json disagrees.
+            Write-Step 'Installing Node packages'
+            & pnpm install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed. If dev.bat is running, stop it and try again.' }
+
             Write-Step 'Building the release app'
             & pnpm tauri build --no-bundle
             if ($LASTEXITCODE -ne 0) { throw 'The release build failed.' }

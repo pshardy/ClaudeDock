@@ -13,6 +13,22 @@ REM ============================================================
 setlocal
 cd /d "%~dp0"
 
+REM Install the Node packages, so a pull that changes a dependency runs
+REM without a manual `pnpm install`. --frozen-lockfile installs exactly what
+REM pnpm-lock.yaml lists, and fails instead of rewriting it. This runs before
+REM the log window opens, so a failure here leaves no window behind.
+where pnpm >nul 2>nul
+if errorlevel 1 (
+  echo pnpm is not installed or not on the PATH. See Requirements in README.md.
+  pause
+  exit /b 1
+)
+call pnpm install --frozen-lockfile
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
+
 REM A debug build uses the identifier com.claudedock.devbuild (see
 REM src-tauri/src/devbuild.rs), so it can run beside the release build.
 set "LOGFILE=%APPDATA%\com.claudedock.devbuild\debug.log"
@@ -28,7 +44,10 @@ start "ClaudeDock Log" powershell -NoExit -Command "$f='%LOGFILE%'; while (-not 
 REM Build every binary first. `tauri dev` rebuilds only the app, so a stale
 REM debug claude-dock-ctl or claude-dock-hook could still use the release pipe.
 call cargo build --manifest-path src-tauri\Cargo.toml --bins
-if errorlevel 1 exit /b 1
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
 
 REM Run the app. This blocks until you stop it (Ctrl+C).
 call pnpm tauri dev
