@@ -65,7 +65,7 @@ Keep `id`, because it is the handle that `term close` takes. `shell_pid` is the 
 `app info` prints one JSON line that describes the running dock, and exits with 0:
 
 ```json
-{"debug":false,"exe":"C:\\Users\\me\\AppData\\Local\\ClaudeDock\\app\\20261113-115953\\claudedock.exe","live_terminals":3,"pending_plans":0,"pid":35816,"pty_host_build":"d473c7ab1d4c8237","takeover":true}
+{"debug":false,"exe":"C:\\Users\\me\\AppData\\Local\\ClaudeDock\\app\\claudedock.exe","live_terminals":3,"pending_plans":0,"pid":35816,"pty_host_build":"d473c7ab1d4c8237","takeover":true}
 ```
 
 | Field | Meaning |

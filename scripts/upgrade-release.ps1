@@ -10,15 +10,22 @@ running. This script:
 
   1. Builds the release binaries (or, with -DebugBuild, the debug binaries).
      A release build first runs `pnpm install --frozen-lockfile`.
-  2. Copies the build into a new folder under %LOCALAPPDATA%\ClaudeDock\app\,
-     and the hook and control helpers into %LOCALAPPDATA%\ClaudeDock\bin\.
-     Nothing runs from src-tauri\target any more, so a build never has to stop
-     a running dock.
+  2. Copies the build into %LOCALAPPDATA%\ClaudeDock\app\, and the hook and
+     control helpers into %LOCALAPPDATA%\ClaudeDock\bin\. Nothing runs from
+     src-tauri\target any more, so a build never has to stop a running dock.
+     The dock always runs from the same path, app\claudedock.exe, because
+     Windows keys a tray icon's settings by the exe's path: a new path would
+     move the icon back into the hidden icons each time. A running exe cannot
+     be overwritten, so it is renamed to claudedock.exe.old-<time> first.
   3. Asks the running dock to hand over to the new build (--takeover). The old
      dock starts the new one and exits; the new one reattaches to every
      terminal. With no dock running, it starts the new build.
-  4. Waits until the new dock answers, then deletes all but the newest 3
-     version folders and the folders of hosts that are no longer running.
+  4. Waits until the new dock answers, then deletes the renamed old exes, the
+     per-version folders that docks installed before 2026-12-17 ran from, and
+     the folders of hosts that are no longer running. It also removes the
+     Windows tray settings of exes that no longer exist under the install
+     folder. If one of those showed its icon on the taskbar, the new dock's
+     icon is shown there too.
 
 The dock is unreachable for 2 to 5 seconds during step 3. Terminal output in
 that gap is kept and shown when the new dock attaches. Hook events are written
@@ -44,8 +51,7 @@ If the script itself runs in one of the old dock's terminals, ending the old
 dock would end the script too. It then continues in a console window of its
 own, started through Explorer, and that window shows the rest of the run.
 
-Rollback: run an older build's exe with --takeover, for example
-  & "$env:LOCALAPPDATA\ClaudeDock\app\<older folder>\claudedock.exe" --takeover
+Rollback: check out the older commit and run the script again.
 
 .PARAMETER SkipBuild
 Use the binaries already in src-tauri\target instead of building.
@@ -65,7 +71,7 @@ is built, installed, ended, started or reopened. The script sends the running
 dock one `app_info` request, which an older dock rejects without effect.
 
 .PARAMETER UseStaged
-Internal. The version folder an earlier run of this script already staged.
+Internal. The install folder that an earlier run of this script already staged.
 Used when the script continues in its own window during a migration.
 #>
 [CmdletBinding()]
@@ -96,7 +102,6 @@ $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-
 $appExe = 'claudedock.exe'
 $hostExe = 'claude-dock-pty-host.exe'
 $helpers = @('claude-dock-ctl.exe', 'claude-dock-hook.exe')
-$keepVersions = 3
 
 function Write-Step([string]$text) {
     Write-Host "== $text" -ForegroundColor Cyan
@@ -408,27 +413,38 @@ if ($UseStaged) {
         }
     }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $appDir = Join-Path $root "app\$stamp"
-    Write-Step "Installing into $appDir"
-    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
-    foreach ($name in @($appExe, $hostExe) + $helpers) {
-        Copy-Item -LiteralPath (Join-Path $out $name) -Destination $appDir
-    }
-
-    # The helpers keep one path across versions. A helper that is running right
-    # now, such as a hook in progress, cannot be overwritten, but it can be
-    # renamed.
-    $bin = Join-Path $root 'bin'
-    New-Item -ItemType Directory -Force -Path $bin | Out-Null
-    foreach ($name in $helpers) {
+    # Copies $name from the build into $dir, replacing the copy there. A file
+    # that is running right now, such as the dock itself or a hook in
+    # progress, cannot be overwritten, but it can be renamed, so it is renamed
+    # to <name>.old-<time> and keeps running from there.
+    function Install-File([string]$name, [string]$dir) {
         $src = Join-Path $out $name
-        $dest = Join-Path $bin $name
+        $dest = Join-Path $dir $name
         try {
             Copy-Item -LiteralPath $src -Destination $dest -Force
         } catch {
+            # With no file to rename, the copy failed for another reason.
+            if (-not (Test-Path -LiteralPath $dest)) { throw }
             Rename-Item -LiteralPath $dest -NewName "$name.old-$stamp"
             Copy-Item -LiteralPath $src -Destination $dest
         }
+    }
+
+    # The dock, and the host exe that the dock copies into host\<build id>\
+    # (see ptyhost/client.rs). The helpers go here too, because a migration
+    # reopens the old dock's terminals with this folder's claude-dock-ctl.
+    $appDir = Join-Path $root 'app'
+    Write-Step "Installing into $appDir"
+    New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+    foreach ($name in @($appExe, $hostExe) + $helpers) {
+        Install-File $name $appDir
+    }
+
+    # The helpers that Claude Code's settings.json and the dock's shells name.
+    $bin = Join-Path $root 'bin'
+    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    foreach ($name in $helpers) {
+        Install-File $name $bin
     }
     Get-ChildItem -LiteralPath $bin -Filter '*.old-*' -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
@@ -460,6 +476,9 @@ while ((Get-Date) -lt $deadline -and
     $before = Get-DockInfo
 }
 $migrated = $null
+# The pid of the dock being replaced. The new dock runs from the same path, so
+# step 4 tells it apart by pid.
+$oldDockPid = if ($before.State -eq 'running') { [int]$before.Info.pid } else { 0 }
 switch ($before.State) {
     'starting' {
         throw 'The running dock has not finished starting after 30 seconds. Run the script again later.'
@@ -525,6 +544,7 @@ switch ($before.State) {
         }
 
         Write-Step "Ending the old dock (pid $oldPid)"
+        $oldDockPid = $oldPid
         Stop-OldDock $oldPid $terms
         Write-Step 'Starting the new build'
         Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList "`"$newExe`""
@@ -554,19 +574,19 @@ switch ($before.State) {
     }
 }
 
-# 4. Wait for the new dock to answer from its new exe.
+# 4. Wait for the new dock to answer from the installed exe.
 $deadline = (Get-Date).AddSeconds(60)
 $after = $null
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
     $now = Get-DockInfo 500
-    if ($now.State -eq 'running' -and $now.Info.exe -ieq $newExe) {
+    if ($now.State -eq 'running' -and $now.Info.exe -ieq $newExe -and [int]$now.Info.pid -ne $oldDockPid) {
         $after = $now.Info
         break
     }
 }
 if ($null -eq $after) {
-    throw "The new dock did not answer within 60 seconds. Check $dockDataDir\debug.log."
+    throw "The new dock did not answer within 60 seconds. Check $dockDataDir\debug.log, where the old dock logs a line starting with 'takeover:' if it refused or failed the handover."
 }
 Write-Step "Running $($after.exe) as pid $($after.pid), terminal host $($after.pty_host_build)"
 if ($null -ne $migrated) {
@@ -582,12 +602,16 @@ if ($null -ne $migrated) {
     }
 }
 
-# 5. Prune old versions and hosts that are no longer running.
-$versions = Get-ChildItem -LiteralPath (Join-Path $root 'app') -Directory | Sort-Object Name -Descending
-foreach ($dir in ($versions | Select-Object -Skip $keepVersions)) {
-    if ($after.exe -like "$($dir.FullName)\*") { continue }
-    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
-}
+# 5. Prune what the old dock ran from, and hosts that are no longer running.
+# The old dock has almost always exited by now, because the new one waits up
+# to 10 seconds for that before it starts. A file or folder that is still in
+# use stays until a later run, and so does the tray setting of its exe.
+$appRoot = Join-Path $root 'app'
+Get-ChildItem -LiteralPath $appRoot -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+# The app\<version>\ folders of docks installed before 2026-12-17.
+Get-ChildItem -LiteralPath $appRoot -Directory -ErrorAction SilentlyContinue |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 # Windows PowerShell's .NET can fail to list \\.\pipe\ when another program has
 # a pipe whose name is not a valid path. The upgrade is done by now, so that
 # only skips pruning the host folders.
@@ -606,6 +630,61 @@ if ($null -ne $liveHosts -and (Test-Path $hostRoot)) {
         if ($liveHosts -contains $dir.Name -or $dir.Name -eq $after.pty_host_build) { continue }
         Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# 6. Tidy the Windows tray settings. Windows keeps one entry per exe path under
+# HKCU\Control Panel\NotifyIconSettings, so each earlier install folder left an
+# entry behind, and each shows in Settings as another "Claude Dock". The entry
+# for the new exe appears once the new dock adds its tray icon. If an old
+# entry showed its icon on the taskbar (IsPromoted = 1), the new entry gets
+# the same setting, which Explorer applies at once. Explorer places it at the
+# left end of the taskbar icons, because it reads the saved order only when it
+# starts. Entries for exes that still exist are left alone. $previousExe is the
+# exe of the dock that was replaced, if known: its entry decides the setting,
+# and otherwise any old entry that showed its icon does.
+function Update-TrayEntries([string]$exe, [string]$previousExe) {
+    $key = 'HKCU:\Control Panel\NotifyIconSettings'
+    if (-not (Test-Path $key)) { return }
+    $prefix = "$appRoot\"
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $entries = @(Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue | ForEach-Object {
+            $p = Get-ItemProperty -LiteralPath $_.PSPath
+            [pscustomobject]@{ Path = $_.PSPath; Exe = $p.ExecutablePath; Promoted = $p.IsPromoted }
+        })
+        $current = $entries | Where-Object { $_.Exe -ieq $exe } | Select-Object -First 1
+        if ($current) { break }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    $stale = @($entries | Where-Object {
+        $_.Exe -and $_.Exe -ine $exe -and
+        $_.Exe.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+        -not (Test-Path -LiteralPath $_.Exe)
+    })
+    if (-not $current) {
+        # Deleting the old entries now would lose their setting, so keep them
+        # for the next run to carry over.
+        Write-Note "Windows has no tray setting for $exe yet, so the old ones are kept until the next upgrade."
+        return
+    }
+    $previous = $stale | Where-Object { $previousExe -and $_.Exe -ieq $previousExe } | Select-Object -First 1
+    $promote = if ($previous) { $previous.Promoted -eq 1 } else { [bool]($stale | Where-Object { $_.Promoted -eq 1 }) }
+    if ($null -eq $current.Promoted -and $promote) {
+        Set-ItemProperty -LiteralPath $current.Path -Name IsPromoted -Value 1 -Type DWord
+        Write-Host 'The tray icon is shown on the taskbar, as before.'
+    }
+    foreach ($e in $stale) {
+        Remove-Item -LiteralPath $e.Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($stale.Count -gt 0) {
+        Write-Host "Removed $($stale.Count) tray setting(s) of earlier install folders."
+    }
+}
+try {
+    $previousExe = if ($before.State -eq 'running') { [string]$before.Info.exe } else { '' }
+    Update-TrayEntries $after.exe $previousExe
+} catch {
+    Write-Note "Could not tidy the tray settings ($($_.Exception.Message)). The upgrade itself is done."
 }
 
 if (-not $DebugBuild -and $null -ne $migrated) {

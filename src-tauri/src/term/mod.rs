@@ -1276,8 +1276,8 @@ pub(crate) fn check_command_line(line: &str) -> Result<(), String> {
 pub(crate) const CTL_EXE: &str = "claude-dock-ctl.exe";
 
 /// Full path of `claude-dock-ctl.exe`, if it exists: beside the running exe in
-/// a build folder, or in the install root's `bin` folder for an installed dock,
-/// whose path outlives each version's own folder (see `upgrade::helper_exe`).
+/// a build folder, or in the install root's `bin` folder for an installed dock
+/// (see `upgrade::helper_exe`).
 fn ctl_path() -> Option<PathBuf> {
     crate::upgrade::helper_exe(CTL_EXE).filter(|p| p.is_file())
 }

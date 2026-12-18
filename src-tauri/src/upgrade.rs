@@ -1,14 +1,21 @@
 // Replacing a running dock with a newer build, without closing its terminals.
 //
 // The terminals' shells run in the PTY host (`crate::ptyhost`), so the UI
-// process can be replaced on its own. scripts/upgrade-release.ps1 copies a new
-// build into its own folder and starts it with `--takeover`. The
+// process can be replaced on its own. scripts/upgrade-release.ps1 installs a
+// new build and starts it with `--takeover`. The
 // single-instance plugin hands that argument to the running dock, which calls
 // `hand_over`: it saves its window state, starts the new exe with
 // `--after-pid <its own pid>`, and exits without closing any terminal. The new
 // process waits in `wait_for_previous` until the old one has exited, so the
 // single-instance lock is free, and then starts normally. Its
 // `TermManager::reattach` picks up every terminal.
+//
+// The dock is installed at one fixed path, `<install root>\app\claudedock.exe`,
+// because Windows keys a tray icon's settings, such as whether it shows on the
+// taskbar and where, by the exe's path. A running exe cannot be overwritten, so
+// the script renames the running one aside and copies the new build to the
+// same path. The old dock then names the same path as the new one, and
+// `hand_over` tells them apart by file identity, which a rename keeps.
 //
 // The old dock starts the new one, rather than the script, so the new dock
 // inherits the old dock's place in the process tree and its job object, which
@@ -17,6 +24,7 @@
 
 use crate::logging;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Runtime};
 
@@ -34,6 +42,27 @@ const WAIT_FOR_PREVIOUS: Duration = Duration::from_secs(10);
 /// The file name every dock exe has. A takeover only starts an exe with this
 /// name, so the argument cannot be used to start an unrelated program.
 const DOCK_EXE: &str = "claudedock.exe";
+
+/// The identity of the file this process was started from, read by
+/// `remember_own_exe`. `None` inside when it could not be read.
+static OWN_EXE: OnceLock<Option<FileId>> = OnceLock::new();
+
+/// A file's identity: its volume serial number and its file index. It stays
+/// the same when the file is renamed or moved within the volume, so it tells
+/// the renamed running exe apart from the new build copied to the old path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    volume: u32,
+    index: u64,
+}
+
+/// Records the identity of this process's own exe file. Call it first thing at
+/// startup, before an upgrade can rename the file: `std::env::current_exe`
+/// keeps reporting the original path after a rename, so the identity cannot be
+/// read correctly later.
+pub fn remember_own_exe() {
+    OWN_EXE.get_or_init(|| std::env::current_exe().ok().and_then(|p| file_id(&p)));
+}
 
 /// If this process was started by a takeover, waits until the dock it
 /// replaces has exited. Called first thing in `run`, before the single-instance
@@ -75,8 +104,7 @@ pub fn takeover_target(argv: &[String], cwd: &str) -> Option<PathBuf> {
 /// every terminal running in its PTY host. `save_state` runs first, so the new
 /// dock opens its panel where this one was.
 pub fn hand_over<R: Runtime>(app: &AppHandle<R>, exe: &Path, save_state: impl FnOnce()) {
-    let current = std::env::current_exe().ok();
-    if current.as_deref().map(|c| same_file(c, exe)).unwrap_or(false) {
+    if is_own_exe(exe) {
         // The same exe again is an ordinary second launch with a stray
         // argument, not an upgrade.
         logging::log("takeover: the request names this exe; ignoring it");
@@ -106,14 +134,53 @@ pub fn hand_over<R: Runtime>(app: &AppHandle<R>, exe: &Path, save_state: impl Fn
     }
 }
 
+/// Whether `exe` is the file this process runs from. An upgrade copies the new
+/// build to this process's own path after renaming the running exe aside, so
+/// the path alone cannot tell: the file identity decides. Without an identity
+/// it compares paths, which refuses an upgrade to the same path rather than
+/// restarting the same build.
+fn is_own_exe(exe: &Path) -> bool {
+    let own = *OWN_EXE.get_or_init(|| None);
+    match (own, file_id(exe)) {
+        (Some(own), Some(target)) => own == target,
+        _ => std::env::current_exe().map(|c| same_path(&c, exe)).unwrap_or(false),
+    }
+}
+
+/// The identity of the file at `path`, or `None` if it cannot be opened.
+#[cfg(windows)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some(FileId {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+/// The identity of the file at `path`, or `None` if it cannot be read.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileId { volume: meta.dev() as u32, index: meta.ino() })
+}
+
 /// The path of helper program `name` (`claude-dock-hook.exe` or
 /// `claude-dock-ctl.exe`) that this dock hands to other programs.
 ///
-/// An installed dock runs from `<install root>\app\<version>\`, and that folder
-/// is deleted a few upgrades later. Claude Code's settings.json and every dock
-/// shell's `CLAUDE_DOCK_CTL` keep the helper path much longer than that, so an
-/// installed dock names the copy in `<install root>\bin\`, which the upgrade
-/// script replaces in place. A dock run from a build folder names the helper
+/// An installed dock runs from `<install root>\app\`. It names the copy of the
+/// helper in `<install root>\bin\`, which the upgrade script replaces in place,
+/// because Claude Code's settings.json and every dock shell's
+/// `CLAUDE_DOCK_CTL` keep the helper path. Docks installed before 2026-12-17
+/// ran from `app\<version>\` folders that later upgrades delete, and the `bin`
+/// copy kept those paths valid too. A dock run from a build folder names the helper
 /// beside its own exe, as before.
 pub fn helper_exe(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -130,7 +197,7 @@ pub fn helper_exe(name: &str) -> Option<PathBuf> {
     Some(beside)
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     norm(a) == norm(b)
 }
@@ -173,5 +240,23 @@ mod tests {
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::remove_file(&other);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn file_id_survives_a_rename_and_differs_for_a_copy() {
+        let dir = std::env::temp_dir().join(format!("claudedock-fileid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("claudedock.exe");
+        std::fs::write(&exe, b"old build").unwrap();
+        let before = file_id(&exe).expect("identity of the original");
+
+        // The upgrade: rename the running exe aside, copy the new build in.
+        let aside = dir.join("claudedock.exe.old-1");
+        std::fs::rename(&exe, &aside).unwrap();
+        std::fs::write(&exe, b"new build").unwrap();
+
+        assert_eq!(file_id(&aside), Some(before));
+        assert_ne!(file_id(&exe), Some(before));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,9 +6,10 @@ REM Build ClaudeDock in RELEASE mode and replace the running dock with it,
 REM without closing its terminals.
 REM   - The dock's shells run in a separate process (the PTY host), so only the
 REM     dock's own process is replaced. Claude sessions keep running.
-REM   - The build is installed under %LOCALAPPDATA%\ClaudeDock\app\<version>\,
+REM   - The build is installed as %LOCALAPPDATA%\ClaudeDock\app\claudedock.exe,
 REM     so nothing runs from src-tauri\target and nothing has to be stopped
-REM     before the build.
+REM     before the build. The path never changes, so Windows keeps the tray
+REM     icon where you put it.
 REM   - The first time, the running dock is an older build whose shells live
 REM     inside it. The script then lists its terminals, asks once, ends it, and
 REM     reopens each terminal in the new dock. Claude sessions continue with

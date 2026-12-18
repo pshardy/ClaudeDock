@@ -152,6 +152,8 @@ fn handle_focus_request<R: Runtime>(app: &AppHandle<R>, session_id: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Read before an upgrade can rename this exe aside (see upgrade.rs).
+    upgrade::remember_own_exe();
     // A dock started by a takeover waits here for the dock it replaces to
     // exit, before the single-instance plugin below looks for a running dock.
     upgrade::wait_for_previous();
@@ -449,9 +451,10 @@ pub fn run() {
             )?;
             // Reflect the real OS autostart state in the checkbox.
             let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
-            // The login entry names an exe path. After an upgrade the dock runs
-            // from a new folder, so enabling again points the entry at this exe
-            // instead of the old one.
+            // The login entry names an exe path. Enabling it again points the
+            // entry at this exe, for a dock run from a build folder and for the
+            // first run after the move from per-version install folders to one
+            // fixed path.
             if autostart_on {
                 if let Err(e) = app.autolaunch().enable() {
                     logging::log(&format!("autostart: could not refresh the login entry: {e}"));
