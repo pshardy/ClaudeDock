@@ -1,0 +1,18 @@
+<!-- Tray icon shown when a session needs you. tray.rs picks it. Regenerate the PNG
+     beside it with `pnpm tauri icon <this svg> -p 32` and rename 32x32.png to
+     lens-amber.png. The other two lenses are drawn the same way, with only
+     the glow colour changed. They differ from the red app icon on purpose: the
+     C-shaped rim is thicker with a wider opening, so the C shows at 24 px and
+     up, and the glow is large, so the colour still reads at the 16 to 24 px of
+     the tray, and the idle slate is light enough to show on a dark
+     taskbar. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="bezel" gradientUnits="userSpaceOnUse" cx="32" cy="22" r="42"><stop offset="0" stop-color="#f4b49a"/><stop offset="0.6" stop-color="#d97757"/><stop offset="1" stop-color="#8f4329"/></radialGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#fffbe6"/><stop offset="0.2" stop-color="#fde68a"/><stop offset="0.55" stop-color="#f59e0b"/><stop offset="0.88" stop-color="#b45309"/><stop offset="1" stop-color="#451a03"/></radialGradient>
+  </defs>
+  <path d="M50.80 54.41A29.25 29.25 0 1 1 50.80 9.59" fill="none" stroke="url(#bezel)" stroke-width="4.5" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="27.5" fill="#050505"/>
+  <circle cx="32" cy="32" r="26" fill="url(#glow)"/>
+  <ellipse cx="22" cy="19" rx="7" ry="4" fill="#fff" opacity=".3" transform="rotate(-30 22 19)"/>
+</svg>

@@ -228,7 +228,7 @@ export function SessionList() {
   });
 
   // Sessions that need an answer — the headline signal, surfaced in the section
-  // header (amber) and, when the panel is closed, on the tray badge.
+  // header (amber) and, when the panel is closed, as the amber tray lens.
   const waiting = live.filter((s) => s.activity === "waiting").length;
   const EndedChevron = showEnded ? ChevronDown : ChevronRight;
   const SectionChevron = sectionCollapsed ? ChevronRight : ChevronDown;

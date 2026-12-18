@@ -17,8 +17,8 @@
 // tellable apart — giving them all one name would destroy exactly that.
 //
 // Folding never hides an attention signal — the collapsed heading still carries
-// the count of sessions waiting on you (see SessionList), and the tray badge
-// counts them regardless.
+// the count of sessions waiting on you (see SessionList), and the tray lens
+// turns amber for them regardless.
 
 import { create } from "zustand";
 

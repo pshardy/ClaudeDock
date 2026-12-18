@@ -1,102 +1,149 @@
-// Tray attention badge: while any session is Waiting, the tray icon gains a red
-// dot (bottom-right) and the tooltip says how many sessions need you — insight
-// with the panel closed. The actor drives it off the canonical map (see
-// `actor::emit`), so the badge can never disagree with the panel.
+// Tray status lens: the tray icon is a lens whose colour says what the sessions
+// are doing, so you can read it with the panel closed. Amber means at least one
+// session needs you, green means at least one is working, and slate means all
+// are idle. The tooltip gives the count behind the colour. The actor drives it
+// off the canonical session map (see `actor::emit`), so the tray can never
+// disagree with the panel.
 //
-// The badged bitmap is the bundled icon with a disc composited over it in plain
-// pixel math — no image crate, no extra asset to keep in sync with the icon.
-// Both variants are built once and cached; swaps happen only when the waiting
-// count crosses zero (the actor gates on count change).
+// The three lenses are PNGs in icons/tray/, decoded at compile time by
+// `include_image!`. Their SVG sources sit beside them. The app icon is a red
+// lens instead, and the tray never shows it, because a red tray icon would read
+// as an error.
 
-use std::sync::OnceLock;
+use crate::watcher::Activity;
+use tauri::image::Image;
 use tauri::{AppHandle, Runtime};
 
 /// The tray's id, shared with the builder in `lib.rs` so we can look it up.
 pub const TRAY_ID: &str = "claudedock-tray";
 
-struct Icons {
-    width: u32,
-    height: u32,
-    base: Vec<u8>,
-    badged: Vec<u8>,
+/// What the tray lens shows. One status covers every session, and the most
+/// urgent one wins: a session that needs you beats one that is working, which
+/// beats idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayStatus {
+    Idle,
+    Working,
+    NeedsYou,
 }
 
-static ICONS: OnceLock<Option<Icons>> = OnceLock::new();
-
-fn icons<R: Runtime>(app: &AppHandle<R>) -> &'static Option<Icons> {
-    ICONS.get_or_init(|| {
-        let icon = app.default_window_icon()?;
-        let (width, height) = (icon.width(), icon.height());
-        let base = icon.rgba().to_vec();
-        let badged = draw_badge(base.clone(), width, height);
-        Some(Icons {
-            width,
-            height,
-            base,
-            badged,
-        })
-    })
+/// How many of the sessions the panel shows need you, and how many are working.
+/// The actor compares the last value it pushed with the new one, and touches the
+/// tray only when they differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrayCounts {
+    /// Sessions in `Activity::Waiting`, shown in the panel as "Needs you".
+    pub waiting: usize,
+    /// Sessions in `Activity::Busy`, or in `Activity::Background` because a
+    /// background task they started is still running.
+    pub working: usize,
 }
 
-/// Composite a solid red disc (bottom-right, ~quarter of the icon, 1px
-/// anti-aliased rim) over an RGBA buffer.
-fn draw_badge(mut rgba: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
-    let (cx, cy) = (width as f32 * 0.70, height as f32 * 0.70);
-    let radius = width.min(height) as f32 * 0.28;
-    for y in 0..height {
-        for x in 0..width {
-            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-            // 1 inside the disc, 0 outside, a linear ramp across the rim pixel.
-            let cov = (radius - d + 0.5).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let i = ((y * width + x) * 4) as usize;
-                let blend = |dst: u8, src: f32| {
-                    (dst as f32 * (1.0 - cov) + src * cov).round() as u8
-                };
-                rgba[i] = blend(rgba[i], 239.0); // red-500, matching the panel
-                rgba[i + 1] = blend(rgba[i + 1], 68.0);
-                rgba[i + 2] = blend(rgba[i + 2], 68.0);
-                rgba[i + 3] = blend(rgba[i + 3], 255.0);
+impl TrayCounts {
+    /// Counts the given activities. Pass only the sessions the panel shows, so
+    /// that hidden SDK sessions don't change the lens.
+    pub fn from_activities<'a>(activities: impl IntoIterator<Item = &'a Activity>) -> Self {
+        let mut counts = Self::default();
+        for activity in activities {
+            match activity {
+                Activity::Waiting => counts.waiting += 1,
+                Activity::Busy | Activity::Background => counts.working += 1,
+                // A finished turn you haven't seen (`Unseen`) needs nothing from
+                // you, so the lens treats it as idle.
+                Activity::Idle | Activity::Unseen | Activity::Unknown => {}
             }
         }
+        counts
     }
-    rgba
+
+    /// The status the lens shows for these counts.
+    pub fn status(&self) -> TrayStatus {
+        if self.waiting > 0 {
+            TrayStatus::NeedsYou
+        } else if self.working > 0 {
+            TrayStatus::Working
+        } else {
+            TrayStatus::Idle
+        }
+    }
+
+    /// The tooltip: the app's name, and the count behind the lens colour.
+    fn tooltip(&self) -> String {
+        let name = crate::devbuild::DISPLAY_NAME;
+        let plural = |n: usize| if n == 1 { "session" } else { "sessions" };
+        match self.status() {
+            TrayStatus::NeedsYou => {
+                let verb = if self.waiting == 1 { "needs" } else { "need" };
+                format!("{name} — {} {} {verb} you", self.waiting, plural(self.waiting))
+            }
+            TrayStatus::Working => {
+                format!("{name} — {} {} working", self.working, plural(self.working))
+            }
+            TrayStatus::Idle => name.to_string(),
+        }
+    }
 }
 
-/// Swap the tray icon + tooltip for the given waiting-session count. Callable
-/// from any thread (the actor's); tray mutation is marshalled to main.
-pub fn set_attention<R: Runtime>(app: &AppHandle<R>, waiting: usize) {
+/// The lens image for a status.
+fn lens(status: TrayStatus) -> Image<'static> {
+    match status {
+        TrayStatus::Idle => tauri::include_image!("icons/tray/lens-slate.png"),
+        TrayStatus::Working => tauri::include_image!("icons/tray/lens-green.png"),
+        TrayStatus::NeedsYou => tauri::include_image!("icons/tray/lens-amber.png"),
+    }
+}
+
+/// The icon the tray starts with, before the actor reports any sessions.
+pub fn initial_icon() -> Image<'static> {
+    lens(TrayStatus::Idle)
+}
+
+/// Sets the tray's lens and tooltip for the given counts. Callable from any
+/// thread, such as the actor's, because the tray change runs on the main thread.
+pub fn set_status<R: Runtime>(app: &AppHandle<R>, counts: TrayCounts) {
     let app = app.clone();
     let _ = app.clone().run_on_main_thread(move || {
-        let Some(icons) = icons(&app) else { return };
         let Some(tray) = app.tray_by_id(TRAY_ID) else { return };
-        let buf = if waiting > 0 { &icons.badged } else { &icons.base };
-        let img = tauri::image::Image::new(buf, icons.width, icons.height);
-        let _ = tray.set_icon(Some(img));
-        let tooltip = match waiting {
-            0 => "Claude Dock".to_string(),
-            1 => "Claude Dock — 1 session needs you".to_string(),
-            n => format!("Claude Dock — {n} sessions need you"),
-        };
-        let _ = tray.set_tooltip(Some(tooltip));
+        let _ = tray.set_icon(Some(lens(counts.status())));
+        let _ = tray.set_tooltip(Some(counts.tooltip()));
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::draw_badge;
+    use super::*;
 
     #[test]
-    fn badge_paints_the_disc_and_leaves_the_rest_alone() {
-        // 16x16 transparent canvas: the disc center turns opaque red, the
-        // top-left corner stays untouched.
-        let (w, h) = (16u32, 16u32);
-        let out = draw_badge(vec![0u8; (w * h * 4) as usize], w, h);
-        let px = |x: u32, y: u32| {
-            let i = ((y * w + x) * 4) as usize;
-            (out[i], out[i + 1], out[i + 2], out[i + 3])
-        };
-        assert_eq!(px(11, 11), (239, 68, 68, 255), "disc center is solid red");
-        assert_eq!(px(0, 0), (0, 0, 0, 0), "far corner untouched");
+    fn needs_you_beats_working_beats_idle() {
+        use Activity::*;
+        let c = TrayCounts::from_activities(&[Idle, Busy, Waiting, Unseen]);
+        assert_eq!(c, TrayCounts { waiting: 1, working: 1 });
+        assert_eq!(c.status(), TrayStatus::NeedsYou);
+
+        let c = TrayCounts::from_activities(&[Idle, Background, Unknown]);
+        assert_eq!(c.status(), TrayStatus::Working);
+
+        let c = TrayCounts::from_activities(&[Idle, Unseen, Unknown]);
+        assert_eq!(c.status(), TrayStatus::Idle);
+        assert_eq!(TrayCounts::default().status(), TrayStatus::Idle);
+    }
+
+    #[test]
+    fn tooltip_gives_the_count_behind_the_colour() {
+        let name = crate::devbuild::DISPLAY_NAME;
+        let t = |waiting, working| TrayCounts { waiting, working }.tooltip();
+        assert_eq!(t(1, 3), format!("{name} — 1 session needs you"));
+        assert_eq!(t(2, 0), format!("{name} — 2 sessions need you"));
+        assert_eq!(t(0, 1), format!("{name} — 1 session working"));
+        assert_eq!(t(0, 0), name);
+    }
+
+    #[test]
+    fn every_lens_decodes() {
+        for status in [TrayStatus::Idle, TrayStatus::Working, TrayStatus::NeedsYou] {
+            let img = lens(status);
+            assert!(img.width() > 0 && img.height() > 0);
+            assert_eq!(img.rgba().len(), (img.width() * img.height() * 4) as usize);
+        }
     }
 }

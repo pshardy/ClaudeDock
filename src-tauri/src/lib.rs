@@ -607,13 +607,9 @@ pub fn run() {
                     }
                 });
 
-            // Use the embedded window icon if present; never panic if it is
-            // absent (e.g. a config change drops the bundled icon).
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            } else {
-                logging::log("WARN no default window icon embedded; tray icon will be blank");
-            }
+            // The tray shows a status lens, not the app icon (see tray.rs). It
+            // starts slate, and the actor recolours it once sessions report.
+            tray_builder = tray_builder.icon(tray::initial_icon());
 
             let _tray = tray_builder.build(app)?;
 

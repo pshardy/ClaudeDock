@@ -1,5 +1,9 @@
 fn main() {
     pty_host_build_id();
+    // tray.rs embeds the tray lenses with `include_image!`, which reads a copy
+    // cached in OUT_DIR, so Cargo doesn't see a change to the PNGs themselves.
+    // Rerunning this script on any change in the folder recompiles the crate.
+    println!("cargo:rerun-if-changed=icons/tray");
     tauri_build::build()
 }
 

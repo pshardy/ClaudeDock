@@ -438,9 +438,8 @@ struct ActorState {
     ended: Vec<SessionSnapshot>,
     usage: UsageTracker,
     usage_emitted_ts: i64,
-    /// Waiting-session count last pushed to the tray badge, to skip redundant
-    /// icon swaps.
-    tray_waiting: usize,
+    /// Counts last pushed to the tray lens, to skip redundant icon swaps.
+    tray_counts: crate::tray::TrayCounts,
 }
 
 fn now_ms() -> i64 {
@@ -466,7 +465,7 @@ pub fn run<R: Runtime>(
         ended: Vec::new(),
         usage: UsageTracker::default(),
         usage_emitted_ts: 0,
-        tray_waiting: 0,
+        tray_counts: crate::tray::TrayCounts::default(),
     };
 
     // Refresh sessions started by the other build (release or debug) are not in
@@ -1439,21 +1438,21 @@ fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionR
     let _ = app.emit("sessions-update", &list);
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
 
-    // Tray attention: a badge while any session needs you (`Waiting`), for
-    // insight with the panel closed. A finished turn you haven't seen
-    // (`Unseen`) needs nothing from you, so it toasts but doesn't badge. Only
-    // touch the tray when the count actually changes. Hidden
-    // SDK/agent sessions are excluded so the badge matches what the panel shows.
+    // Tray lens: amber while any session needs you (`Waiting`), green while any
+    // is working, slate otherwise, for insight with the panel closed. A finished
+    // turn you haven't seen (`Unseen`) needs nothing from you, so it toasts but
+    // leaves the lens slate. Only touch the tray when the counts change. Hidden
+    // SDK/agent sessions are excluded so the lens matches what the panel shows.
     let hide_sdk = crate::settings::read(app).hide_sdk_sessions;
-    let waiting = st
-        .sessions
-        .values()
-        .filter(|f| f.snap.activity == Activity::Waiting)
-        .filter(|f| !(hide_sdk && f.snap.host == "SDK"))
-        .count();
-    if waiting != st.tray_waiting {
-        st.tray_waiting = waiting;
-        crate::tray::set_attention(app, waiting);
+    let counts = crate::tray::TrayCounts::from_activities(
+        st.sessions
+            .values()
+            .filter(|f| !(hide_sdk && f.snap.host == "SDK"))
+            .map(|f| &f.snap.activity),
+    );
+    if counts != st.tray_counts {
+        st.tray_counts = counts;
+        crate::tray::set_status(app, counts);
     }
 }
 

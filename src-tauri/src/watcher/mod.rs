@@ -31,7 +31,7 @@ pub enum Activity {
     Idle,
     /// Blocked on the user: a question, a plan to approve, or a permission
     /// prompt (a `Notification` hook). The panel reads it as "Needs you", and
-    /// it is the only state the tray badge counts.
+    /// it is the only state that turns the tray lens amber.
     Waiting,
     /// The turn finished while you weren't looking, and you haven't looked at
     /// the session since. It needs nothing from you, so the panel reads it as a
