@@ -384,15 +384,16 @@ if (-not $SkipBuild -and -not $UseStaged -and -not $DryRun) {
             & pnpm install --frozen-lockfile
             if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed. If dev.bat is running, stop it and try again.' }
 
-            Write-Step 'Building the release app'
+            # `tauri build` runs `cargo build --bins`, which builds the app with
+            # its embedded page and also the PTY host and the two helpers. Do
+            # not add a separate `cargo build` for them. It would run without
+            # the Cargo feature `tauri/custom-protocol` that `tauri build`
+            # turns on, so it would compile the whole crate a second time. If
+            # it also built the app, it would replace claudedock.exe with one
+            # that has no embedded page.
+            Write-Step 'Building the release app and its helpers'
             & pnpm tauri build --no-bundle
             if ($LASTEXITCODE -ne 0) { throw 'The release build failed.' }
-            # `tauri build` builds the app with its embedded page. The helpers
-            # are built by name, so the app exe is not rebuilt without it.
-            Write-Step 'Building the release helpers'
-            & cargo build --manifest-path src-tauri\Cargo.toml --release `
-                --bin claude-dock-pty-host --bin claude-dock-ctl --bin claude-dock-hook
-            if ($LASTEXITCODE -ne 0) { throw 'The helper build failed.' }
         }
     } finally {
         Pop-Location
