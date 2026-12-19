@@ -54,11 +54,22 @@ export interface RateWindow {
   resets_at: number | null;
 }
 
+/** The weekly limit that applies only to Fable models. Mirrors
+ *  `watcher::FableUsage`. */
+export interface FableUsage {
+  window: RateWindow;
+  /** When the reading was taken, epoch ms. */
+  ts: number;
+}
+
 /** Account-level plan usage, last reported by any session's status line.
  *  Mirrors `watcher::UsageState` (the `usage-update` event / `get_usage`). */
 export interface UsageState {
   five_hour: RateWindow | null;
   seven_day: RateWindow | null;
+  /** Null until the first reading, and for an account with no Fable limit. It
+   *  has its own `ts`, because it does not come from the status line. */
+  fable: FableUsage | null;
   /** When this was reported, epoch ms. Old ⇒ no session has been active. */
   ts: number;
   session_id: string | null;

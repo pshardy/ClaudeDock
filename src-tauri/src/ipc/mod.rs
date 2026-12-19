@@ -323,6 +323,7 @@ fn parse_usage(event: &HookEvent) -> Option<UsageState> {
     Some(UsageState {
         five_hour,
         seven_day,
+        fable: None, // not in the status-line payload
         ts: event.ts,
         session_id: event.session_id.clone(),
     })

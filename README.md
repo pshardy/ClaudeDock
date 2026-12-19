@@ -10,7 +10,7 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 - Brings a session's window to the front when you click it.
 - Counts how many sessions need your attention, and can send a Windows notification when one does.
 - Opens Claude in embedded terminals beside the panel. These terminals keep running when the dock is upgraded.
-- Shows your 5-hour and weekly plan usage, and when each resets.
+- Shows your 5-hour and weekly plan usage, and when each resets. The weekly Fable limit appears once you have used some of it.
 - Shows the images and videos a session produces, and can open a session's plan in its own window for review.
 - Lives in the system tray. The panel can stay on top of other windows, or not.
 
@@ -36,7 +36,7 @@ The first time it runs, Claude Dock asks before it adds its hooks to your Claude
 
 The hooks are how the dock learns what each session is doing. One of them, on plan approval, lets you approve a plan from the dock's plan window.
 
-The usage numbers come from Claude Code's status line, so the dock also sets `statusLine` to its own helper. If you already have a status line of your own, the dock leaves it alone, and the usage display stays empty.
+The usage numbers come from Claude Code's status line, so the dock also sets `statusLine` to its own helper. If you already have a status line of your own, the dock leaves it alone, and the usage display stays empty. The Fable limit isn't in the status line. The dock asks Claude Code for it in the background, at most every 5 minutes while you work, and this uses none of your plan.
 
 To remove Claude Dock from Claude Code, open the dock's Settings and click **Remove** under **Claude Code**. This removes the dock's hooks and its status line, and keeps everything else in the file. The dock doesn't offer to install them again when it starts, but you can do that from the tray menu.
 

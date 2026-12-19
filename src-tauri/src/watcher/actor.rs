@@ -14,7 +14,7 @@
 // race, and a hook can flip state immediately instead of waiting for the next
 // 2.5s poll (the push-latency the Phase 1 gate is about).
 
-use super::{short_cwd, Activity, RateWindow, SessionSnapshot, UsageState};
+use super::{short_cwd, Activity, FableUsage, RateWindow, SessionSnapshot, UsageState};
 use crate::logging;
 use crate::state::{SessionRegistry, UsageRegistry};
 use std::collections::{HashMap, HashSet};
@@ -73,6 +73,9 @@ pub enum WatcherMsg {
     /// An account-usage report parsed from a status-line (`Status`) event.
     /// Account-global, not per-session — the actor keeps one, newest wins.
     Usage(UsageState),
+    /// A new reading of the Fable weekly limit, from `refresh::fable`. `None`
+    /// means the account has no such limit.
+    Fable(Option<FableUsage>),
     /// Per-session readings off the same status-line payload: which model the
     /// session runs and how full its context window is.
     SessionStatus(SessionStatus),
@@ -456,6 +459,7 @@ pub fn run<R: Runtime>(
     registry: SessionRegistry,
     usage_registry: UsageRegistry,
     refresh_registry: crate::refresh::RefreshRegistry,
+    fable: crate::refresh::fable::FableProbe,
     shell_pids: crate::term::ShellPids,
 ) {
     let mut st = ActorState {
@@ -468,12 +472,13 @@ pub fn run<R: Runtime>(
         tray_counts: crate::tray::TrayCounts::default(),
     };
 
-    // Refresh sessions started by the other build (release or debug) are not in
-    // `refresh_registry`. They are recognized by their cwd, a refresh folder,
+    // Two kinds of hidden session are not in `refresh_registry`: refresh sessions
+    // started by the other build (release or debug), and the one-second sessions
+    // that read the Fable limit (`refresh::fable`). They are recognized by their cwd, a refresh folder,
     // and their ids are remembered here so their hooks and status reports are
     // dropped too. Hooks only update sessions a poll has already admitted, so
-    // learning the id from the poll is early enough. One id per refresh press,
-    // so the set stays small.
+    // learning the id from the poll is early enough. The set gains at most one
+    // id per refresh press or Fable reading, so it stays small.
     let refresh_roots = crate::refresh::hidden_roots(&app);
     let mut foreign_refresh: HashSet<String> = HashSet::new();
 
@@ -513,7 +518,11 @@ pub fn run<R: Runtime>(
             // FROM one of those sessions is its proof of life (see `confirm_usage`).
             WatcherMsg::Usage(new) => {
                 crate::refresh::confirm_usage(&refresh_registry, new.session_id.as_deref());
-                apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry)
+                apply_usage(&app, &mut st.usage, &mut st.usage_emitted_ts, new, &usage_registry);
+                fable.note_activity();
+            }
+            WatcherMsg::Fable(reading) => {
+                apply_fable(&app, &mut st.usage, reading, &usage_registry)
             }
             WatcherMsg::SessionStatus(stat) => {
                 if is_refresh(&refresh_registry, &stat.session_id)
@@ -538,8 +547,8 @@ fn is_refresh(reg: &crate::refresh::RefreshRegistry, id: &str) -> bool {
 
 /// Drop the hidden refresh sessions from a poll batch before the actor tracks
 /// them, so they neither appear in the list nor fire notifications. A session
-/// is hidden when its id is in `reg` (this build started it), or when its cwd
-/// is under one of `roots` (either build started it). Ids found by cwd are
+/// is hidden when its id is in `reg` (this build's refresh session), or when its
+/// cwd is under one of `roots` (a Fable reading, or the other build). Ids found by cwd are
 /// added to `foreign`, so the caller can drop their hooks and status reports.
 fn hide_refresh(
     snaps: Vec<SessionSnapshot>,
@@ -782,6 +791,8 @@ fn reconcile_usage(
     let state = UsageState {
         five_hour,
         seven_day,
+        // Status-line reports never carry it, so keep the last one.
+        fable: prev.and_then(|u| u.fable.clone()),
         ts: if adopted {
             prev.map_or(new.ts, |p| new.ts.max(p.ts))
         } else {
@@ -831,6 +842,27 @@ fn apply_usage<R: Runtime>(
     tracker.state = Some(merged);
     tracker.five = five;
     tracker.seven = seven;
+}
+
+/// Replace the Fable reading and tell the panel. It needs no reconciling,
+/// because one worker takes the readings in order, and no session's cached figure
+/// is involved. A reading that arrives before the first status-line report
+/// is dropped, because the panel shows no usage strip yet, and that first report
+/// requests a new reading.
+fn apply_fable<R: Runtime>(
+    app: &AppHandle<R>,
+    tracker: &mut UsageTracker,
+    reading: Option<FableUsage>,
+    registry: &UsageRegistry,
+) {
+    let Some(state) = tracker.state.as_mut() else { return };
+    let window = |r: &Option<FableUsage>| r.as_ref().map(|f| f.window.clone());
+    if window(&state.fable) != window(&reading) {
+        logging::log(&format!("USAGE   fable={}", fmt_window(&window(&reading))));
+    }
+    state.fable = reading;
+    *registry.lock().unwrap_or_else(|p| p.into_inner()) = Some(state.clone());
+    let _ = app.emit("usage-update", &*state);
 }
 
 fn fmt_window(w: &Option<RateWindow>) -> String {
@@ -1735,6 +1767,7 @@ mod tests {
         UsageState {
             five_hour: win(five),
             seven_day: win(week),
+            fable: None,
             ts,
             session_id: None,
         }
@@ -1806,6 +1839,15 @@ mod tests {
         let (out, _, _) = reconcile_usage(Some(&held), &untracked(), &untracked(), &partial);
         assert_eq!(out.five_hour.unwrap().used_percentage, 61.0);
         assert_eq!(out.seven_day.unwrap().used_percentage, 40.0);
+    }
+
+    #[test]
+    fn reconcile_keeps_the_fable_reading() {
+        let mut held = usage(None, Some((40.0, Some(200))), 1_000);
+        held.fable = Some(FableUsage { window: rw(5.0, Some(200)), ts: 900 });
+        let next = usage(None, Some((41.0, Some(200))), 5_000);
+        let (out, _, _) = reconcile_usage(Some(&held), &untracked(), &untracked(), &next);
+        assert_eq!(out.fable, held.fable);
     }
 
     #[test]

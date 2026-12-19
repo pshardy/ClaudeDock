@@ -1322,7 +1322,7 @@ pub(crate) fn detect_shell() -> String {
 /// sees it. The messaging pair would also hand every dock shell the parent's
 /// private pipe and token. User configuration such as `CLAUDE_CONFIG_DIR` or a
 /// provider setting is not listed, so it still reaches the shell.
-const PARENT_SESSION_VARS: &[&str] = &[
+pub(crate) const PARENT_SESSION_VARS: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",

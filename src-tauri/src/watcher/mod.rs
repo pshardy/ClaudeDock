@@ -16,7 +16,7 @@ pub use actor::{HookSignal, SessionStatus, WatcherMsg, WatcherTx};
 use crate::logging;
 use sessions_poll::RawSessionFile;
 use std::time::Duration;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
@@ -204,6 +204,15 @@ pub struct RateWindow {
     pub resets_at: Option<i64>,
 }
 
+/// The weekly limit that applies only to Fable models. It comes from
+/// `refresh::fable`, because the status line does not report it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FableUsage {
+    pub window: RateWindow,
+    /// When the reading was taken, epoch ms.
+    pub ts: i64,
+}
+
 /// Account-level plan usage, last reported by any session's status line. Unlike
 /// `SessionSnapshot` this is global (the subscription quota is shared across
 /// sessions), so the actor keeps exactly one — newest report wins.
@@ -211,6 +220,9 @@ pub struct RateWindow {
 pub struct UsageState {
     pub five_hour: Option<RateWindow>,
     pub seven_day: Option<RateWindow>,
+    /// `None` until the first reading, and for an account with no Fable limit.
+    /// `ts` and `session_id` below do not describe it.
+    pub fable: Option<FableUsage>,
     /// Producer wall-clock of the report, epoch ms (the envelope `ts`).
     pub ts: i64,
     /// Session that reported it. Diagnostic only — the values are account-wide.
@@ -218,7 +230,8 @@ pub struct UsageState {
 }
 
 impl UsageState {
-    /// True when the quota readings (not the timestamp) match. The actor's emit
+    /// True when the status-line readings (not the timestamp) match. `fable` is
+    /// not compared, because the actor emits each new one itself. The actor's emit
     /// gate: status ticks arrive every assistant message but the percentages
     /// move slowly, so unchanged readings shouldn't wake the frontend.
     pub fn same_readings(&self, other: &UsageState) -> bool {
@@ -367,12 +380,16 @@ pub fn start<R: Runtime>(
 
     // Actor: the single owner of the canonical session map. All transition
     // logging + frontend emits happen here, fed by both producers below.
+    // `fable` asks for a Fable reading when a usage report arrives.
     // `shell_pids` is the dock-terminal association surface, read at discovery;
     // `refresh_registry` is the hidden usage-refresh session ids it filters out.
+    let fable = crate::refresh::fable::FableProbe::start(&app, tx.clone());
+    // The `refresh_usage` command asks for a reading through this state.
+    app.manage(fable.clone());
     {
         let app = app.clone();
         std::thread::spawn(move || {
-            actor::run(app, rx, registry, usage_registry, refresh_registry, shell_pids)
+            actor::run(app, rx, registry, usage_registry, refresh_registry, fable, shell_pids)
         });
     }
 

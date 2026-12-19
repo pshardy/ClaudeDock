@@ -64,6 +64,8 @@
 // last cycle was never answered is killed and respawned instead of reused (see
 // `plan`).
 
+pub(crate) mod fable;
+
 use crate::logging;
 use crate::ptyhost::dsr::{DsrScanner, DSR_ANSWER};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -674,9 +676,9 @@ fn refresh_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
 }
 
 /// The refresh folders of both builds, lowercased with backslash separators.
-/// A session whose cwd is one of these is a hidden usage-refresh session, even
-/// when the other build started it and this build's `RefreshRegistry` does not
-/// know its id.
+/// A session whose cwd is one of these is hidden, even when this build's
+/// `RefreshRegistry` does not know its id. That is the case for the other build's
+/// refresh session and for the short sessions that `fable` starts.
 pub fn hidden_roots<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
     let Some(base) = crate::devbuild::release_data_dir(app) else {
         return Vec::new();
