@@ -322,6 +322,8 @@ export function SessionRow({
       role={clickable ? "button" : undefined}
       // A row that only moves still takes focus, so Alt+Up/Down can reach it.
       tabIndex={clickable || reorder ? 0 : undefined}
+      // SessionList finds the row by this when it scrolls to a session.
+      data-session-id={session.session_id}
       data-reorder-item={reorder ? session.session_id : undefined}
       onClick={clickable ? activate : undefined}
       onContextMenu={openMenu}

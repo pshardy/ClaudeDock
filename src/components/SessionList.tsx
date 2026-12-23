@@ -15,6 +15,10 @@
 // Folding never hides an attention signal: a closed group's heading still says
 // how many of its sessions are waiting on you, in the same amber the badges use.
 //
+// Clicking the amber count in the section header scrolls to the first session in
+// the list that needs you, unfolding whatever hides it. Clicking again within
+// `CYCLE_MS` goes to the next one (`revealWaiting`).
+//
 // Right-clicking a heading opens the group's native menu, which mutes or sets
 // plan review on every session under it at once. See `crate::menu` for how that
 // menu says "these sessions disagree" — the panel's job here is only to hand it
@@ -56,6 +60,11 @@ import {
   type SessionGroup,
 } from "@/lib/grouping";
 import type { Session } from "@/types";
+
+/** How long the outline stays on a session that the "needs you" count scrolled
+ *  to, in milliseconds. A click on the count within this time of the last one
+ *  goes to the next waiting session, and a later click starts at the first. */
+const CYCLE_MS = 1500;
 
 /** The order captured while the pointer sits on the list: the groups, and the
  *  rows inside each one. */
@@ -231,6 +240,69 @@ export function SessionList() {
   // Sessions that need an answer — the headline signal, surfaced in the section
   // header (amber) and, when the panel is closed, as the amber tray lens.
   const waiting = live.filter((s) => s.activity === "waiting").length;
+  // The row to scroll to after the next render. An object, so that clicking the
+  // count again for the same session still runs the effect below.
+  const [reveal, setReveal] = useState<{ id: string } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // The session the last click went to, its place among the waiting sessions,
+  // and when that click happened (`performance.now()`).
+  const lastReveal = useRef<{ id: string; index: number; at: number } | null>(null);
+  const outlineAnim = useRef<Animation | null>(null);
+
+  /** Scroll to a session that needs you, in the order on screen: the first one,
+   *  or the one after the last click's when that click was under `CYCLE_MS` ago.
+   *  After the last session it wraps to the first. Opens the section, the repo
+   *  group and the sub-group if any of them is folded, because a folded one
+   *  does not render its rows. */
+  const revealWaiting = () => {
+    const targets = ordered.flatMap((g) =>
+      g.sessions
+        .filter((s) => s.activity === "waiting")
+        .map((s) => ({ id: s.session_id, group: g })),
+    );
+    if (targets.length === 0) return;
+    const at = performance.now();
+    const last = lastReveal.current;
+    let index = 0;
+    if (last && at - last.at < CYCLE_MS) {
+      const found = targets.findIndex((t) => t.id === last.id);
+      // If the last session no longer waits, the one that followed it has moved
+      // into its place, so its old index is the next session.
+      index = (found < 0 ? last.index : found + 1) % targets.length;
+    }
+    const { id, group } = targets[index];
+    lastReveal.current = { id, index, at };
+    if (sectionCollapsed) toggleSection("sessions");
+    const sub = group.subOf.get(id);
+    useGroups.getState().setAll(sub ? [group.key, sub] : [group.key], false);
+    setReveal({ id });
+  };
+
+  // Runs after the commit that unfolded the row, so the row is in the DOM.
+  useEffect(() => {
+    if (!reveal) return;
+    const row = listRef.current?.querySelector<HTMLElement>(
+      `[data-session-id="${CSS.escape(reveal.id)}"]`,
+    );
+    if (!row) return;
+    // The list's `scroll-pt-7` keeps the centered row below the sticky heading.
+    row.scrollIntoView({ block: "center", behavior: "smooth" });
+    // An amber outline that fades marks the row, which matters most when the
+    // list is too short to scroll.
+    const outline = "0 0 0 2px var(--color-amber-300, #fcd34d)";
+    // Only one row is outlined at a time.
+    outlineAnim.current?.cancel();
+    outlineAnim.current = row.animate(
+      [
+        { boxShadow: outline },
+        { boxShadow: outline, offset: 0.6 },
+        { boxShadow: "0 0 0 2px transparent" },
+      ],
+      { duration: CYCLE_MS },
+    );
+  }, [reveal]);
+
   const EndedChevron = showEnded ? ChevronDown : ChevronRight;
   const SectionChevron = sectionCollapsed ? ChevronRight : ChevronDown;
 
@@ -317,6 +389,7 @@ export function SessionList() {
   } else {
     body = (
       <div
+        ref={listRef}
         onPointerEnter={freeze}
         onPointerMove={freeze}
         onPointerLeave={thaw}
@@ -324,7 +397,7 @@ export function SessionList() {
         // positioned descendants, such as the `sr-only` labels in PaddedTime.
         // Without it their containing block is `main`, the scroller does not
         // clip them, and the rows below the fold make the whole page scroll.
-        className="relative flex-1 overflow-y-auto"
+        className="relative flex-1 scroll-pt-7 overflow-y-auto"
       >
         {/* The padding sits on this inner box, not on the scroll container.
             A sticky group heading stops at the inside of its scroll
@@ -427,10 +500,19 @@ export function SessionList() {
           <SectionChevron className="h-3 w-3 shrink-0" />
           Sessions{ready && live.length > 0 ? ` (${live.length})` : ""}
         </button>
-        {waiting > 0 && (
-          <span className="text-xs font-medium text-amber-300">
+        {ready && waiting > 0 && (
+          <button
+            type="button"
+            onClick={revealWaiting}
+            title={
+              waiting === 1
+                ? "Scroll to the session that needs you"
+                : "Scroll to the first session that needs you — click again right away for the next one"
+            }
+            className="rounded text-xs font-medium text-amber-300 transition-colors hover:text-amber-200 hover:underline"
+          >
             {waiting} need{waiting === 1 ? "s" : ""} you
-          </span>
+          </button>
         )}
       </div>
       {!sectionCollapsed && body}
