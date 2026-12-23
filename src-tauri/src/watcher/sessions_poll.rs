@@ -3,10 +3,17 @@
 // VERIFIED schema (2026-05-28, 13 live files across CC 2.1.145–2.1.154):
 //   always:   pid, sessionId, cwd, kind, entrypoint
 //   usually:  startedAt, version, peerProtocol
-//   sometimes: status ("busy"/"idle"), updatedAt, name, bridgeSessionId
+//   sometimes: status, waitingFor, updatedAt, name, bridgeSessionId
 //
-// `status` is only written by `entrypoint:"cli"` sessions on v2.1.150+.
-// IDE-hosted sessions (claude-vscode, etc.) may omit it — hence everything
+// `status` values seen up to CC 2.1.357:
+//   "busy"     a turn is running
+//   "idle"     the turn ended
+//   "shell"    the turn ended and a background shell is still running
+//   "waiting"  a prompt or dialog is open; `waitingFor` says which kind, for
+//              example "input needed" for an AskUserQuestion
+//
+// `entrypoint:"cli"` sessions write `status` from v2.1.150 on. IDE-hosted
+// sessions (claude-vscode, etc.) may omit it — hence everything
 // past the core fields is Optional, and serde ignores unknown fields so we
 // tolerate schema drift across CC releases.
 
@@ -25,6 +32,8 @@ pub struct RawSessionFile {
     pub kind: Option<String>,
     pub entrypoint: Option<String>,
     pub status: Option<String>,
+    #[serde(rename = "waitingFor")]
+    pub waiting_for: Option<String>,
     #[serde(rename = "updatedAt")]
     pub updated_at: Option<i64>,
     pub name: Option<String>,

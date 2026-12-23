@@ -200,6 +200,7 @@ pub(crate) fn process_event_line<R: Runtime>(
                     detail,
                     agent_id,
                     bg_outstanding,
+                    replayed: source == "REPLAY",
                 }));
             }
         }

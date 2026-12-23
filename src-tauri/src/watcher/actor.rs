@@ -104,6 +104,10 @@ pub struct HookSignal {
     /// the actor's stored flag untouched. Lets the toast be suppressed at the exact
     /// turn-end instant instead of waiting for the next poll to notice.
     pub bg_outstanding: Option<bool>,
+    /// Whether the event was read from the fallback log at startup. Such an
+    /// event can be hours old, because the helper also writes there when a pipe
+    /// write fails while the dock is running.
+    pub replayed: bool,
 }
 
 /// Model + context readings one session's status line reported.
@@ -124,6 +128,11 @@ struct Fused {
     poll_ts: Option<i64>,
     hook_activity: Option<Activity>,
     hook_ts: Option<i64>,
+    /// Whether `hook_activity` came from a replayed event (`HookSignal::replayed`).
+    hook_replayed: bool,
+    /// Whether the session is `Waiting` and no live hook has reported it yet, so
+    /// it hasn't toasted. See `toast_due`.
+    quiet_waiting: bool,
     /// IDE window resolved once at discovery (Phase 1d). The process tree is
     /// stable for a session's life, so we cache it here and stamp it onto each
     /// refreshed snapshot rather than re-walking every poll.
@@ -264,7 +273,10 @@ fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
     );
     f.awaiting_input = latch;
 
-    let display = bg_overlay(display, f.bg_outstanding, f.waiting_message.is_some());
+    // A `Waiting` that no hook asserted comes from the session file or the
+    // transcript. Both report only real asks, but carry no message.
+    let has_ask = f.waiting_message.is_some() || f.hook_activity != Some(Activity::Waiting);
+    let display = bg_overlay(display, f.bg_outstanding, has_ask);
     if display == Activity::Background {
         // A turn-end with background work outstanding is "still running, you can
         // type", not "needs you" — it must never hold the attention latch.
@@ -278,7 +290,7 @@ fn resolve_display<R: Runtime>(app: &AppHandle<R>, f: &mut Fused) -> Activity {
 /// so it must neither toast nor latch: a plain finish (`Idle`), the done-latch
 /// `Unseen`, and a `Waiting` with no message all become `Background`. The one
 /// `Waiting` that survives is a *real* attention request — a question /
-/// permission / plan, which carries a `has_ask` (`waiting_message`): you
+/// permission / plan (`has_ask`, which `resolve_display` works out): you
 /// genuinely are needed even mid-background-work, so it stays `Waiting` and
 /// notifies. Everything else (`Busy`, `Unknown`, no outstanding task) passes
 /// through untouched.
@@ -362,8 +374,15 @@ fn update_latch(
 
 /// Fuse a session's poll + hook state into one activity. IDE-hosted sessions
 /// (VS Code: a resolved window but no `status`) get the surgical anti-flap rule;
-/// CLI/Rider fuse purely by recency.
+/// CLI/Rider fuse by recency, except that some `status` values only count until
+/// the first live hook arrives (see `yields_to_hooks`). A replayed hook can be
+/// hours old, so it competes with every `status` by recency.
 fn fuse(f: &Fused) -> Activity {
+    if let Some(hook) = &f.hook_activity {
+        if !f.hook_replayed && yields_to_hooks(f.snap.status_raw.as_deref()) {
+            return hook.clone();
+        }
+    }
     let ide_jsonl = f.snap.ide.is_some() && f.snap.status_raw.is_none();
     fuse_activity(
         &f.poll_activity,
@@ -372,6 +391,20 @@ fn fuse(f: &Fused) -> Activity {
         f.hook_ts,
         ide_jsonl,
     )
+}
+
+/// Whether a session file's `status` is used only while no live hook has reported
+/// the session's activity. That is the case after the dock starts: the hook for an
+/// open question went to the previous dock process, so `status` is the only
+/// record of it.
+///
+/// Every value except "busy" and "idle" yields. Hooks are more precise than
+/// "waiting" and "shell". For example, "waiting" can remain after a turn ended
+/// with background work running, and it would turn that session's `Background`
+/// into "Needs you". A session without `status` doesn't yield, because its
+/// activity comes from the transcript and has its own rule in `fuse_activity`.
+fn yields_to_hooks(status: Option<&str>) -> bool {
+    !matches!(status, None | Some("busy" | "idle"))
 }
 
 /// The fusion rule. Freshest real signal wins; `Unknown` counts as "no opinion"
@@ -933,7 +966,7 @@ fn apply_poll<R: Runtime>(
                 f.snap.activity = after.clone();
                 if before != after {
                     log_change(f, &before, &after, "poll");
-                    maybe_notify(app, &before, &after, &f.snap);
+                    maybe_notify(app, f, &before, &after, None);
                 }
             }
             None => {
@@ -956,6 +989,8 @@ fn apply_poll<R: Runtime>(
                     poll_ts,
                     hook_activity: None,
                     hook_ts: None,
+                    hook_replayed: false,
+                    quiet_waiting: false,
                     ide,
                     dock_terminal_id,
                     muted: false,
@@ -984,6 +1019,7 @@ fn apply_poll<R: Runtime>(
                         if let Some(act) = signal_activity(&mut f.turn_open, &sig) {
                             f.hook_activity = Some(act);
                             f.hook_ts = Some(sig.ts);
+                            f.hook_replayed = sig.replayed;
                         }
                         if let Some(bg) = sig.bg_outstanding {
                             f.bg_outstanding = bg;
@@ -1013,9 +1049,12 @@ fn apply_poll<R: Runtime>(
                 f.snap.activity = display;
                 log_started(&f);
                 log_resolve(&f);
-                // A session discovered already Waiting (an adopted pending hook)
-                // is a fresh edge into Waiting from nothing, so it toasts.
-                maybe_notify(app, &Activity::Unknown, &f.snap.activity.clone(), &f.snap);
+                // A new session can ask before the poll finds it. Its live hook
+                // is then already folded in and still toasts. A state known only
+                // from files or replayed hooks, as after the dock starts, doesn't.
+                let live = f.hook_activity.clone().filter(|_| !f.hook_replayed);
+                let after = f.snap.activity.clone();
+                maybe_notify(app, &mut f, &Activity::Unknown, &after, live.as_ref());
                 st.sessions.insert(id, f);
             }
         }
@@ -1212,9 +1251,11 @@ fn apply_hook<R: Runtime>(
                 apply_hook_content(f, &sig.event, sig.detail, sig.agent_id, sig.ts);
             let before = f.snap.activity.clone();
             let mut after = before.clone();
+            let live = activity.clone().filter(|_| !sig.replayed);
             if let Some(activity) = activity {
                 f.hook_activity = Some(activity);
                 f.hook_ts = Some(sig.ts);
+                f.hook_replayed = sig.replayed;
                 after = resolve_display(app, f);
             }
             if before != after {
@@ -1224,8 +1265,12 @@ fn apply_hook<R: Runtime>(
             f.snap.activity = after.clone();
             if before != after {
                 log_change(f, &before, &after, "hook");
-                maybe_notify(app, &before, &after, &f.snap);
                 changed = true;
+            }
+            // Also runs without a change: the poll may have shown the question
+            // before its hook arrived.
+            if before != after || live.is_some() {
+                maybe_notify(app, f, &before, &after, live.as_ref());
             }
             should_emit = changed;
         }
@@ -1438,8 +1483,30 @@ fn is_notify_edge(before: &Activity, after: &Activity) -> bool {
     }
 }
 
-/// Fire a notification when a session *enters* `Waiting` or `Unseen` (the
-/// edge, not the level; see `is_notify_edge`), and close its notify episode
+/// Whether to ask the dispatcher for a toast. Only a live hook can cause one.
+/// `live` is the activity that hook asserted, or `None` when the change came from
+/// a poll or a replayed hook. Without this rule, starting the dock would toast
+/// every question that was already open.
+///
+/// The poll can show `Waiting` just before the hook for the same question
+/// arrives. `quiet` remembers that no toast was raised for it, so the hook still
+/// raises one although the display doesn't change.
+fn toast_due(quiet: &mut bool, before: &Activity, after: &Activity, live: Option<&Activity>) -> bool {
+    let due = match live {
+        Some(Activity::Waiting) if *quiet => *after == Activity::Waiting,
+        Some(_) => is_notify_edge(before, after),
+        None => false,
+    };
+    if due || *after != Activity::Waiting {
+        *quiet = false;
+    } else if *before != Activity::Waiting {
+        *quiet = true;
+    }
+    due
+}
+
+/// Fire a notification when a live hook makes a session *enter* `Waiting` or
+/// `Unseen` (see `toast_due` and `is_notify_edge`), and close its notify episode
 /// when it resumes work. `Waiting` toasts because you are needed, `Unseen`
 /// because a turn finished while you weren't looking. Centralized so every
 /// transition site shares one rule.
@@ -1448,14 +1515,15 @@ fn is_notify_edge(before: &Activity, after: &Activity) -> bool {
 /// once for its whole lifetime.
 fn maybe_notify<R: Runtime>(
     app: &AppHandle<R>,
+    f: &mut Fused,
     before: &Activity,
     after: &Activity,
-    snap: &SessionSnapshot,
+    live: Option<&Activity>,
 ) {
-    if is_notify_edge(before, after) {
-        crate::notify::dispatcher::on_waiting(app, snap);
+    if toast_due(&mut f.quiet_waiting, before, after, live) {
+        crate::notify::dispatcher::on_waiting(app, &f.snap);
     } else if *after == Activity::Busy {
-        crate::notify::dispatcher::on_active(&snap.session_id);
+        crate::notify::dispatcher::on_active(&f.snap.session_id);
     }
 }
 
@@ -1687,6 +1755,27 @@ mod tests {
         assert_eq!(update_latch(&Idle, &Idle, true, true, false, true), (false, Idle));
         // Until then it persists across idle cycles.
         assert_eq!(update_latch(&Idle, &Idle, true, false, false, true), (true, Unseen));
+    }
+
+    #[test]
+    fn only_live_hooks_toast() {
+        use Activity::*;
+        let mut quiet = false;
+        // Found waiting at startup: no toast, on this poll or later ones.
+        assert!(!toast_due(&mut quiet, &Unknown, &Waiting, None));
+        assert!(!toast_due(&mut quiet, &Waiting, &Waiting, None));
+        // Answering it doesn't toast, and the next question does, once.
+        assert!(!toast_due(&mut quiet, &Waiting, &Busy, Some(&Busy)));
+        assert!(toast_due(&mut quiet, &Busy, &Waiting, Some(&Waiting)));
+        assert!(!toast_due(&mut quiet, &Waiting, &Waiting, Some(&Waiting)));
+        // The poll shows a question first, then its hook arrives.
+        assert!(!toast_due(&mut quiet, &Waiting, &Busy, Some(&Busy)));
+        assert!(!toast_due(&mut quiet, &Busy, &Waiting, None));
+        assert!(toast_due(&mut quiet, &Waiting, &Waiting, Some(&Waiting)));
+        assert!(!toast_due(&mut quiet, &Waiting, &Waiting, Some(&Waiting)));
+        // A finished turn toasts from its hook only.
+        assert!(toast_due(&mut quiet, &Busy, &Unseen, Some(&Idle)));
+        assert!(!toast_due(&mut quiet, &Busy, &Unseen, None));
     }
 
     #[test]
@@ -2118,6 +2207,7 @@ mod tests {
             detail: None,
             agent_id: agent.map(Into::into),
             bg_outstanding: None,
+            replayed: false,
         };
         let mut open = false;
         // The main loop opens the turn; a foreground subagent's work is Busy.
@@ -2144,6 +2234,32 @@ mod tests {
             Some(Idle)
         );
         assert!(!open, "subagent events never open the main turn");
+    }
+
+    /// A question asked before the dock started has no hook, so the session
+    /// file's "waiting" shows it. Once a hook arrives, the hook decides, even
+    /// though the file's timestamp is newer.
+    #[test]
+    fn waiting_status_counts_only_until_the_first_live_hook() {
+        let mut f = test_fused();
+        f.snap.status_raw = Some("waiting".into());
+        f.poll_activity = Activity::Waiting;
+        f.poll_ts = Some(200);
+        assert_eq!(fuse(&f), Activity::Waiting);
+        f.hook_activity = Some(Activity::Idle);
+        f.hook_ts = Some(100);
+        assert_eq!(fuse(&f), Activity::Idle);
+        // A replayed hook wins only when it is newer than the file.
+        f.hook_replayed = true;
+        assert_eq!(fuse(&f), Activity::Waiting);
+        f.hook_ts = Some(300);
+        assert_eq!(fuse(&f), Activity::Idle);
+        f.hook_ts = Some(100);
+        f.hook_replayed = false;
+        // "busy" and "idle" still compete by recency.
+        f.snap.status_raw = Some("busy".into());
+        f.poll_activity = Activity::Busy;
+        assert_eq!(fuse(&f), Activity::Busy);
     }
 
     // apply_hook_content: the per-session content rules.
@@ -2186,6 +2302,8 @@ mod tests {
             poll_ts: None,
             hook_activity: None,
             hook_ts: None,
+            hook_replayed: false,
+            quiet_waiting: false,
             ide: None,
             dock_terminal_id: None,
             muted: false,

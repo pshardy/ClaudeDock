@@ -1,11 +1,12 @@
 // Tertiary detection channel: infer Busy/Idle from a session's transcript JSONL.
 //
-// Why this exists: `entrypoint:"cli"` sessions write a `status` ("busy"/"idle")
+// Why this exists: `entrypoint:"cli"` sessions write a `status`
 // field to sessions/*.json, and the poll layer reads it directly — that's the
 // signal Rider's integrated-terminal sessions ride on (Rider has no Claude
-// integration, so its sessions are plain CLI sessions). But `claude-vscode`
-// sessions (and Desktop/SDK) DON'T write `status`, so the poll layer can only
-// call them `Unknown`. Without this channel an IDE-hosted VS Code session is
+// integration, so its sessions are plain CLI sessions). But
+// `claude-vscode` sessions (and Desktop/SDK) may not write `status`, and some
+// values don't settle the activity (see `Activity::from_status`). The poll layer
+// can only call those sessions `Unknown`. Without this channel an IDE-hosted VS Code session is
 // stuck at `Unknown` until a hook happens to fire.
 //
 // This recovers the same busy/idle signal CLI sessions get for free, from a
@@ -18,7 +19,8 @@
 // supplying `Waiting` when Claude blocks on the user.
 //
 // Cost control (the plan's "do NOT tail JSONL globally"): the watcher only
-// calls this for sessions that lack `status`, we read just the file tail, and
+// calls this for sessions whose `status` is missing or unclear, and for ones
+// whose turn ended (to find background work). We read just the file tail, and
 // results are cached by mtime so an unchanged transcript costs a single stat.
 
 use std::collections::HashMap;

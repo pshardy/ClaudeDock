@@ -21,9 +21,10 @@ use tauri::{AppHandle, Manager, Runtime};
 const POLL_INTERVAL: Duration = Duration::from_millis(2500);
 
 /// Activity inferred from the session file's `status` field. `Unknown` is the
-/// honest answer for IDE-hosted sessions that don't write `status`; the poll
-/// loop then falls back to transcript-JSONL inference (`jsonl_infer`) to recover
-/// Busy/Idle for them, and only sessions with no transcript signal stay Unknown.
+/// honest answer when the file has no `status` (some IDE-hosted sessions) or one
+/// that doesn't settle the question. The poll loop then falls back to
+/// transcript-JSONL inference (`jsonl_infer`), and only sessions with no
+/// transcript signal stay Unknown.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Activity {
@@ -61,10 +62,20 @@ pub enum Activity {
 pub(crate) const BLOCKING_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
 
 impl Activity {
-    fn from_status(status: &Option<String>) -> Activity {
-        match status.as_deref() {
+    /// The activity a session file's `status` and `waitingFor` fields assert.
+    /// - `shell` means the turn ended while a background shell still runs, so it
+    ///   is `Idle` here. The poll loop then reads the transcript to decide
+    ///   whether that work makes the session `Background`.
+    /// - `waiting` is `Waiting`, except for "dialog open". The user can open a
+    ///   dialog themselves, so it does not show that Claude needs them.
+    ///
+    /// `Unknown` means the file doesn't say, and the poll loop then infers the
+    /// activity from the transcript.
+    fn from_status(status: Option<&str>, waiting_for: Option<&str>) -> Activity {
+        match status {
             Some("busy") => Activity::Busy,
-            Some("idle") => Activity::Idle,
+            Some("idle" | "shell") => Activity::Idle,
+            Some("waiting") if waiting_for != Some("dialog open") => Activity::Waiting,
             _ => Activity::Unknown,
         }
     }
@@ -129,12 +140,11 @@ pub struct SessionSnapshot {
     pub status_raw: Option<String>,
     /// Poll-derived: does this session have background work still running, per
     /// the transcript (see `jsonl_infer::scan_background`)? `None` when this poll
-    /// did not read the transcript, which happens whenever a CLI or dock
-    /// session's `status` is not "idle". The actor then keeps the value it
+    /// did not read the transcript, which happens while a CLI or dock session's
+    /// `status` says "busy" or that a prompt is open. The actor then keeps the value it
     /// already has, usually the one the `Stop` hook set. After a turn ends with
-    /// background work, Claude Code often leaves `status` at a value other than
-    /// "idle" (seen: "busy", "shell", "waiting"), so treating "not read" as
-    /// "nothing running" would undo the hook's answer.
+    /// background work, Claude Code can leave `status` at either value, so
+    /// treating "not read" as "nothing running" would undo the hook's answer.
     ///
     /// An internal carrier from the poll thread to the actor: the actor folds it
     /// into the displayed `activity` (`Idle` becomes `Background`), so the
@@ -252,7 +262,7 @@ fn host_from_entrypoint(entrypoint: &Option<String>) -> String {
 }
 
 fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
-    let activity = Activity::from_status(&raw.status);
+    let activity = Activity::from_status(raw.status.as_deref(), raw.waiting_for.as_deref());
     let host = host_from_entrypoint(&raw.entrypoint);
     SessionSnapshot {
         pid: raw.pid,
@@ -439,20 +449,26 @@ pub fn start<R: Runtime>(
                     continue;
                 }
                 let mut snap = to_snapshot(record);
-                // No `status` in the file (IDE-hosted etc.) → try transcript
+                // The file doesn't settle the activity (no `status`, as in some
+                // IDE-hosted sessions, or a value we can't map) → try transcript
                 // inference. This rides the poll activity+timestamp slot, so the
-                // actor fuses it exactly like a CLI session's `status`. The same
-                // read also reports whether a background task is still running.
-                if snap.status_raw.is_none() {
+                // actor fuses it like a `status` value. The same read also reports
+                // whether a background task is still running.
+                if snap.activity == Activity::Unknown {
                     if let Some((activity, bg, ts)) =
                         inferencer.analyze(&snap.session_id, &snap.cwd)
                     {
                         snap.activity = activity;
-                        snap.updated_at = Some(ts);
+                        // A file with a `status` keeps its own `updatedAt`. Two
+                        // processes can share one transcript, so its mtime would
+                        // make the wrong one look freshest in dedupe_by_session.
+                        if snap.status_raw.is_none() {
+                            snap.updated_at = Some(ts);
+                        }
                         snap.bg_outstanding = Some(bg);
                     }
                 } else if snap.activity == Activity::Idle {
-                    // Status-bearing session (CLI/dock) that just went idle: the
+                    // Status-bearing session (CLI/dock) whose turn ended: the
                     // `status` field can't tell "done" from "waiting on a background
                     // task". Check the transcript only now — an idle session's
                     // transcript stops changing, so this is one mtime-cached stat,
@@ -526,6 +542,20 @@ pub fn start<R: Runtime>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn from_status_maps_every_status_claude_code_writes() {
+        let act = Activity::from_status;
+        assert_eq!(act(Some("busy"), None), Activity::Busy);
+        assert_eq!(act(Some("idle"), None), Activity::Idle);
+        assert_eq!(act(Some("shell"), None), Activity::Idle);
+        assert_eq!(act(Some("waiting"), Some("input needed")), Activity::Waiting);
+        assert_eq!(act(Some("waiting"), None), Activity::Waiting);
+        // These leave the answer to the transcript.
+        assert_eq!(act(Some("waiting"), Some("dialog open")), Activity::Unknown);
+        assert_eq!(act(Some("a-future-status"), None), Activity::Unknown);
+        assert_eq!(act(None, None), Activity::Unknown);
+    }
+
     use super::{dedupe_by_session, summarize, Activity, SessionSnapshot};
 
     #[test]
