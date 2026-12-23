@@ -7,7 +7,8 @@
 // allowed to change — lives in `@/lib/grouping`; this file renders it.
 //
 // Inside a repo group, sub-worktrees nest under their parent worktree's
-// heading (`SubGroupBlock`), when two or more of that family have sessions.
+// heading (`SubGroupBlock`), when that parent and its sub-worktrees hold two or
+// more sessions in total.
 // In manual order, a row in a sub-group moves only within it, and the
 // sub-group moves as one unit among the repo group's rows.
 //
@@ -144,7 +145,7 @@ export function SessionList() {
       (s) => s.session_id,
       manual ? storedRows : (frozen.current?.rows[g.key] ?? null),
     );
-    // Sub-worktree rows sit together, at the slot of their first member. This
+    // A sub-group's rows sit together, at the slot of its first member. This
     // runs after every order above, so the stored and frozen orders only ever
     // see clustered rows, and drag indexes match the rows on screen.
     g.sessions = clusterRows(g).sessions;

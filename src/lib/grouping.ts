@@ -12,10 +12,11 @@
 // SUB-GROUPS. Inside a repo group, sub-worktrees nest under their parent
 // worktree. The backend names a worktree's parent (`Worktree.parent`, see
 // `crate::repo` for the naming rule), so `network-tests-chars` nests under
-// `network-tests`. A sub-group forms only when it would hold sessions from two
-// or more worktrees, counting the parent itself. A parent or child that is the
-// only one with a session stays a plain row, as does every session in the main
-// checkout. Sub-groups exist in the session list only; terminals stay flat.
+// `network-tests`. A sub-group forms when a parent worktree and its
+// sub-worktrees hold two or more sessions in total, even if all of them run in
+// the same worktree. A session that would be alone in its sub-group stays a
+// plain row, as does every session in the main checkout. Sub-groups exist in
+// the session list only; terminals stay flat.
 // A sub-group's rows always sit together, at the slot of its first member
 // (`clusterRows`), so it sits where its most urgent session would sit.
 //
@@ -35,9 +36,12 @@
 // yank its group out from under you, but a new one asking for you still jumps.
 //
 // On top of that, `applyFrozenOrder` pins the order outright while the pointer
-// is over the list. Nothing moves at all while you are aiming at it; the pending
-// order lands when the pointer leaves. The freeze covers position only — a
-// session that appears while you hover still appears, at the end of its group.
+// is over the list. Rows keep their order while you are aiming at one; the
+// pending order lands when the pointer leaves. The freeze covers order only. A
+// session that starts while you hover still appears, at the end of its
+// sub-group if it belongs to one, or else at the end of its group. If it is the
+// second session of its sub-group, the sub-group's heading appears with it and
+// pushes the rows below down.
 
 import { basename, parentPath } from "@/lib/format";
 import type { Activity, Session, TermInfo } from "@/types";
@@ -198,25 +202,20 @@ export function clusterRows(group: SessionGroup): {
 
 /** Find the sub-groups of one repo group and fill `subs` and `subOf`. A
  *  session's nest key is its worktree's parent, or the worktree itself when it
- *  has no parent. A nest key becomes a sub-group when sessions from two or more
- *  distinct worktrees share it. */
+ *  has no parent. A nest key becomes a sub-group when two or more sessions
+ *  share it, whether or not they run in the same worktree. */
 function findSubs(g: SessionGroup, names: Record<string, string>) {
-  const worktreesByNest = new Map<string, Set<string>>();
+  const countByNest = new Map<string, number>();
   const nestPath = new Map<string, string>();
   for (const s of g.sessions) {
     if (!s.worktree) continue;
     const path = s.worktree.parent ?? s.worktree.root;
     const key = path.toLowerCase();
     nestPath.set(key, path);
-    let trees = worktreesByNest.get(key);
-    if (!trees) {
-      trees = new Set();
-      worktreesByNest.set(key, trees);
-    }
-    trees.add(s.worktree.root.toLowerCase());
+    countByNest.set(key, (countByNest.get(key) ?? 0) + 1);
   }
-  for (const [key, trees] of worktreesByNest) {
-    if (trees.size < 2) continue;
+  for (const [key, count] of countByNest) {
+    if (count < 2) continue;
     g.subs.set(key, makeHeader(nestPath.get(key)!, true, names));
   }
   for (const s of g.sessions) {
