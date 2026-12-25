@@ -65,18 +65,27 @@ export function MediaStrip({
         type="button"
         onClick={() => void updateSettings({ mediaStrip: "expanded" })}
         title="Show the media strip"
-        className="flex h-5 shrink-0 items-center justify-between border-t border-border bg-background px-3 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="flex h-5 shrink-0 items-center gap-2 border-t border-border bg-background px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
+        <ChevronUp className="h-3.5 w-3.5" />
         <span>
           {count === 0 ? "No images" : count === 1 ? "1 image" : `${count} images`}
         </span>
-        <ChevronUp className="h-3.5 w-3.5" />
       </button>
     );
   }
 
   return (
     <div className="flex h-[76px] shrink-0 items-stretch border-t border-border bg-background">
+      <button
+        type="button"
+        onClick={() => void updateSettings({ mediaStrip: "collapsed" })}
+        title="Collapse the media strip (gives the rows back to the terminal)"
+        aria-label="Collapse the media strip"
+        className="flex w-6 shrink-0 items-center justify-center border-r border-border text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      >
+        <ChevronDown className="h-3.5 w-3.5" />
+      </button>
       <div
         ref={scrollRef}
         onScroll={(e) => {
@@ -173,15 +182,6 @@ export function MediaStrip({
           })
         )}
       </div>
-      <button
-        type="button"
-        onClick={() => void updateSettings({ mediaStrip: "collapsed" })}
-        title="Collapse the media strip (gives the rows back to the terminal)"
-        aria-label="Collapse the media strip"
-        className="flex w-6 shrink-0 items-center justify-center border-l border-border text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-      >
-        <ChevronDown className="h-3.5 w-3.5" />
-      </button>
     </div>
   );
 }

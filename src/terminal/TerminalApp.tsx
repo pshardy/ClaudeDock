@@ -1,6 +1,7 @@
-// The terminal viewport: one slim header + one xterm pane per dock terminal,
-// only the selected pane visible. Panes stay mounted across switches so
-// scrollback and screen state survive; switching is a display flip + refit.
+// The terminal viewport: one slim header, one xterm pane per dock terminal with
+// only the selected pane visible, a row of conversation buttons and the media
+// strip. Panes stay mounted across switches so scrollback and screen state
+// survive; switching is a display flip + refit.
 //
 // Selection lives in Rust (TermManager) and arrives via the same
 // `terminals-update` stream the panel consumes — this window never owns state,
@@ -17,11 +18,12 @@
 // the PTY properly. The size is shared by all panes and persisted. While the
 // media viewer is open, Ctrl+wheel zooms the image or video there instead.
 
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { Link2, Link2Off } from "lucide-react";
-import { XtermPane } from "./XtermPane";
+import { XtermPane, type XtermPaneHandle } from "./XtermPane";
+import { ConversationBar } from "./ConversationBar";
 import { MediaStrip } from "./MediaStrip";
 import { MediaViewer } from "./MediaViewer";
 import { MediaPreview } from "./MediaPreview";
@@ -115,6 +117,10 @@ export default function TerminalApp() {
   }, []);
 
   const current = terminals.find((t) => t.id === selected) ?? null;
+  /** The pane of the selected terminal. */
+  const paneRef = useRef<XtermPaneHandle>(null);
+  /** Whether the selected terminal is scrolled to the bottom. */
+  const [atLatest, setAtLatest] = useState(true);
 
   const hide = () => {
     void invoke("term_select", { id: null }).catch(() => {});
@@ -179,12 +185,21 @@ export default function TerminalApp() {
         {terminals.map((t) => (
           <XtermPane
             key={t.id}
+            ref={t.id === selected ? paneRef : undefined}
             term={t}
             selected={t.id === selected}
             fontSize={fontSize}
+            onAtLatestChange={setAtLatest}
           />
         ))}
       </div>
+      {current && (
+        <ConversationBar
+          atLatest={atLatest}
+          onReturnToLatest={() => paneRef.current?.scrollToLatest()}
+          onStepMessage={(direction) => paneRef.current?.stepMessage(direction)}
+        />
+      )}
       {current && <MediaStrip terminalId={current.id} mode={mediaStrip} />}
       {current && <MediaViewer />}
       <MediaPreview />
