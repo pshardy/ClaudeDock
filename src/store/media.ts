@@ -21,7 +21,10 @@ import type { MediaItem, TermMedia, TermMediaEvent } from "@/types";
  *  history in the same kind of event as a new image, and only the timestamps
  *  tell the two apart. A new image usually arrives within a few seconds, but it
  *  can take 30 seconds when the backend has to search for the transcript.
- *  History less than a minute old therefore counts as new too. */
+ *  History less than a minute old therefore counts as new too.
+ *
+ *  An image in a message that waited longer than this for Claude to receive it
+ *  does not count as new, because its timestamp is when the user sent it. */
 const NEW_MAX_AGE_MS = 60_000;
 
 interface MediaState {

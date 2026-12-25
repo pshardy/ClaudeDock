@@ -1,15 +1,19 @@
 // Incremental reader for the images in one session transcript.
 //
 // A transcript is append-only JSONL. Claude Code stores every image the model
-// sees as a content block on a `user` record:
+// sees as a content block, in one of these places:
 //
-// - An image the user pasted is a top-level `image` block. The record lists
-//   the paste numbers the TUI shows as `[Image #N]` in `imagePasteIds`, in
-//   block order.
-// - An image a tool returned sits inside a `tool_result` block. Its
-//   `tool_use_id` names the assistant `tool_use` block that asked for it. For
-//   `Read`, that block's `input.file_path` is the path the TUI prints as
-//   `Read(path)`.
+// - An image the user pasted is a top-level `image` block on a `user` record.
+//   The record lists the paste numbers the TUI shows as `[Image #N]` in
+//   `imagePasteIds`, in block order.
+// - If the user sent the message while Claude was working, it is an
+//   `attachment` record of type `queued_command` instead. The content blocks
+//   are in `attachment.prompt`, and the paste numbers are in
+//   `attachment.imagePasteIds`.
+// - An image a tool returned sits inside a `tool_result` block on a `user`
+//   record. Its `tool_use_id` names the assistant `tool_use` block that asked
+//   for it. For `Read`, that block's `input.file_path` is the path the TUI
+//   prints as `Read(path)`.
 //
 // A transcript never holds video data, only text that names a video file. The
 // reader therefore also scans each record's message text for video file names,
@@ -73,7 +77,10 @@ pub struct MediaItem {
     /// The block's `media_type`, such as `image/png`.
     pub media_type: String,
     pub source: MediaSource,
-    /// The record's ISO 8601 timestamp, or an empty string if it has none.
+    /// The record's ISO 8601 timestamp, or an empty string if it has none. For
+    /// a message sent while Claude was working, this is when the user sent it.
+    /// Claude Code writes the record when Claude receives the message, which
+    /// can be minutes later.
     pub timestamp: String,
     /// How many messages the user had sent when the item appeared, counting
     /// the message that carries it. Two items with the same `turn` have no user
@@ -190,13 +197,24 @@ impl MediaReader {
         if maybe_message && is_user_message(&record) {
             self.turn += 1;
         }
-        let Some(message_content) = record.get("message").and_then(|m| m.get("content")) else {
+        let queued = queued_message(&record);
+        let content = match queued {
+            Some(attachment) => attachment.get("prompt"),
+            None => record.get("message").and_then(|m| m.get("content")),
+        };
+        let Some(message_content) = content else {
             return;
         };
         if let Some(content) = message_content.as_array() {
             match record.get("type").and_then(Value::as_str) {
                 Some("assistant") => self.remember_tool_uses(content),
-                Some("user") if has_image => self.collect_images(&record, content, out),
+                Some("user") if has_image => {
+                    self.collect_images(&record, content, record.get("imagePasteIds"), out)
+                }
+                Some("attachment") if has_image => {
+                    let paste_ids = queued.and_then(|a| a.get("imagePasteIds"));
+                    self.collect_images(&record, content, paste_ids, out)
+                }
                 _ => {}
             }
         }
@@ -295,15 +313,22 @@ impl MediaReader {
         }
     }
 
-    fn collect_images(&mut self, record: &Value, content: &[Value], out: &mut Vec<MediaItem>) {
+    /// Reports the images in `content`, the content blocks of the message in
+    /// `record`. `paste_ids` is the message's `imagePasteIds` list, if it has one.
+    fn collect_images(
+        &mut self,
+        record: &Value,
+        content: &[Value],
+        paste_ids: Option<&Value>,
+        out: &mut Vec<MediaItem>,
+    ) {
         let uuid = record.get("uuid").and_then(Value::as_str).unwrap_or("record");
         let cwd = record.get("cwd").and_then(Value::as_str).unwrap_or_default();
         let timestamp = record
             .get("timestamp")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let paste_ids: Vec<Option<u32>> = record
-            .get("imagePasteIds")
+        let paste_ids: Vec<Option<u32>> = paste_ids
             .and_then(Value::as_array)
             .map(|ids| ids.iter().map(|v| v.as_u64().map(|n| n as u32)).collect())
             .unwrap_or_default();
@@ -423,9 +448,26 @@ const HARNESS_TEXT_STARTS: [&str; 5] = [
     "[Request interrupted",
 ];
 
-/// Whether `record` is a message the user sent. That is either a `user` record,
-/// or a `queued_command` attachment, which Claude Code writes when the user
-/// sends a message while Claude is working.
+/// The `attachment` object of `record` if it holds a message that the user sent
+/// while Claude was working. Claude Code writes such a message as a
+/// `queued_command` attachment, and uses the same type for messages from other
+/// agents and background tasks, which give `None`.
+fn queued_message(record: &Value) -> Option<&Value> {
+    if record.get("type").and_then(Value::as_str) != Some("attachment") {
+        return None;
+    }
+    let attachment = record.get("attachment")?;
+    let queued = attachment.get("type").and_then(Value::as_str) == Some("queued_command");
+    (queued && origin_kind(attachment) == Some("human")).then_some(attachment)
+}
+
+/// Who sent a message, from its `origin.kind`, such as `human` or `peer`.
+fn origin_kind(value: &Value) -> Option<&str> {
+    value.get("origin")?.get("kind")?.as_str()
+}
+
+/// Whether `record` is a message the user sent. That is either a `user` record
+/// or a queued message (see `queued_message`).
 ///
 /// `origin.kind` tells the user's messages apart from those of other agents and
 /// background tasks. Some records have no `origin`, such as slash commands and
@@ -433,17 +475,8 @@ const HARNESS_TEXT_STARTS: [&str; 5] = [
 /// starts (see `HARNESS_TEXT_STARTS`).
 fn is_user_message(record: &Value) -> bool {
     let flag = |name: &str| record.get(name).and_then(Value::as_bool) == Some(true);
-    let origin = |v: &Value| {
-        v.get("origin")
-            .and_then(|o| o.get("kind"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
     match record.get("type").and_then(Value::as_str) {
-        Some("attachment") => record.get("attachment").is_some_and(|a| {
-            a.get("type").and_then(Value::as_str) == Some("queued_command")
-                && origin(a).as_deref() == Some("human")
-        }),
+        Some("attachment") => queued_message(record).is_some(),
         Some("user") => {
             if flag("isMeta") || flag("isCompactSummary") {
                 return false;
@@ -465,7 +498,7 @@ fn is_user_message(record: &Value) -> bool {
                 }
                 _ => return false,
             };
-            match origin(record) {
+            match origin_kind(record) {
                 Some(kind) => kind == "human",
                 None => !HARNESS_TEXT_STARTS.iter().any(|start| text.starts_with(start)),
             }
@@ -1218,6 +1251,53 @@ mod tests {
         assert_eq!(turns, vec![1, 1, 2]);
         std::fs::write(&fx.transcript, pasted("u4", "[1]")).unwrap();
         assert_eq!(reader.poll().unwrap()[0].turn, 1);
+    }
+
+    /// The bug this covers: images pasted into a message that was sent while
+    /// Claude was working never reached the strip.
+    #[test]
+    fn a_message_sent_while_claude_works_shows_its_images() {
+        let fx = Fixture::new("queued");
+        std::fs::write(fx.root.join("clip.mp4"), b"x").unwrap();
+        std::fs::write(fx.root.join("plan.png"), b"x").unwrap();
+        std::fs::write(fx.root.join("other.png"), b"x").unwrap();
+        std::fs::write(fx.root.join("other.mp4"), b"x").unwrap();
+        let block: Value = serde_json::from_str(&image_block()).unwrap();
+        let queued = |uuid: &str, kind: &str, prompt: Value, ids: Value| {
+            let record = serde_json::json!({
+                "type": "attachment", "uuid": uuid, "cwd": fx.root.to_string_lossy(),
+                "timestamp": "2026-12-21T20:39:34.884Z",
+                "attachment": {
+                    "type": "queued_command", "prompt": prompt, "imagePasteIds": ids,
+                    "origin": { "kind": kind }
+                }
+            });
+            record.to_string() + "\n"
+        };
+        let text = serde_json::json!({ "type": "text", "text": "see [Image #4] and [Image #5]" });
+        fx.append(&queued("q1", "human", serde_json::json!([block, text, block]), serde_json::json!([4, 5])));
+        // Messages sent from the VS Code extension have no paste numbers.
+        fx.append(&queued("q2", "human", serde_json::json!([block]), Value::Null));
+        fx.append(&queued("q3", "human", serde_json::json!("compare clip.mp4 with plan.png"), Value::Null));
+        // Messages from other agents and background tasks add nothing.
+        fx.append(&queued("q4", "peer", serde_json::json!([block]), Value::Null));
+        for kind in ["peer", "task-notification"] {
+            fx.append(&queued("q5", kind, serde_json::json!("wrote other.png and other.mp4"), Value::Null));
+        }
+        let items = fx.reader().poll().unwrap();
+        let ids: Vec<&str> = items.iter().take(3).map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["q1-0", "q1-1", "q2-0"]);
+        assert_eq!(items[0].source, MediaSource::Paste { n: Some(4) });
+        assert_eq!(items[1].source, MediaSource::Paste { n: Some(5) });
+        assert_eq!(items[2].source, MediaSource::Paste { n: None });
+        assert!(matches!(items[3].source, MediaSource::Video { .. }));
+        assert!(matches!(items[4].source, MediaSource::File { .. }));
+        assert_eq!(items.len(), 5);
+        assert_eq!(items.iter().map(|i| i.turn).collect::<Vec<_>>(), vec![1, 1, 2, 3, 3]);
+        assert_eq!(items[0].timestamp, "2026-12-21T20:39:34.884Z");
+        assert!(Path::new(&items[0].path).is_file());
+        // A new reader gives the same items with the same ids.
+        assert_eq!(fx.reader().poll().unwrap(), items);
     }
 
     #[test]
