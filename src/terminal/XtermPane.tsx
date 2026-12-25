@@ -4,8 +4,9 @@
 // FIRST selection — xterm can't measure a display:none host, and until someone
 // looks at the terminal the backend ring buffer is the only consumer the output
 // needs. First selection: open + fit + attach (the ring backlog arrives as the
-// channel's first message, then live bytes). Later selections just refit and
-// refocus; hidden panes keep their buffer/screen state so switching is instant.
+// channel's first message, then live bytes). The fit comes before the attach,
+// see `attach` in Handles. Later selections just refit and refocus; hidden panes
+// keep their buffer/screen state so switching is instant.
 //
 // Keys: xterm forwards everything Claude Code needs (it's the same emulator VS
 // Code's terminal uses). On top we add the conveniences stock xterm lacks:
@@ -152,6 +153,14 @@ function copySelection(term: Terminal): boolean {
 interface Handles {
   term: Terminal;
   fit: FitAddon;
+  /** Connects the terminal to its PTY, which replays the output so far. Only
+   *  the first call does anything.
+   *
+   *  Call it after the first fit. Claude Code redraws its last rows by moving
+   *  the cursor up a number of rows that depends on the terminal's size. In a
+   *  grid of another size, such as xterm's initial 80x24, the redraw lands on
+   *  the wrong rows, and old copies of the text stay in the scrollback. */
+  attach: () => void;
 }
 
 /** Highlights `rows` for MESSAGE_FLASH_MS. Returns a function that removes the
@@ -371,13 +380,18 @@ export function XtermPane({
 
       // Raw PTY bytes arrive as ArrayBuffers; the ring-buffer backlog is the
       // first message, so a late first view (or a reload) redraws history.
-      const channel = new Channel<ArrayBuffer>();
-      channel.onmessage = (buf) => {
-        term.write(new Uint8Array(buf));
+      let attached = false;
+      const attach = () => {
+        if (attached) return;
+        attached = true;
+        const channel = new Channel<ArrayBuffer>();
+        channel.onmessage = (buf) => {
+          term.write(new Uint8Array(buf));
+        };
+        void invoke("term_attach", { id: info.id, channel }).catch(() => {});
       };
-      void invoke("term_attach", { id: info.id, channel }).catch(() => {});
 
-      handlesRef.current = { term, fit };
+      handlesRef.current = { term, fit, attach };
     }
 
     const handles = handlesRef.current;
@@ -390,12 +404,17 @@ export function XtermPane({
       window.clearTimeout(debounceRef.current);
       debounceRef.current = window.setTimeout(() => {
         const h = handlesRef.current;
-        if (!h || !hostRef.current) return;
+        const el = hostRef.current;
+        // A hidden host has no size to fit to. The next show refits.
+        if (!h || !el || el.clientWidth === 0 || el.clientHeight === 0) return;
         try {
           h.fit.fit();
         } catch {
-          return; // host momentarily unmeasurable (mid-hide); next show refits
+          // Output in a grid of the wrong size is better than a blank pane.
+          h.attach();
+          return;
         }
+        h.attach();
         void invoke("term_resize", {
           id: info.id,
           rows: h.term.rows,
