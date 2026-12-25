@@ -16,9 +16,10 @@
 //   prints as `Read(path)`.
 //
 // A transcript never holds video data, only text that names a video file. The
-// reader therefore also scans each record's message text for video file names,
-// resolves them against the record's `cwd`, and reports each existing file
-// once. A video item points at the original file instead of a cached copy.
+// reader therefore also scans the text of `user` and `assistant` records and of
+// the user's queued messages for video file names, resolves them against the
+// record's `cwd`, and reports each existing file once. A video item points at
+// the original file instead of a cached copy.
 //
 // Image files that Claude names without reading them, for example in a list
 // of files it sent to the user, are found the same way and reported as
@@ -197,10 +198,14 @@ impl MediaReader {
         if maybe_message && is_user_message(&record) {
             self.turn += 1;
         }
+        // Only `user` and `assistant` records and the user's queued messages are
+        // read. An `api-request-blob` record also has a `message`, but it is a
+        // copy of a request to the API. It repeats text that was skipped where
+        // it first appeared, such as a queued message from another agent.
         let queued = queued_message(&record);
-        let content = match queued {
-            Some(attachment) => attachment.get("prompt"),
-            None => record.get("message").and_then(|m| m.get("content")),
+        let content = match record.get("type").and_then(Value::as_str) {
+            Some("user" | "assistant") => record.get("message").and_then(|m| m.get("content")),
+            _ => queued.and_then(|attachment| attachment.get("prompt")),
         };
         let Some(message_content) = content else {
             return;
@@ -1298,6 +1303,39 @@ mod tests {
         assert!(Path::new(&items[0].path).is_file());
         // A new reader gives the same items with the same ids.
         assert_eq!(fx.reader().poll().unwrap(), items);
+    }
+
+    /// The bug this covers: an image that another agent named reached the strip
+    /// through the copy of the API request that Claude Code saves.
+    #[test]
+    fn copies_of_api_requests_add_nothing() {
+        let fx = Fixture::new("request-copy");
+        let shot = fx.root.join("shot.png").to_string_lossy().into_owned();
+        let clip = fx.root.join("clip.mp4").to_string_lossy().into_owned();
+        std::fs::write(&shot, b"x").unwrap();
+        std::fs::write(&clip, b"x").unwrap();
+        let text = format!("see {shot} and {clip}");
+        let peer = serde_json::json!({
+            "type": "attachment", "uuid": "q1",
+            "attachment": { "type": "queued_command", "prompt": text, "origin": { "kind": "peer" } }
+        });
+        fx.append(&(peer.to_string() + "\n"));
+        let mut reader = fx.reader();
+        let block: Value = serde_json::from_str(&image_block()).unwrap();
+        for role in ["user", "system"] {
+            let copy = serde_json::json!({
+                "type": "api-request-blob", "sessionId": "sess", "hash": "h",
+                "message": { "role": role, "content": [{ "type": "text", "text": text }, block] }
+            });
+            fx.append(&(copy.to_string() + "\n"));
+        }
+        assert!(reader.poll().unwrap().is_empty());
+        // The same files still appear when Claude names them, in the same turn
+        // count, because a copy is not a message from the user.
+        fx.append(&assistant_text("a1", "", &text));
+        let items = reader.poll().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.turn == 0));
     }
 
     #[test]
