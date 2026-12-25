@@ -19,7 +19,8 @@
 // reader therefore also scans the text of `user` and `assistant` records and of
 // the user's queued messages for video file names, resolves them against the
 // record's `cwd`, and reports each existing file once. A video item points at
-// the original file instead of a cached copy.
+// the original file instead of a cached copy. Records marked `isMeta` are not
+// searched for file names.
 //
 // Image files that Claude names without reading them, for example in a list
 // of files it sent to the user, are found the same way and reported as
@@ -223,14 +224,19 @@ impl MediaReader {
                 _ => {}
             }
         }
+        // A meta record is text that was added to the conversation automatically:
+        // a message from another agent, a loaded skill, a scheduled prompt, or a
+        // note from Claude Code or a hook, such as the `[Image: source: ...]` note
+        // after a paste. The files it names are not shown.
+        if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
         if has_video {
             let mut texts = Vec::new();
             collect_strings(message_content, &mut texts);
             self.collect_named(&record, &texts, Named::Video, out);
         }
-        // A meta record is text the harness or a hook added, such as the
-        // `[Image: source: ...]` note after a paste, and Claude never wrote it.
-        if has_image_name && record.get("isMeta").and_then(Value::as_bool) != Some(true) {
+        if has_image_name {
             let mut texts = Vec::new();
             collect_mention_strings(message_content, &mut texts);
             self.collect_named(&record, &texts, Named::Image, out);
@@ -1336,6 +1342,24 @@ mod tests {
         let items = reader.poll().unwrap();
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|i| i.turn == 0));
+    }
+
+    #[test]
+    fn files_named_in_a_meta_record_add_nothing() {
+        let fx = Fixture::new("meta-names");
+        let cwd = fx.root.to_string_lossy().into_owned();
+        std::fs::write(fx.root.join("clip.mp4"), b"x").unwrap();
+        std::fs::write(fx.root.join("shot.png"), b"x").unwrap();
+        let peer = serde_json::json!({
+            "type": "user", "uuid": "m1", "cwd": cwd, "isMeta": true, "origin": { "kind": "peer" },
+            "message": { "role": "user", "content": "made clip.mp4 and shot.png" }
+        });
+        fx.append(&(peer.to_string() + "\n"));
+        let mut reader = fx.reader();
+        assert!(reader.poll().unwrap().is_empty());
+        // Both files still appear once Claude names them.
+        fx.append(&assistant_text("a1", &cwd, "See clip.mp4 and shot.png."));
+        assert_eq!(reader.poll().unwrap().len(), 2);
     }
 
     #[test]
