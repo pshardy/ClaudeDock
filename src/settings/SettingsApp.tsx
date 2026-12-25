@@ -38,6 +38,16 @@ const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] =
   { value: "off", label: "Off" },
 ];
 
+/** Choices for `mediaGroupMinutes`, as strings because `Segmented` takes
+ *  strings. "0" turns the time limit off. */
+const MEDIA_GROUP_OPTIONS = [
+  { value: "2", label: "2 min" },
+  { value: "5", label: "5 min" },
+  { value: "10", label: "10 min" },
+  { value: "30", label: "30 min" },
+  { value: "0", label: "Never" },
+];
+
 const NOTIFY_ON_OPTIONS: { value: AppSettings["notifyOn"]; label: string }[] = [
   { value: "needs-you", label: "Needs you" },
   { value: "all", label: "Needs you or done" },
@@ -533,6 +543,24 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ mediaStrip: v })}
             />
           </StackedRow>
+          {s.mediaStrip !== "off" && (
+            <StackedRow
+              title="Media groups"
+              description="Start a new group of images after a gap this long."
+              hint={
+                s.mediaGroupMinutes === 0
+                  ? "Only a message from you starts a new group."
+                  : "A message from you always starts a new group too."
+              }
+            >
+              <Segmented
+                label="Media groups"
+                options={MEDIA_GROUP_OPTIONS}
+                value={String(s.mediaGroupMinutes)}
+                onChange={(v) => void updateSettings({ mediaGroupMinutes: Number(v) })}
+              />
+            </StackedRow>
+          )}
         </Section>
 
         <Section title="Claude Code">

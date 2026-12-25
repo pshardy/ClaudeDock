@@ -4,6 +4,10 @@
 // The backend owns the lists. `useMediaSync` subscribes to `term-media` and
 // seeds each terminal once with `term_media_list`. An event appends new items,
 // or replaces the list when the terminal switched to a new session.
+//
+// The store also remembers which items are new to the user. An item that
+// arrives while its session is running stays in `unseen` until the strip has
+// shown it for a few seconds.
 
 import { useEffect } from "react";
 import { create } from "zustand";
@@ -12,9 +16,19 @@ import { listen } from "@tauri-apps/api/event";
 import { useTerminals } from "@/store/terminals";
 import type { MediaItem, TermMedia, TermMediaEvent } from "@/types";
 
+/** The oldest an item can be, in ms, and still count as new when it arrives.
+ *  After a resume or a dock restart, the backend sends a session's whole
+ *  history in the same kind of event as a new image, and only the timestamps
+ *  tell the two apart. A new image usually arrives within a few seconds, but it
+ *  can take 30 seconds when the backend has to search for the transcript.
+ *  History less than a minute old therefore counts as new too. */
+const NEW_MAX_AGE_MS = 60_000;
+
 interface MediaState {
   /** Each terminal's current session and its images, oldest first. */
   byTerminal: Record<string, TermMedia>;
+  /** Ids of each terminal's items that the user has not seen yet. */
+  unseen: Record<string, ReadonlySet<string>>;
   /** The item whose reference in the terminal text is under the pointer.
    *  The strip highlights this thumbnail. */
   hoveredFromText: string | null;
@@ -26,6 +40,8 @@ interface MediaState {
 
   apply: (e: TermMediaEvent) => void;
   seed: (terminalId: string, media: TermMedia) => void;
+  /** Marks items of a terminal as seen. */
+  markSeen: (terminalId: string, ids: Iterable<string>) => void;
   setHoveredFromText: (id: string | null) => void;
   setHoveredThumb: (id: string | null) => void;
   openViewer: (terminalId: string, index: number) => void;
@@ -42,6 +58,7 @@ function merge(existing: MediaItem[], items: MediaItem[]): MediaItem[] {
 
 export const useMedia = create<MediaState>((set) => ({
   byTerminal: {},
+  unseen: {},
   hoveredFromText: null,
   hoveredThumb: null,
   viewer: null,
@@ -49,9 +66,15 @@ export const useMedia = create<MediaState>((set) => ({
   apply: (e) =>
     set((s) => {
       const cur = s.byTerminal[e.terminalId];
-      const items =
-        e.reset || !cur || cur.sessionId !== e.sessionId ? e.items : merge(cur.items, e.items);
+      const replace = e.reset || !cur || cur.sessionId !== e.sessionId;
+      const items = replace ? e.items : merge(cur.items, e.items);
+      const known = new Set(replace ? [] : cur.items.map((i) => i.id));
+      const oldest = Date.now() - NEW_MAX_AGE_MS;
+      // An item without a timestamp parses to NaN, so it never counts as new.
+      const added = e.items.filter((i) => !known.has(i.id) && Date.parse(i.timestamp) >= oldest);
+      const before = replace ? [] : (s.unseen[e.terminalId] ?? []);
       return {
+        unseen: { ...s.unseen, [e.terminalId]: new Set([...before, ...added.map((i) => i.id)]) },
         byTerminal: { ...s.byTerminal, [e.terminalId]: { sessionId: e.sessionId, items } },
       };
     }),
@@ -71,6 +94,12 @@ export const useMedia = create<MediaState>((set) => ({
       if (cur) return s;
       return { byTerminal: { ...s.byTerminal, [terminalId]: media } };
     }),
+  markSeen: (terminalId, ids) =>
+    set((s) => {
+      const left = new Set(s.unseen[terminalId]);
+      for (const id of ids) left.delete(id);
+      return { unseen: { ...s.unseen, [terminalId]: left } };
+    }),
   setHoveredFromText: (id) => set({ hoveredFromText: id }),
   setHoveredThumb: (id) => set({ hoveredThumb: id }),
   openViewer: (terminalId, index) => set({ viewer: { terminalId, index } }),
@@ -78,10 +107,16 @@ export const useMedia = create<MediaState>((set) => ({
 }));
 
 const EMPTY: MediaItem[] = [];
+const NONE: ReadonlySet<string> = new Set();
 
 /** The images of terminal `id`, oldest first. */
 export function useTerminalMedia(id: string | null): MediaItem[] {
   return useMedia((s) => (id ? s.byTerminal[id]?.items ?? EMPTY : EMPTY));
+}
+
+/** Ids of the items of terminal `id` that the user has not seen yet. */
+export function useUnseenMedia(id: string): ReadonlySet<string> {
+  return useMedia((s) => s.unseen[id] ?? NONE);
 }
 
 /** Subscribes to `term-media` and `media-viewer-close`, and seeds every terminal

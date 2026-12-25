@@ -222,6 +222,10 @@ export interface AppSettings {
    *  and reserves their height; "collapsed" is a thin bar with the image
    *  count; "off" hides the strip. */
   mediaStrip: "expanded" | "collapsed" | "off";
+  /** The media strip starts a new group when more than this many minutes
+   *  passed since the previous image. 0 means that only a message from the
+   *  user starts a group. */
+  mediaGroupMinutes: number;
   /** How the panel orders live sessions. "auto" sorts by urgency, so a group
    *  with a waiting session rises to the top. "manual" keeps the order the user
    *  drags, and appends new sessions and groups at the end. */
@@ -272,7 +276,11 @@ export interface MediaItem {
   path: string;
   mediaType: string;
   source: MediaSource;
+  /** ISO 8601, or an empty string if the transcript record has none. */
   timestamp: string;
+  /** How many messages the user had sent when the item appeared. Two items
+   *  with the same `turn` have no user message between them. */
+  turn: number;
 }
 
 /** A terminal's images — mirrors the Rust `TermMedia`. */

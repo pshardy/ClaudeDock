@@ -24,6 +24,9 @@
 // of a file already named in text adds nothing, and a name of a file Claude
 // already read adds nothing either.
 //
+// Each item also carries `turn`, the number of messages the user had sent when
+// it appeared. The strip uses it to start a new group of images at each message.
+//
 // The reader keeps a byte offset, so each `poll` parses only the records that
 // were appended since the last one. Each image is decoded once into a cache
 // file, and the frontend loads it from there.
@@ -72,6 +75,10 @@ pub struct MediaItem {
     pub source: MediaSource,
     /// The record's ISO 8601 timestamp, or an empty string if it has none.
     pub timestamp: String,
+    /// How many messages the user had sent when the item appeared, counting
+    /// the message that carries it. Two items with the same `turn` have no user
+    /// message between them.
+    pub turn: u32,
 }
 
 /// Reads one transcript from where the previous `poll` stopped.
@@ -93,6 +100,8 @@ pub struct MediaReader {
     /// Lower-cased absolute paths of the images reported as
     /// `MediaSource::File`. A later Read result for one of them is skipped.
     mentioned: HashSet<String>,
+    /// How many user messages have been read so far (see `is_user_message`).
+    turn: u32,
 }
 
 impl MediaReader {
@@ -106,6 +115,7 @@ impl MediaReader {
             tools: HashMap::new(),
             named: HashSet::new(),
             mentioned: HashSet::new(),
+            turn: 0,
         }
     }
 
@@ -131,6 +141,7 @@ impl MediaReader {
             self.tools.clear();
             self.named.clear();
             self.mentioned.clear();
+            self.turn = 0;
         }
         if len == self.offset {
             return Ok(Vec::new());
@@ -155,12 +166,16 @@ impl MediaReader {
     }
 
     fn process_line(&mut self, line: &[u8], out: &mut Vec<MediaItem>) {
-        // Most records carry neither a tool call nor an image. Checking the raw
-        // bytes first skips parsing them, and image records can be megabytes.
+        // Most records carry no tool call, image or user message. Checking the
+        // raw bytes first skips parsing them, and image records can be megabytes.
         let has_tool_use = contains(line, b"\"tool_use\"");
         let has_image = contains(line, b"\"type\":\"image\"");
         let (has_video, has_image_name) = names_extensions(line);
-        if !has_tool_use && !has_image && !has_video && !has_image_name {
+        // A quote inside a JSON string is escaped, so these match only keys and
+        // whole values, never text that a message quotes.
+        let maybe_message = contains(line, b"\"queued_command\"")
+            || (contains(line, b"\"type\":\"user\"") && !contains(line, b"\"tool_result\""));
+        if !has_tool_use && !has_image && !has_video && !has_image_name && !maybe_message {
             return;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
@@ -169,6 +184,11 @@ impl MediaReader {
         // Subagent records. The main TUI never shows their images.
         if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             return;
+        }
+        // Count the message before collecting its images, so a pasted image
+        // belongs to the message that carries it.
+        if maybe_message && is_user_message(&record) {
+            self.turn += 1;
         }
         let Some(message_content) = record.get("message").and_then(|m| m.get("content")) else {
             return;
@@ -249,6 +269,7 @@ impl MediaReader {
                     media_type: media_type.to_string(),
                     source,
                     timestamp: timestamp.to_string(),
+                    turn: self.turn,
                 });
             }
         }
@@ -386,7 +407,70 @@ impl MediaReader {
             media_type: media_type.to_string(),
             source,
             timestamp: timestamp.to_string(),
+            turn: self.turn,
         });
+    }
+}
+
+/// How the text of a `user` record starts when Claude Code wrote the record
+/// itself: the output of a command, a background task's notification, or the
+/// note after the user interrupts a turn.
+const HARNESS_TEXT_STARTS: [&str; 5] = [
+    "<local-command-",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<task-notification>",
+    "[Request interrupted",
+];
+
+/// Whether `record` is a message the user sent. That is either a `user` record,
+/// or a `queued_command` attachment, which Claude Code writes when the user
+/// sends a message while Claude is working.
+///
+/// `origin.kind` tells the user's messages apart from those of other agents and
+/// background tasks. Some records have no `origin`, such as slash commands and
+/// records from older Claude Code versions. Those are judged by how their text
+/// starts (see `HARNESS_TEXT_STARTS`).
+fn is_user_message(record: &Value) -> bool {
+    let flag = |name: &str| record.get(name).and_then(Value::as_bool) == Some(true);
+    let origin = |v: &Value| {
+        v.get("origin")
+            .and_then(|o| o.get("kind"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    match record.get("type").and_then(Value::as_str) {
+        Some("attachment") => record.get("attachment").is_some_and(|a| {
+            a.get("type").and_then(Value::as_str) == Some("queued_command")
+                && origin(a).as_deref() == Some("human")
+        }),
+        Some("user") => {
+            if flag("isMeta") || flag("isCompactSummary") {
+                return false;
+            }
+            let content = record.get("message").and_then(|m| m.get("content"));
+            let text = match content {
+                Some(Value::String(s)) => s.as_str(),
+                Some(Value::Array(blocks)) => {
+                    let is = |b: &Value, kind: &str| b.get("type").and_then(Value::as_str) == Some(kind);
+                    if blocks.iter().any(|b| is(b, "tool_result")) {
+                        return false;
+                    }
+                    blocks
+                        .iter()
+                        .find(|b| is(b, "text"))
+                        .and_then(|b| b.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                }
+                _ => return false,
+            };
+            match origin(record) {
+                Some(kind) => kind == "human",
+                None => !HARNESS_TEXT_STARTS.iter().any(|start| text.starts_with(start)),
+            }
+        }
+        _ => false,
     }
 }
 
@@ -1071,6 +1155,69 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids[0].starts_with("file:"));
         assert_eq!(ids[1], "u1-1");
+    }
+
+    /// The `turn` of a pasted image that follows `records`. The paste is itself
+    /// a message, so the result is one more than the messages in `records`.
+    fn turn_after(name: &str, records: &[Value]) -> u32 {
+        let fx = Fixture::new(name);
+        for r in records {
+            fx.append(&(r.to_string() + "\n"));
+        }
+        fx.append(&pasted("last", "[1]"));
+        let items = fx.reader().poll().unwrap();
+        items.last().unwrap().turn
+    }
+
+    #[test]
+    fn each_message_the_user_sends_starts_a_turn() {
+        let user = |extra: Value, content: Value| {
+            let mut r = serde_json::json!({ "type": "user", "message": { "role": "user", "content": content } });
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let none = serde_json::json!({});
+        let queued = |kind: &str| {
+            serde_json::json!({ "type": "attachment", "attachment": {
+                "type": "queued_command", "prompt": "and this", "origin": { "kind": kind }
+            } })
+        };
+        let messages = [
+            user(serde_json::json!({ "origin": { "kind": "human" } }), serde_json::json!("typed")),
+            user(none.clone(), serde_json::json!([{ "type": "text", "text": "older version" }])),
+            user(none.clone(), serde_json::json!("<command-name>/model</command-name>")),
+            // Text that quotes a transcript is still a message.
+            user(none.clone(), serde_json::json!("what is \"tool_result\"?")),
+            queued("human"),
+        ];
+        assert_eq!(turn_after("turn-messages", &messages), 6);
+
+        let others = [
+            user(serde_json::json!({ "isMeta": true }), serde_json::json!("hook text")),
+            user(serde_json::json!({ "isCompactSummary": true }), serde_json::json!("summary")),
+            user(serde_json::json!({ "isSidechain": true }), serde_json::json!("subagent prompt")),
+            user(serde_json::json!({ "origin": { "kind": "peer" } }), serde_json::json!("another agent")),
+            user(none.clone(), serde_json::json!("<task-notification>done</task-notification>")),
+            user(none.clone(), serde_json::json!("<local-command-stdout>ok</local-command-stdout>")),
+            user(none.clone(), serde_json::json!([{ "type": "text", "text": "[Request interrupted by user]" }])),
+            user(none, serde_json::json!([{ "type": "tool_result", "tool_use_id": "t", "content": "x" }])),
+            queued("task-notification"),
+        ];
+        assert_eq!(turn_after("turn-others", &others), 1);
+    }
+
+    #[test]
+    fn items_between_two_messages_share_a_turn_and_a_replaced_file_restarts_it() {
+        let fx = Fixture::new("turn-items");
+        let mut reader = fx.reader();
+        fx.append(&pasted("u1", "[1]"));
+        fx.append(&tool_use("t1", "Read", r#"{"file_path":"a.png"}"#));
+        fx.append(&tool_result("u2", "t1", false));
+        fx.append(&pasted("u3", "[2]"));
+        let turns: Vec<u32> = reader.poll().unwrap().iter().map(|i| i.turn).collect();
+        assert_eq!(turns, vec![1, 1, 2]);
+        std::fs::write(&fx.transcript, pasted("u4", "[1]")).unwrap();
+        assert_eq!(reader.poll().unwrap()[0].turn, 1);
     }
 
     #[test]

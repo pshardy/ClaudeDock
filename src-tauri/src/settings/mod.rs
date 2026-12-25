@@ -58,6 +58,11 @@ pub struct Settings {
     /// terminal's Claude session. See `MEDIA_STRIP_*` below. Its height is
     /// reserved while it is expanded, so a new image never resizes the PTY.
     pub media_strip: String,
+    /// The media strip starts a new group when more than this many minutes
+    /// passed since the previous image. 0 turns the time limit off, so only a
+    /// message from the user starts a group. `update` limits it to
+    /// `MEDIA_GROUP_MINUTES_MAX`.
+    pub media_group_minutes: u32,
     /// How the panel orders live sessions and their repo groups. See
     /// `SESSION_ORDER_*` below. The manual order itself is panel view state,
     /// kept in the panel's localStorage, so only the mode lives here.
@@ -98,6 +103,9 @@ pub const MEDIA_STRIP_COLLAPSED: &str = "collapsed";
 /// The strip is not shown at all.
 pub const MEDIA_STRIP_OFF: &str = "off";
 
+/// The largest `Settings::media_group_minutes`.
+pub const MEDIA_GROUP_MINUTES_MAX: u32 = 60;
+
 /// Toast when a session needs you (a question, a plan to approve or a permission
 /// prompt) and when a turn finishes while you are away. The default.
 pub const NOTIFY_ON_ALL: &str = "all";
@@ -125,6 +133,7 @@ impl Default for Settings {
             plan_review_scope: PLAN_REVIEW_DOCK.to_string(),
             autostart: false,
             media_strip: MEDIA_STRIP_EXPANDED.to_string(),
+            media_group_minutes: 5,
             session_order: SESSION_ORDER_AUTO.to_string(),
             show_session_model: false,
             default_layout: None,
@@ -150,6 +159,7 @@ pub struct SettingsPatch {
     pub plan_review_scope: Option<String>,
     pub autostart: Option<bool>,
     pub media_strip: Option<String>,
+    pub media_group_minutes: Option<u32>,
     pub session_order: Option<String>,
     pub show_session_model: Option<bool>,
 }
@@ -276,6 +286,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
             _ => MEDIA_STRIP_EXPANDED.to_string(),
         };
     }
+    if let Some(v) = patch.media_group_minutes {
+        next.media_group_minutes = v.min(MEDIA_GROUP_MINUTES_MAX);
+    }
     if let Some(v) = patch.session_order {
         // An unknown value falls back to the default, because the panel only
         // knows how to draw these two orders.
@@ -362,6 +375,14 @@ mod tests {
         // behavior: finished turns still toast.
         let s: Settings = serde_json::from_str(r#"{"notificationsEnabled":true}"#).unwrap();
         assert_eq!(s.notify_on, NOTIFY_ON_ALL);
+    }
+
+    #[test]
+    fn settings_without_media_group_minutes_use_five() {
+        // A settings.json written before `mediaGroupMinutes` existed.
+        let s: Settings = serde_json::from_str(r#"{"mediaStrip":"collapsed"}"#).unwrap();
+        assert_eq!(s.media_strip, MEDIA_STRIP_COLLAPSED);
+        assert_eq!(s.media_group_minutes, 5);
     }
 
     #[test]
