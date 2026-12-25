@@ -18,17 +18,20 @@ import { DropdownMenu } from "radix-ui";
 import { SessionList } from "@/components/SessionList";
 import { ConfirmPopover } from "@/components/ConfirmPopover";
 import { ConsentDialog } from "@/components/ConsentDialog";
+import { NavButtons } from "@/components/NavButtons";
 import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useGroups } from "@/store/groups";
+import { useNav } from "@/store/nav";
 import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
 import { PIN_MODES } from "@/lib/pinModes";
 import { seedWithRetry } from "@/lib/seed";
+import { useMouseNav } from "@/lib/useMouseNav";
 import { useUsage } from "@/store/usage";
-import type { ConsentState, Session, TerminalsPayload, UsageState } from "@/types";
+import type { ConsentState, NavState, Session, TerminalsPayload, UsageState } from "@/types";
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);
@@ -38,6 +41,7 @@ function App() {
 
   const setUsage = useUsage((s) => s.setUsage);
   const setTerminals = useTerminals((s) => s.setPayload);
+  const setNav = useNav((s) => s.setNav);
   const termsFirst = useSections((s) => (s.preview ?? s.order)[0] === "terminals");
 
   const [consent, setConsent] = useState<ConsentState | null>(null);
@@ -49,6 +53,7 @@ function App() {
   // changes back. Default "smart" until the first settings read arrives, the
   // same default as the backend's `Settings::default`.
   useSettingsSync();
+  useMouseNav();
   const pinMode = useSettings((s) => s.settings?.pinMode ?? "smart");
 
   useEffect(() => {
@@ -99,6 +104,31 @@ function App() {
       void pending.then((unlisten) => unlisten());
     };
   }, [setTerminals]);
+
+  useEffect(() => {
+    // Back/forward targets. Same subscribe-then-seed ordering.
+    const pending = listen<NavState>("nav-update", (e) => {
+      setNav(e.payload);
+    });
+    const stopSeed = seedWithRetry<NavState>("nav_state", (n) => {
+      if (!useNav.getState().ready) setNav(n);
+    });
+    return () => {
+      stopSeed();
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [setNav]);
+
+  useEffect(() => {
+    // The result of a back/forward step taken in either window: a message when
+    // it failed, or null when it worked.
+    const pending = listen<string | null>("nav-error", (e) => {
+      setFocusError(e.payload);
+    });
+    return () => {
+      void pending.then((unlisten) => unlisten());
+    };
+  }, [setFocusError]);
 
   useEffect(() => {
     // "Rename" in a session's native context menu. Every other item in that menu
@@ -210,8 +240,9 @@ function App() {
         data-tauri-drag-region="deep"
         className="flex select-none items-center justify-between border-b border-border px-4 py-3"
       >
-        <div className="flex items-baseline gap-2">
+        <div className="flex items-center gap-2">
           <h1 className="text-sm font-semibold tracking-tight">Claude Dock</h1>
+          <NavButtons />
         </div>
         <div className="flex items-center gap-1">
           <button

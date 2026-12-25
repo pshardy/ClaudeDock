@@ -122,6 +122,21 @@ export interface TerminalsPayload {
   selected: string | null;
 }
 
+/** One place in the back/forward history: a dock terminal, or the external
+ *  window that hosts a session. Mirrors `nav::NavEntry`. */
+export type NavEntry =
+  | { kind: "terminal"; id: string }
+  | { kind: "window"; hwnd: number; pid: number };
+
+/** The entry that back and forward each lead to, or null when there is none.
+ *  Mirrors `nav::NavPayload` (the `nav-update` event / `nav_state`). */
+export interface NavState {
+  back: NavEntry | null;
+  forward: NavEntry | null;
+  /** Rises with each payload sent, so a late, older one can be ignored. */
+  seq: number;
+}
+
 /** One folder Claude Code has run in, offered by the panel's [+] menu.
  *  Mirrors `projects::RecentProject`. */
 export interface RecentProject {

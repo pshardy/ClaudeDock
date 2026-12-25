@@ -29,6 +29,7 @@ import { MediaViewer } from "./MediaViewer";
 import { MediaPreview } from "./MediaPreview";
 import { useTerminals } from "@/store/terminals";
 import { seedWithRetry } from "@/lib/seed";
+import { useMouseNav } from "@/lib/useMouseNav";
 import { useMedia, useMediaSync } from "@/store/media";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { shortPath } from "@/lib/format";
@@ -61,6 +62,7 @@ export default function TerminalApp() {
   // reserved on the first fit. Otherwise the grid would resize once on load.
   const mediaStrip = useSettings((s) => s.settings?.mediaStrip ?? "expanded");
   useMediaSync();
+  useMouseNav();
 
   useEffect(() => {
     // Subscribe first, then seed — same ordering discipline as the panel.
@@ -135,7 +137,18 @@ export default function TerminalApp() {
     "flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
 
   return (
-    <main className="flex h-screen w-screen flex-col bg-background text-foreground">
+    <main
+      className="flex h-screen w-screen flex-col bg-background text-foreground"
+      // A click below the header makes this terminal the current entry of the
+      // back/forward history (see `nav_visit_terminal`). The header is left
+      // out because hiding or dragging the window is not a visit. Buttons 3
+      // and 4 are the mouse's own back and forward.
+      onPointerDownCapture={(e) => {
+        if (current && e.button < 3 && !(e.target as Element).closest("header")) {
+          void invoke("nav_visit_terminal", { id: current.id }).catch(() => {});
+        }
+      }}
+    >
       {/* "deep" makes the whole header, title text included, a drag handle.
           A bare attribute only drags when the header element itself is
           clicked. Buttons inside still click, because Tauri skips them. */}

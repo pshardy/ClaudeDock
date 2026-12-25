@@ -478,6 +478,11 @@ struct ActorState {
     tray_counts: crate::tray::TrayCounts,
 }
 
+/// How long a window stays in the back/forward history after its last session
+/// ended. One failed read of a session file makes a live session look ended
+/// until the next poll, 2.5 seconds later, and must not remove its window.
+const NAV_GRACE_MS: i64 = 4_000;
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1536,7 +1541,19 @@ fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionR
     let mut list: Vec<SessionSnapshot> = st.sessions.values().map(|f| f.snap.clone()).collect();
     list.extend(st.ended.iter().cloned());
     let _ = app.emit("sessions-update", &list);
+    // The windows that stay in the back/forward history: those with a live
+    // session, or one that ended less than NAV_GRACE_MS ago.
+    let now = now_ms();
+    let windows: Vec<(isize, u32)> = list
+        .iter()
+        .filter(|s| s.ended_at.is_none_or(|t| now.saturating_sub(t) < NAV_GRACE_MS))
+        .filter_map(|s| s.ide.as_ref().map(|i| (i.hwnd, i.pid)))
+        .collect();
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
+    crate::nav::retain(app, |e| match e {
+        crate::nav::NavEntry::Window { hwnd, pid } => windows.contains(&(*hwnd, *pid)),
+        crate::nav::NavEntry::Terminal { .. } => true,
+    });
 
     // Tray lens: amber while any session needs you (`Waiting`), green while any
     // is working, slate otherwise, for insight with the panel closed. A finished

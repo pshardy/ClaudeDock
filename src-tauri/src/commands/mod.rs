@@ -16,6 +16,7 @@ pub mod get_sessions;
 pub mod get_usage;
 pub mod group_menu;
 pub mod hooks;
+pub mod nav;
 pub mod plan;
 pub mod recent_projects;
 pub mod refresh;

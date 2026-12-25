@@ -9,6 +9,7 @@
 // user-facing message the panel surfaces on failure.
 
 use crate::logging;
+use crate::nav::{self, NavEntry};
 use crate::state::SessionRegistry;
 use crate::win::{self, FocusOutcome};
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -27,11 +28,11 @@ pub fn focus_session<R: Runtime>(
     session_id: &str,
     registry: &SessionRegistry,
 ) -> FocusOutcome {
-    let (ide, dock_terminal_id) = {
+    let (ide, dock_terminal_id, ended) = {
         let guard = registry.lock().unwrap_or_else(|p| p.into_inner());
         match guard.iter().find(|s| s.session_id == session_id) {
-            Some(s) => (s.ide.clone(), s.dock_terminal_id.clone()),
-            None => (None, None),
+            Some(s) => (s.ide.clone(), s.dock_terminal_id.clone(), s.ended_at.is_some()),
+            None => (None, None, false),
         }
     };
 
@@ -63,6 +64,11 @@ pub fn focus_session<R: Runtime>(
         ide.pid,
         outcome.label()
     ));
+    // The back/forward history drops a window once no live session runs in it,
+    // so an ended session's window is not recorded.
+    if matches!(outcome, FocusOutcome::Ok) && !ended {
+        nav::visit(app, NavEntry::Window { hwnd: ide.hwnd, pid: ide.pid });
+    }
     outcome
 }
 
@@ -75,7 +81,13 @@ pub fn focus_window(
     session_id: String,
     registry: State<'_, SessionRegistry>,
 ) -> Result<(), String> {
-    match focus_session(&app, &session_id, registry.inner()) {
+    outcome_result(focus_session(&app, &session_id, registry.inner()))
+}
+
+/// Turns a focus outcome into a command result, whose error is the message the
+/// panel shows.
+pub fn outcome_result(outcome: FocusOutcome) -> Result<(), String> {
+    match outcome {
         FocusOutcome::Ok => Ok(()),
         FocusOutcome::NoWindow => Err("This session has no focusable window.".into()),
         FocusOutcome::Gone => Err("That window no longer exists.".into()),

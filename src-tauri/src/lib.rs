@@ -13,6 +13,7 @@ mod layout;
 mod logging;
 mod media;
 mod menu;
+mod nav;
 mod notify;
 mod paths;
 mod plan;
@@ -225,6 +226,9 @@ pub fn run() {
             commands::hooks::skip_hook_consent,
             commands::hooks::hooks_installed,
             commands::hooks::remove_hooks,
+            commands::nav::nav_go,
+            commands::nav::nav_state,
+            commands::nav::nav_visit_terminal,
             commands::plan::plan_get,
             commands::plan::plan_accept,
             commands::plan::plan_reject,
@@ -356,6 +360,10 @@ pub fn run() {
             #[cfg(windows)]
             win::topmost::set_mode(&loaded_settings.pin_mode);
             app.manage(settings::SettingsStore::new(loaded_settings));
+
+            // Back/forward history. Managed before the terminals, because
+            // `reattach` records the terminal it finds selected.
+            app.manage(nav::NavHistory::default());
 
             // Embedded terminals: the terminal manager and the shell-pid map
             // the watcher reads at session discovery to tag dock-hosted

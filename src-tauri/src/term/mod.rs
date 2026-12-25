@@ -38,6 +38,7 @@
 pub mod placement;
 
 use crate::logging;
+use crate::nav::{self, NavEntry};
 use crate::ptyhost::client::{HostConn, HostEvent, Hosts};
 use portable_pty::CommandBuilder;
 use std::collections::{HashMap, HashSet};
@@ -332,6 +333,11 @@ impl TermManager {
                 st.terms.insert(id, term);
             }
         }
+        // The back/forward history starts at the terminal that was showing.
+        let selected = self.lock().selected.clone();
+        if let Some(id) = selected {
+            nav::visit_terminal(app, &id);
+        }
         self.retire_drained_hosts();
         self.emit(app);
     }
@@ -605,6 +611,7 @@ impl TermManager {
             set_link_enabled(false);
         }
         logging::log(&format!("TERM close id={id}"));
+        nav::retain(app, |e| !matches!(e, NavEntry::Terminal { id: x } if x == id));
         self.retire_drained_hosts();
         self.emit(app);
         Ok(())
@@ -686,6 +693,11 @@ impl TermManager {
         self.host_of(id)?.attach(id, channel)
     }
 
+    /// Whether terminal `id` is still listed, running or exited.
+    pub fn contains(&self, id: &str) -> bool {
+        self.lock().terms.contains_key(id)
+    }
+
     fn host_of(&self, id: &str) -> Result<Arc<HostConn>, String> {
         self.lock()
             .terms
@@ -706,8 +718,9 @@ impl TermManager {
                     if !st.terms.contains_key(&id) {
                         return Err("That terminal is no longer open.".to_string());
                     }
-                    st.selected = Some(id);
+                    st.selected = Some(id.clone());
                 }
+                nav::visit_terminal(app, &id);
                 // Panel first (it anchors placement and the toast-click path
                 // starts fully hidden), then the viewport beside it.
                 if let Some(panel) = app.get_webview_window("main") {
