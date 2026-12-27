@@ -24,7 +24,7 @@ import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useGroups } from "@/store/groups";
 import { useNav } from "@/store/nav";
-import { useAway } from "@/lib/useAway";
+import { useUnseen } from "@/lib/useUnseen";
 import { useOpenAskedPc, useRemoteSync } from "@/store/remote";
 import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
@@ -34,7 +34,7 @@ import { PIN_MODES } from "@/lib/pinModes";
 import { seedWithRetry } from "@/lib/seed";
 import { useMouseNav } from "@/lib/useMouseNav";
 import { useUsage } from "@/store/usage";
-import type { ConsentState, NavState, Session, TerminalsPayload, UsageState } from "@/types";
+import type { AppSettings, ConsentState, NavState, Session, TerminalsPayload, UsageState } from "@/types";
 
 function App() {
   const setSessions = useSessions((s) => s.setSessions);
@@ -59,7 +59,7 @@ function App() {
   useMouseNav();
   useRemoteSync();
   useOpenAskedPc();
-  useAway();
+  useUnseen();
   const pinMode = useSettings((s) => s.settings?.pinMode ?? "smart");
 
   useEffect(() => {
@@ -167,11 +167,16 @@ function App() {
     // First-run hook consent. Only "needs_consent" prompts; "ok"/"skipped"/
     // "error" stay silent (the backend logs the latter). Surface the window
     // anyway: the panel opens on launch, but the user may already have hidden it
-    // to the tray by the time this probe returns.
-    void invoke<ConsentState>("hook_consent_state")
-      .then((state) => {
+    // to the tray by the time this probe returns. With "Start in the tray", the
+    // question waits until the user opens the panel.
+    void Promise.all([
+      invoke<ConsentState>("hook_consent_state"),
+      invoke<AppSettings>("get_settings"),
+    ])
+      .then(([state, settings]) => {
         if (state.status === "needs_consent") {
           setConsent(state);
+          if (settings.startHidden) return;
           const w = getCurrentWindow();
           void w.show();
           void w.setFocus();

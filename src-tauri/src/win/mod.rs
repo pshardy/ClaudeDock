@@ -25,7 +25,7 @@ mod clipboard;
 mod focus;
 #[cfg(windows)]
 mod foreground;
-pub mod idle;
+pub mod unseen;
 #[cfg(windows)]
 mod hwnd_resolver;
 // Linked dragging of the panel and the terminal viewport. `pub` so lib.rs can

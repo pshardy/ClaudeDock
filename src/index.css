@@ -27,8 +27,8 @@
   animation: pulse-ring 1.5s steps(10) infinite;
 }
 
-/* Nobody uses this PC right now (`lib/useAway`), so nothing moves. */
-.user-away * {
+/* Nobody can be looking at the panel (`lib/useUnseen`), so nothing moves. */
+.unseen * {
     animation: none !important;
 }
 

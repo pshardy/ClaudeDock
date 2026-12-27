@@ -89,14 +89,10 @@ pub async fn remote_folders(app: AppHandle, pc: String) -> Result<Vec<RecentProj
 }
 
 /// How busy a PC is. An empty `pc` means this one. None while nobody can see the
-/// panel, because the measuring would disturb that PC for nothing. The page can't
-/// tell by itself: a hidden window still counts as visible there.
+/// panel, because the measuring would disturb that PC for nothing.
 #[tauri::command]
 pub async fn pc_load(app: AppHandle, pc: String) -> Result<Option<Load>, String> {
-    let seen = app.get_webview_window("main").is_some_and(|w| {
-        w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false)
-    });
-    if !seen || crate::win::idle::is_away() {
+    if crate::win::unseen::is_unseen() {
         return Ok(None);
     }
     if pc.is_empty() {

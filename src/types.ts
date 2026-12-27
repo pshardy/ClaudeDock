@@ -381,6 +381,8 @@ export interface AppSettings {
   defaultLayout: DefaultLayout | null;
   /** Let docks on other PCs show and use this dock's terminals. */
   remoteAccess: boolean;
+  /** Start as a tray icon, without showing the panel. */
+  startHidden: boolean;
   /** The other PCs whose docks this one connects to. */
   remotePcs: RemotePcSetting[];
 }

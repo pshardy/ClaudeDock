@@ -1,8 +1,8 @@
 // ClaudeDock — Tauri backend entry point.
 //
 // Phase 0: system tray + a single always-on-top panel window that toggles
-// from the tray. The panel opens on launch (see the end of `setup` for why it
-// is shown there and not in the config); closing it hides it, and the app keeps
+// from the tray. The panel opens on launch, unless the setting `start_hidden` is
+// on (see the end of `setup` for why it is shown there and not in the config); closing it hides it, and the app keeps
 // running in the tray. Quit is explicit via the tray menu.
 
 mod commands;
@@ -269,7 +269,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::clipboard::clipboard_has_image,
             commands::dev::dev_heartbeat,
-            commands::settings::user_away,
+            commands::settings::panel_unseen,
             commands::dismiss_ended::dismiss_ended,
             commands::file_link::file_link_open,
             commands::file_link::file_links_exist,
@@ -440,7 +440,7 @@ pub fn run() {
             let loaded_settings = settings::load(app.handle());
             #[cfg(windows)]
             win::topmost::set_mode(&loaded_settings.pin_mode);
-            win::idle::start(app.handle());
+            win::unseen::start(app.handle());
             app.manage(settings::SettingsStore::new(loaded_settings));
 
             // Back/forward history. Managed before the terminals, because
@@ -733,7 +733,14 @@ pub fn run() {
             // when Windows starts the app at login: the panel appears then too,
             // because a login launch is indistinguishable from a manual one (the
             // autostart entry carries no argument to tell them apart).
-            show_panel(app.handle());
+            //
+            // With `start_hidden`, the dock starts as a tray icon only, unless a
+            // click on a notification started it, or it replaces a dock whose panel
+            // was open.
+            let asked = argv.iter().any(|a| a.trim().starts_with("claudedock://") || a == upgrade::SHOW_ARG);
+            if asked || !settings::read(app.handle()).start_hidden {
+                show_panel(app.handle());
+            }
 
             Ok(())
         })

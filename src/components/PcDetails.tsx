@@ -11,6 +11,9 @@ import { cn } from "@/lib/utils";
 import type { Job, MemoryUse, PcLoad } from "@/types";
 
 const EVERY_MS = 3000;
+/** While nobody can see the panel. Then nothing is measured, so this only decides
+ *  how soon the numbers are back. */
+const PAUSED_MS = 1000;
 
 /** `pc` is empty for this PC. While it is away, `jobs` are the last known ones. */
 export function PcDetails({ pc, jobs, away }: { pc: string; jobs: Job[]; away: boolean }) {
@@ -82,18 +85,20 @@ function Load({ pc }: { pc: string }) {
     let over = false;
     let timer: number | undefined;
     const ask = async () => {
+      let wait = EVERY_MS;
       try {
         // Null while nobody is there to see the numbers.
         const next = await invoke<PcLoad | null>("pc_load", { pc });
         if (over) return;
         setPaused(next === null);
+        if (next === null) wait = PAUSED_MS;
         if (next) setLoad(next);
         setError(null);
       } catch (e) {
         if (over) return;
         setError(typeof e === "string" ? e : "Couldn't read it.");
       }
-      if (!over) timer = window.setTimeout(ask, EVERY_MS);
+      if (!over) timer = window.setTimeout(ask, wait);
     };
     void ask();
     return () => {

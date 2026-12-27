@@ -34,6 +34,8 @@ pub const TAKEOVER_ARG: &str = "--takeover";
 /// The argument a new dock gets from the old one: the old dock's pid, which
 /// the new dock waits on before it starts.
 pub const AFTER_PID_ARG: &str = "--after-pid";
+/// Tells the new dock to show its panel despite `start_hidden`.
+pub const SHOW_ARG: &str = "--show";
 
 /// How long a new dock waits for the old one to exit. Saving state and exiting
 /// takes well under a second, so this only bounds an old dock that hangs.
@@ -102,7 +104,8 @@ pub fn takeover_target(argv: &[String], cwd: &str) -> Option<PathBuf> {
 
 /// Starts `exe` as this dock's replacement and exits this process, leaving
 /// every terminal running in its PTY host. `save_state` runs first, so the new
-/// dock opens its panel where this one was.
+/// dock opens its panel where this one was, and only if this one shows it or
+/// the setting `start_hidden` is off.
 pub fn hand_over<R: Runtime>(app: &AppHandle<R>, exe: &Path, save_state: impl FnOnce()) {
     if is_own_exe(exe) {
         // The same exe again is an ordinary second launch with a stray
@@ -118,6 +121,9 @@ pub fn hand_over<R: Runtime>(app: &AppHandle<R>, exe: &Path, save_state: impl Fn
     }
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(AFTER_PID_ARG).arg(std::process::id().to_string());
+    if tauri::Manager::get_webview_window(app, "main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+        cmd.arg(SHOW_ARG);
+    }
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }

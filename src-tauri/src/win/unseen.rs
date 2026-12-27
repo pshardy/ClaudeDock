@@ -1,35 +1,42 @@
-// Whether somebody uses this PC right now.
+// Whether nobody can be looking at the panel: it is hidden or minimized, or
+// nobody has used the mouse or the keyboard for a while.
 //
 // The panel shows a pulsing dot beside each working session, which costs a little
-// of the graphics card. On a PC where nobody has used the mouse or the keyboard
-// for a while, nobody sees it, so the panel stops it. That matters on a PC that
-// is used from another one, where the card may be busy with a measurement.
+// of the graphics card. While the panel is unseen, the dots stand still, and it
+// doesn't measure how busy a PC is. That matters on a PC that is used from
+// another one, where the card may be busy with a measurement. The page can't tell
+// by itself: WebView2 goes on drawing a hidden window.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// How long without input until the user counts as away. Somebody may watch the
 /// panel for a few minutes without touching anything.
 const AWAY_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
-static AWAY: AtomicBool = AtomicBool::new(false);
+static UNSEEN: AtomicBool = AtomicBool::new(false);
 
-pub fn is_away() -> bool {
-    AWAY.load(Ordering::Relaxed)
+pub fn is_unseen() -> bool {
+    UNSEEN.load(Ordering::Relaxed)
 }
 
-/// Tells the windows with `user-away` when the user leaves and comes back.
+/// Tells the panel with `panel-unseen` about each change.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     std::thread::spawn(move || loop {
-        let away = since_input().is_some_and(|t| t >= AWAY_AFTER);
-        if AWAY.swap(away, Ordering::Relaxed) != away {
-            let _ = app.emit("user-away", away);
+        let unseen = !is_shown(&app) || since_input().is_some_and(|t| t >= AWAY_AFTER);
+        if UNSEEN.swap(unseen, Ordering::Relaxed) != unseen {
+            let _ = app.emit("panel-unseen", unseen);
         }
         std::thread::sleep(LOOK_EVERY);
     });
+}
+
+fn is_shown<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
 }
 
 /// How long ago the user last moved the mouse or pressed a key.

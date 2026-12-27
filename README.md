@@ -13,7 +13,7 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 - Shows your 5-hour and weekly plan usage, and when each resets. The weekly Fable limit appears once you have used some of it.
 - Shows the images and videos a session produces, and can open a session's plan in its own window for review.
 - Shows and controls the Claude sessions of your other PCs too, if you set them up. See [Sessions on other PCs](#sessions-on-other-pcs).
-- Lives in the system tray. The panel can stay on top of other windows, or not.
+- Lives in the system tray, and can start there without showing the panel. The panel can stay on top of other windows, or not.
 
 To open a Claude terminal in a folder, drag the + button beside Terminals onto that folder in File Explorer. You can also drag a folder from Explorer and drop it anywhere on the dock.
 
@@ -47,7 +47,7 @@ The sessions keep running on their own PC. If the connection drops or you close 
 
 On each PC that you want to reach:
 
-1. Install Claude Dock with `build-and-run.bat`, and turn on **Start at login** in its Settings. The dock runs in your desktop session, so you must be signed in to Windows there.
+1. Install Claude Dock with `build-and-run.bat`, and turn on **Start at login** in its Settings. The dock runs in your desktop session, so you must be signed in to Windows there. If nobody uses the dock at that PC, turn on **Start in the tray** as well. A hidden panel shows no animation and doesn't measure how busy the PCs are.
 2. In Settings, under **Other PCs**, turn on **Let other PCs connect**. It is off by default.
 3. Set up the OpenSSH server of Windows, and allow your SSH key to sign in as the same Windows user that runs the dock. If that user is an administrator, limit the key as described below.
 

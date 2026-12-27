@@ -57,9 +57,9 @@ pub fn reset_layout(app: AppHandle) -> Result<(), String> {
     crate::layout::reset(&app)
 }
 
-/// Whether nobody has used this PC for a while (see `win::idle`). `user-away`
-/// tells of each change.
+/// Whether nobody can be looking at the panel (see `win::unseen`). The event
+/// `panel-unseen` tells of each change.
 #[tauri::command]
-pub fn user_away() -> bool {
-    crate::win::idle::is_away()
+pub fn panel_unseen() -> bool {
+    crate::win::unseen::is_unseen()
 }

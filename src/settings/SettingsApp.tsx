@@ -486,6 +486,16 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ autostart: v })}
             />
           </Row>
+          <Row
+            title="Start in the tray"
+            description="Claude Dock starts without showing the panel. Click its tray icon to open it."
+          >
+            <Toggle
+              label="Start in the tray"
+              checked={s.startHidden}
+              onChange={(v) => void updateSettings({ startHidden: v })}
+            />
+          </Row>
           <DefaultLayoutControls layout={s.defaultLayout} />
         </Section>
 

@@ -81,6 +81,8 @@ pub struct Settings {
     pub default_layout: Option<DefaultLayout>,
     /// Let docks on other PCs show and use this dock's terminals. Default off.
     pub remote_access: bool,
+    /// Whether the dock starts without showing the panel, only as a tray icon.
+    pub start_hidden: bool,
     /// The other PCs whose docks this one connects to.
     #[serde(deserialize_with = "crate::remote::lenient_pcs")]
     pub remote_pcs: Vec<crate::remote::RemotePc>,
@@ -143,6 +145,7 @@ impl Default for Settings {
             show_session_model: false,
             default_layout: None,
             remote_access: false,
+            start_hidden: false,
             remote_pcs: Vec::new(),
         }
     }
@@ -170,6 +173,7 @@ pub struct SettingsPatch {
     pub session_order: Option<String>,
     pub show_session_model: Option<bool>,
     pub remote_access: Option<bool>,
+    pub start_hidden: Option<bool>,
     pub remote_pcs: Option<Vec<crate::remote::RemotePc>>,
 }
 
@@ -308,6 +312,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.show_session_model {
         next.show_session_model = v;
+    }
+    if let Some(v) = patch.start_hidden {
+        next.start_hidden = v;
     }
     if let Some(v) = patch.remote_access {
         next.remote_access = v;
