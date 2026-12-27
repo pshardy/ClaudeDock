@@ -18,6 +18,14 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const PROTOCOL: u32 = 1;
 
+/// The dock carries out `Action::Control`.
+pub const FEATURE_CONTROL: &str = "control";
+
+/// What this dock lists in its `Hello`.
+pub fn features() -> Vec<String> {
+    vec![FEATURE_CONTROL.to_string()]
+}
+
 /// The first bytes of the connection. src/bin/claude-dock-remote.rs repeats it.
 pub const MAGIC: &[u8] = b"\nCLAUDE-DOCK-REMOTE\n";
 
@@ -90,6 +98,9 @@ pub enum Action {
     Dismiss { session: String },
     /// List the folders that Claude Code was used in.
     Folders,
+    /// A request of the control API (`ipc::control`), from a program on the
+    /// viewer's PC. Needs `FEATURE_CONTROL`.
+    Control { request: serde_json::Value },
 }
 
 /// The answer to an `Action`.
@@ -104,6 +115,9 @@ pub struct Outcome {
     /// For `Folders`.
     #[serde(default)]
     pub folders: Vec<crate::projects::RecentProject>,
+    /// For `Control`: the reply of the control API, which can be an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<serde_json::Value>,
 }
 
 /// Why a viewer attaches a terminal, which says whether it decides the size.

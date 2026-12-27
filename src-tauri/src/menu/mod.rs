@@ -761,7 +761,7 @@ fn mute_remote<R: Runtime>(app: &AppHandle<R>, keys: &[String], muted: bool) {
 fn ask_remote<R: Runtime>(app: &AppHandle<R>, pc: String, action: Action) {
     let app = app.clone();
     std::thread::spawn(move || {
-        if let Err(e) = app.state::<RemoteManager>().ask(&pc, action) {
+        if let Err(e) = app.state::<RemoteManager>().ask(&pc, action).map_err(|e| e.to_string()) {
             let _ = app.emit_to("main", "nav-error", Some(e));
         }
     });

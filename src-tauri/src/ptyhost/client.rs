@@ -119,6 +119,8 @@ impl HostConn {
     }
 
     /// Starts `program` in a new terminal and returns the shell's process id.
+    /// After an error, no terminal with this id stays on the host. The host may
+    /// only have answered too late, and nobody would know that shell.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         &self,
@@ -130,7 +132,7 @@ impl HostConn {
         cols: u16,
         meta: serde_json::Value,
     ) -> Result<u32, String> {
-        match self.request(|req| ToHost::Spawn {
+        let reply = self.request(|req| ToHost::Spawn {
             req,
             id: id.to_string(),
             program: program.to_string(),
@@ -140,9 +142,16 @@ impl HostConn {
             rows,
             cols,
             meta,
-        })? {
-            FromHost::Spawned { shell_pid, .. } => Ok(shell_pid),
-            other => Err(unexpected(&other)),
+        });
+        match reply {
+            Ok(FromHost::Spawned { shell_pid, .. }) => Ok(shell_pid),
+            other => {
+                // The host works through one connection's requests in order, so
+                // this reaches a shell that is still being started.
+                let req = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
+                let _ = self.send(&ToHost::Close { req, id: id.to_string() });
+                Err(other.map_or_else(|e| e, |reply| unexpected(&reply)))
+            }
         }
     }
 
@@ -593,13 +602,16 @@ impl Hosts {
     /// returns the new connections. A host that cannot be driven is logged
     /// and left alone; its terminals keep running, but this UI cannot show
     /// them.
-    pub fn connect_running(&self) -> Vec<Arc<HostConn>> {
+    ///
+    /// Also returns the builds of running hosts that could not be connected.
+    pub fn connect_running(&self) -> (Vec<Arc<HostConn>>, Vec<String>) {
         let known: Vec<String> = lock(&self.conns)
             .iter()
             .filter(|c| c.is_alive())
             .map(|c| c.build.clone())
             .collect();
         let mut added = Vec::new();
+        let mut failed = Vec::new();
         for build in running_builds() {
             if known.contains(&build) {
                 continue;
@@ -608,11 +620,14 @@ impl Hosts {
             let deadline = Instant::now() + Duration::from_secs(2);
             match run(connect(build.clone(), deadline, events)) {
                 Ok(conn) => added.push(conn),
-                Err(e) => logging::log(&format!("PTYHOST skip build={build}: {e}")),
+                Err(e) => {
+                    logging::log(&format!("PTYHOST skip build={build}: {e}"));
+                    failed.push(build);
+                }
             }
         }
         lock(&self.conns).extend(added.iter().cloned());
-        added
+        (added, failed)
     }
 
     /// The connection to this build's own host, which takes every new

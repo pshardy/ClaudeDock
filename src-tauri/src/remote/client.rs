@@ -125,6 +125,8 @@ struct State {
     last_contact: Option<i64>,
     /// The name that the other dock reports.
     reported_name: Option<String>,
+    /// What the other dock supports, from its `Hello`.
+    features: Vec<String>,
     terminals: Vec<RemoteTerm>,
     sessions: Vec<RemoteSession>,
     sessions_known: bool,
@@ -158,6 +160,33 @@ struct Link {
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
+
+/// Why another dock did not do what it was asked. The text of each one is for
+/// the user.
+#[derive(Debug)]
+pub enum AskError {
+    NotSetUp,
+    /// Nothing was sent.
+    Unreachable,
+    /// The dock there is too old for this request. Nothing was sent.
+    Unsupported(String),
+    /// It was sent, but no answer came, so it may have been done.
+    NoAnswer(String),
+    /// The other dock answered with an error.
+    Refused(String),
+}
+
+impl std::fmt::Display for AskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AskError::NotSetUp => f.write_str(NOT_SET_UP),
+            AskError::Unreachable => f.write_str(&not_reachable()),
+            AskError::Unsupported(e) | AskError::NoAnswer(e) | AskError::Refused(e) => f.write_str(e),
+        }
+    }
+}
+
+const NOT_SET_UP: &str = "That PC isn't set up.";
 
 fn not_reachable() -> String {
     "That PC isn't reachable right now.".to_string()
@@ -243,7 +272,7 @@ impl RemoteManager {
     }
 
     fn link(&self, pc: &str) -> Result<Arc<Link>, String> {
-        self.links().into_iter().find(|l| l.id == pc).ok_or_else(|| "That PC isn't set up.".to_string())
+        self.links().into_iter().find(|l| l.id == pc).ok_or_else(|| NOT_SET_UP.to_string())
     }
 
     /// The session that `key` names, as in `SessionView::key`.
@@ -253,27 +282,45 @@ impl RemoteManager {
 
     /// Asks the other dock to do something and waits for its answer. Call it
     /// from a thread that may block.
-    pub fn ask(&self, pc: &str, action: Action) -> Result<Outcome, String> {
+    pub fn ask(&self, pc: &str, action: Action) -> Result<Outcome, AskError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let link = self.link(pc)?;
+        let link = self.link(pc).map_err(|_| AskError::NotSetUp)?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, answer) = mpsc::channel();
         {
             let mut st = lock(&link.state);
-            st.send(&Request::Do { n, action })?;
+            let needs_control = matches!(action, Action::Control { .. });
+            if st.out.is_some() && needs_control && !st.features.iter().any(|f| f == proto::FEATURE_CONTROL) {
+                return Err(AskError::Unsupported("Claude Dock on that PC is too old for this. Update it.".to_string()));
+            }
+            st.send(&Request::Do { n, action }).map_err(|_| AskError::Unreachable)?;
             st.asked.insert(n, tx);
         }
         let outcome = answer.recv_timeout(ANSWER_WITHIN);
         lock(&link.state).asked.remove(&n);
         match outcome {
-            Ok(Outcome { error: Some(e), .. }) => Err(e),
+            Ok(Outcome { error: Some(e), .. }) => Err(AskError::Refused(e)),
             Ok(outcome) => Ok(outcome),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{} didn't answer.", link.name())),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(AskError::NoAnswer(format!("{} didn't answer.", link.name())))
+            }
             // It may have been done, so this doesn't say that it failed.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(format!("The connection to {} ended before it answered.", link.name()))
+                Err(AskError::NoAnswer(format!("The connection to {} ended before it answered.", link.name())))
             }
         }
+    }
+
+    /// Shows a terminal here that was just opened on `pc`. Waits for the list
+    /// that has it, because the answer to `Open` can come first. Call it from a
+    /// thread that may block.
+    pub fn show_new<R: Runtime>(&self, app: &AppHandle<R>, pc: &str, id: &str) -> Result<(), String> {
+        let key = view_key(pc, id);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !self.contains(&key) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        app.state::<crate::term::TermManager>().select(app, Some(key))
     }
 
     /// Whether `key` names a terminal that another PC lists.
@@ -401,6 +448,7 @@ impl Link {
                 error: None,
                 last_contact: None,
                 reported_name: None,
+                features: Vec::new(),
                 terminals: Vec::new(),
                 sessions: Vec::new(),
                 sessions_known: false,
@@ -594,7 +642,7 @@ impl Link {
         }
         let over = self.watch(child.clone(), heard.clone(), tx.clone());
 
-        let _ = tx.send(proto::encode(&Request::Hello { protocol: PROTOCOL, features: Vec::new() }));
+        let _ = tx.send(proto::encode(&Request::Hello { protocol: PROTOCOL, features: proto::features() }));
         let mut was_connected = false;
         let result = self.read(app, stdout, &heard, tx, &mut was_connected);
 
@@ -644,7 +692,7 @@ impl Link {
                 let Frame::Json(body) = &frame else {
                     return Err("The other dock didn't greet first.".to_string());
                 };
-                let Ok(Report::Hello { protocol, name, .. }) = serde_json::from_slice(body) else {
+                let Ok(Report::Hello { protocol, name, features }) = serde_json::from_slice(body) else {
                     return Err("The other dock didn't greet first.".to_string());
                 };
                 if protocol != PROTOCOL {
@@ -653,7 +701,7 @@ impl Link {
                     ));
                 }
                 *was_connected = true;
-                self.connected(name, out.clone());
+                self.connected(name, features, out.clone());
                 self.emit(app);
                 continue;
             }
@@ -713,11 +761,12 @@ impl Link {
         true
     }
 
-    fn connected(&self, name: String, out: mpsc::Sender<Vec<u8>>) {
+    fn connected(&self, name: String, features: Vec<String>, out: mpsc::Sender<Vec<u8>>) {
         let mut st = lock(&self.state);
         st.status = Status::Connected;
         st.error = None;
         st.reported_name = Some(name);
+        st.features = features;
         st.out = Some(out);
         st.looking = (None, None);
         st.early.clear();

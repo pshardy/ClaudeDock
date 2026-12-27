@@ -104,7 +104,7 @@ For development, run `dev.bat` instead. It starts a debug build that can run bes
 
 ## Scripting
 
-Scripts and Claude sessions can open and close dock terminals with `claude-dock-ctl.exe`, or through the named pipe `\\.\pipe\claude-dock`. See [docs/terminal-api.md](docs/terminal-api.md), or run `claude-dock-ctl --help`.
+Scripts and Claude sessions can open dock terminals, type into the ones they opened, close them and list the Claude sessions with `claude-dock-ctl.exe`. With `--pc`, the same works on your other PCs. Programs can also use the named pipe `\\.\pipe\claude-dock`. See [docs/terminal-api.md](docs/terminal-api.md), or run `claude-dock-ctl --help`.
 
 ## License
 

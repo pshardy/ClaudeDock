@@ -1,14 +1,16 @@
 // claude-dock-ctl.exe — command-line client for Claude Dock's terminal control
 // API. Scripts and Claude sessions use it to open a dock terminal that runs a
-// given command, and later to close that terminal again.
+// given command, to type into it, to list Claude sessions, and to close the
+// terminal again. With `--pc`, the dock on another PC does it.
 //
 // It speaks the control protocol on the dock's named pipe `\\.\pipe\claude-dock`
 // (see src/ipc/control.rs and docs/terminal-api.md, which is the contract). Like
 // the hook helper, it is NOT linked against the Tauri lib, so it builds the
 // request JSON by hand; keep it in sync with `ipc::control` when either changes.
 //
-// One run sends one request and waits for its one reply line. On success,
-// `term open` prints the new terminal as one JSON line on stdout; its `id` is
+// One run sends one request and waits for its one reply line. Before a request
+// that an older dock would misunderstand, it asks the dock what it supports. On
+// success, `term open` prints the new terminal as one JSON line on stdout; its `id` is
 // the handle for `term close`. Errors go to stderr, and the exit code says what
 // kind of failure it was (see `HELP`).
 
@@ -31,6 +33,9 @@ const BUSY_RETRY_EVERY: Duration = Duration::from_millis(50);
 /// How long to wait for the reply. Opening a terminal takes well under a
 /// second; this only bounds a dock that is running but wedged.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for a request to another PC. The dock here waits up to 20 seconds
+/// for the dock there, and then up to 5 seconds to show a new terminal.
+const REMOTE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Windows' ERROR_PIPE_BUSY: every instance of the pipe is serving a client.
 const ERROR_PIPE_BUSY: i32 = 231;
@@ -38,16 +43,27 @@ const ERROR_PIPE_BUSY: i32 = 231;
 const EXIT_REJECTED: u8 = 1;
 const EXIT_NO_DOCK: u8 = 2;
 const EXIT_NOT_FOUND: u8 = 3;
+const EXIT_UNREACHABLE: u8 = 4;
+const EXIT_NO_ANSWER: u8 = 5;
+const EXIT_REMOTE_START_FAILED: u8 = 6;
 const EXIT_USAGE: u8 = 64;
 
-const HELP: &str = r#"claude-dock-ctl - open and close Claude Dock terminals from scripts
+const HELP: &str = r#"claude-dock-ctl - use Claude Dock terminals from scripts
 
 USAGE
-  claude-dock-ctl term open --cwd <folder> [--command "<line>"] [--title <name>] [--no-focus]
-  claude-dock-ctl term open --cwd <folder> [--title <name>] [--no-focus] -- <program> [args...]
-  claude-dock-ctl term close <id>
-  claude-dock-ctl app info
+  claude-dock-ctl term open --cwd <folder> [options] [--command "<line>"]
+  claude-dock-ctl term open --cwd <folder> [options] -- <program> [args...]
+  claude-dock-ctl term type <id> [--text "<line>"] [--key <name>]... [--no-enter] [--pc <id>]
+  claude-dock-ctl term close <id> [--pc <id>]
+  claude-dock-ctl session list [--pc <id>]
+  claude-dock-ctl pc list
+  claude-dock-ctl app info [--pc <id>]
   claude-dock-ctl --help
+
+OTHER PCS
+  --pc <id> does the same on another PC that is set up in the dock's
+  settings. `pc list` prints the ids. Folders and terminal ids are then those
+  of the other PC.
 
 term open
   Opens a dock terminal in <folder>, the same way the dock's "new terminal"
@@ -71,12 +87,53 @@ term open
   --no-focus          Add the terminal without showing it. By default the new
                       terminal is selected, which shows the dock and focuses
                       the terminal, exactly like opening one from the dock.
+  --env <NAME=value>  Set an environment variable in the terminal. Can be
+                      repeated. Names that start with CLAUDE_DOCK_ are
+                      refused.
+  --request-key <key> Your own name for this request, up to 200 characters.
+                      If a terminal was opened with the same key before, it is
+                      returned with "existing":true and nothing new starts. So
+                      the same request can safely be sent again after exit
+                      code 2 or 5. If that terminal has been closed since, the
+                      exit code is 3.
+  --pc <id>           Open it on another PC. No window opens there. Without
+                      --no-focus, the dock here shows the terminal.
 
   With neither --command nor `--`, the terminal opens with nothing typed.
 
   On success, prints one JSON line to stdout:
     {"id":"t1761400000000-0","cwd":"D:\\Dev\\X","title":"X","shell_pid":1234}
-  Keep "id": it is the handle that `term close` takes.
+  Keep "id": it is the handle that `term type` and `term close` take. With
+  --pc, the line also has "pc".
+
+term type <id>
+  Types into a terminal that was opened with `term open`. Terminals that the
+  user opened are refused with exit code 1.
+
+  --text "<line>"     One line of text. Enter is pressed after it, unless
+                      --no-enter or --key is given.
+  --key <name>        Press a key after the text: enter, escape, tab, up,
+                      down, left or right. Can be repeated, up to 20 times.
+  Prints nothing on success. That means the text was sent to the terminal, not
+  that the program in it has read it.
+
+session list
+  Prints one JSON line with every Claude session that the dock lists,
+  including the ones that ended recently:
+    {"sessions":[{"id":"...","terminal_id":"t1761400000000-0","name":"...",
+      "cwd":"...","state":"working","state_since":1761400000000,...}]}
+  "state" is working, needs_answer, idle, ended or unknown. "terminal_id" is
+  null for a session outside dock terminals. A session appears a few seconds
+  after `claude` starts. A question that Claude asks before that, such as
+  whether to trust the folder, is seen only in the terminal.
+  With --pc, the line also has "pc" with "reachable" and "last_contact". If the
+  PC isn't reachable, the exit code is 4, and the line has the sessions that
+  were known last. The output is always JSON, and --json is accepted.
+
+pc list
+  Prints one JSON line with the other PCs that are set up in the dock:
+    {"pcs":[{"id":"desk","name":"Desk","reachable":true,"last_contact":...}]}
+
 
 term close <id>
   Closes the terminal with that id. This ends the shell and everything
@@ -105,10 +162,18 @@ ENVIRONMENT
 
 EXIT CODES
   0   Success.
-  1   The dock rejected the request (bad folder or command), or the shell
-      failed to start. The reason is printed to stderr.
-  2   Claude Dock is not running, or it did not answer within 10 seconds.
-  3   term close: no terminal with that id is open.
+  1   The dock rejected the request (bad folder or command, a terminal that
+      the user opened, or a dock that is too old), or the shell failed to
+      start. The reason is printed to stderr.
+  2   Claude Dock is not running on this PC, or it did not answer within 10
+      seconds, or 30 seconds with --pc.
+  3   No terminal with that id is open, or the terminal of that request key
+      has been closed.
+  4   --pc: the other PC is not reachable, or it has just connected and has
+      not sent its sessions yet. Nothing was done.
+  5   --pc: the other PC did not answer within 20 seconds, or the connection
+      ended first. The request may have been carried out.
+  6   --pc: the request was right, but the shell failed to start there.
   64  The command line given to claude-dock-ctl is wrong.
 
 PROTOCOL
@@ -127,11 +192,58 @@ enum Cli {
         argv: Option<Vec<String>>,
         title: Option<String>,
         focus: bool,
+        env: Vec<(String, String)>,
+        request_key: Option<String>,
+        pc: Option<String>,
+    },
+    Type {
+        id: String,
+        text: Option<String>,
+        keys: Vec<String>,
+        pc: Option<String>,
     },
     Close {
         id: String,
+        pc: Option<String>,
     },
-    AppInfo,
+    SessionList {
+        pc: Option<String>,
+    },
+    PcList,
+    AppInfo {
+        pc: Option<String>,
+    },
+}
+
+impl Cli {
+    fn pc(&self) -> Option<&str> {
+        match self {
+            Cli::Open { pc, .. }
+            | Cli::Type { pc, .. }
+            | Cli::Close { pc, .. }
+            | Cli::SessionList { pc }
+            | Cli::AppInfo { pc } => pc.as_deref(),
+            Cli::PcList | Cli::Help => None,
+        }
+    }
+
+    /// The request fields in use that an older dock ignores without a word. It
+    /// would open a terminal on this PC that was meant for another one.
+    fn needs(&self) -> Vec<&'static str> {
+        let mut needs = Vec::new();
+        if self.pc().is_some() {
+            needs.push("pc");
+        }
+        if let Cli::Open { env, request_key, .. } = self {
+            if !env.is_empty() {
+                needs.push("env");
+            }
+            if request_key.is_some() {
+                needs.push("request_key");
+            }
+        }
+        needs
+    }
 }
 
 fn main() -> ExitCode {
@@ -152,7 +264,11 @@ fn main() -> ExitCode {
         }
         _ => build_request(&cli, &mint_request_id()),
     };
-    let reply = match send(&request) {
+    let within = if cli.pc().is_some() { REMOTE_REPLY_TIMEOUT } else { REPLY_TIMEOUT };
+    let reply = match check_supported(&cli.needs()).and_then(|missing| match missing {
+        Some(missing) => Ok(missing),
+        None => send(&request, within),
+    }) {
         Ok(reply) => reply,
         Err(message) => {
             eprintln!("claude-dock-ctl: {message}");
@@ -169,11 +285,27 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
         None | Some("--help" | "-h" | "help") => return Ok(Cli::Help),
         Some("term") => {}
         Some("app") => {
+            return match it.next() {
+                Some("info") => Ok(parse_rest(it, 0, &[])?.map_or(Cli::Help, |r| Cli::AppInfo { pc: r.pc })),
+                Some("--help" | "-h") | None => Ok(Cli::Help),
+                _ => Err("the only app command is `app info`".to_string()),
+            };
+        }
+        Some("session") => {
+            return match it.next() {
+                Some("list") => {
+                    Ok(parse_rest(it, 0, &["--json"])?.map_or(Cli::Help, |r| Cli::SessionList { pc: r.pc }))
+                }
+                Some("--help" | "-h") | None => Ok(Cli::Help),
+                _ => Err("the only session command is `session list`".to_string()),
+            };
+        }
+        Some("pc") => {
             let rest: Vec<&str> = it.collect();
             return match rest.as_slice() {
-                ["info"] => Ok(Cli::AppInfo),
-                ["--help" | "-h"] | [] => Ok(Cli::Help),
-                _ => Err("the only app command is `app info`".to_string()),
+                ["list"] | ["list", "--json"] => Ok(Cli::PcList),
+                ["--help" | "-h"] | ["list", "--help" | "-h"] | [] => Ok(Cli::Help),
+                _ => Err("the only pc command is `pc list`".to_string()),
             };
         }
         Some(other) => return Err(format!("unknown command `{other}`")),
@@ -181,13 +313,22 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     match it.next() {
         Some("open") => {}
         Some("close") => {
-            let rest: Vec<&str> = it.collect();
-            return match rest.as_slice() {
-                ["--help" | "-h"] => Ok(Cli::Help),
-                [id] if !id.starts_with('-') => Ok(Cli::Close { id: id.to_string() }),
-                [] => Err("`term close` needs the terminal id".to_string()),
-                _ => Err("`term close` takes exactly one terminal id".to_string()),
+            let Some(mut rest) = parse_rest(it, 1, &[])? else { return Ok(Cli::Help) };
+            let id = rest.ids.pop().ok_or("`term close` needs the terminal id")?;
+            return Ok(Cli::Close { id, pc: rest.pc });
+        }
+        Some("type") => {
+            let Some(mut rest) = parse_rest(it, 1, &["--text", "--key", "--no-enter"])? else {
+                return Ok(Cli::Help);
             };
+            let id = rest.ids.pop().ok_or("`term type` needs the terminal id")?;
+            if rest.text.is_none() && rest.keys.is_empty() {
+                return Err("`term type` needs `--text` or `--key`".to_string());
+            }
+            if rest.keys.is_empty() && !rest.no_enter {
+                rest.keys.push("enter".to_string());
+            }
+            return Ok(Cli::Type { id, text: rest.text, keys: rest.keys, pc: rest.pc });
         }
         None | Some("--help" | "-h") => return Ok(Cli::Help),
         Some(other) => return Err(format!("unknown term command `{other}`")),
@@ -198,6 +339,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut argv = None;
     let mut title = None;
     let mut focus = true;
+    let mut env = Vec::new();
+    let mut request_key = None;
+    let mut pc = None;
     while let Some(arg) = it.next() {
         let mut value = |name: &str| {
             it.next()
@@ -209,6 +353,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--command" => command = Some(value("--command")?),
             "--title" => title = Some(value("--title")?),
             "--no-focus" => focus = false,
+            "--env" => {
+                let given = value("--env")?;
+                // The message leaves the text out, because it may be a secret.
+                let (name, value) = given.split_once('=').ok_or("`--env` needs the form NAME=value")?;
+                env.push((name.to_string(), value.to_string()));
+            }
+            "--request-key" => request_key = Some(value("--request-key")?),
+            "--pc" => pc = Some(value("--pc")?),
             "--help" | "-h" => return Ok(Cli::Help),
             "--" => {
                 let rest: Vec<String> = it.by_ref().map(str::to_string).collect();
@@ -224,13 +376,54 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     if command.is_some() && argv.is_some() {
         return Err("give either `--command` or `-- <program> [args...]`, not both".to_string());
     }
-    Ok(Cli::Open { cwd, command, argv, title, focus })
+    // The request holds them by name, so a second value would silently win.
+    if let Some((name, _)) = env.iter().enumerate().find(|(i, (n, _))| env[..*i].iter().any(|(o, _)| o == n)).map(|(_, e)| e) {
+        return Err(format!("`--env` gives {name} twice"));
+    }
+    Ok(Cli::Open { cwd, command, argv, title, focus, env, request_key, pc })
+}
+
+/// The arguments of the commands other than `term open`.
+#[derive(Default)]
+struct Rest {
+    ids: Vec<String>,
+    pc: Option<String>,
+    text: Option<String>,
+    keys: Vec<String>,
+    no_enter: bool,
+}
+
+/// Reads up to `max_ids` terminal ids, `--pc`, and the options in `allowed`.
+/// Returns none when the user asks for help.
+fn parse_rest<'a>(
+    mut it: impl Iterator<Item = &'a str>,
+    max_ids: usize,
+    allowed: &[&str],
+) -> Result<Option<Rest>, String> {
+    let mut rest = Rest::default();
+    while let Some(arg) = it.next() {
+        if arg.starts_with('-') && !allowed.contains(&arg) && !["--pc", "--help", "-h"].contains(&arg) {
+            return Err(format!("unknown option `{arg}`"));
+        }
+        let mut value = || it.next().map(str::to_string).ok_or_else(|| format!("`{arg}` needs a value"));
+        match arg {
+            "--help" | "-h" => return Ok(None),
+            "--pc" => rest.pc = Some(value()?),
+            "--text" => rest.text = Some(value()?),
+            "--key" => rest.keys.push(value()?),
+            "--no-enter" => rest.no_enter = true,
+            "--json" => {}
+            id if rest.ids.len() < max_ids => rest.ids.push(id.to_string()),
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+    Ok(Some(rest))
 }
 
 /// The request line for `cli`, in the shape `ipc::control` reads.
 fn build_request(cli: &Cli, request_id: &str) -> serde_json::Value {
-    match cli {
-        Cli::Open { cwd, command, argv, title, focus } => {
+    let mut request = match cli {
+        Cli::Open { cwd, command, argv, title, focus, env, request_key, .. } => {
             let mut req = serde_json::json!({
                 "op": "term_open",
                 "request_id": request_id,
@@ -247,24 +440,68 @@ fn build_request(cli: &Cli, request_id: &str) -> serde_json::Value {
             if let Some(title) = title {
                 obj.insert("title".into(), title.clone().into());
             }
+            if !env.is_empty() {
+                let env: serde_json::Map<_, _> =
+                    env.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+                obj.insert("env".into(), env.into());
+            }
+            if let Some(key) = request_key {
+                obj.insert("request_key".into(), key.clone().into());
+            }
             req
         }
-        Cli::Close { id } => serde_json::json!({
+        Cli::Type { id, text, keys, .. } => serde_json::json!({
+            "op": "term_type",
+            "request_id": request_id,
+            "id": id,
+            "text": text,
+            "keys": keys,
+        }),
+        Cli::SessionList { .. } => serde_json::json!({
+            "op": "session_list",
+            "request_id": request_id,
+        }),
+        Cli::PcList => serde_json::json!({
+            "op": "pc_list",
+            "request_id": request_id,
+        }),
+        Cli::Close { id, .. } => serde_json::json!({
             "op": "term_close",
             "request_id": request_id,
             "id": id,
         }),
-        Cli::AppInfo => serde_json::json!({
+        Cli::AppInfo { .. } => serde_json::json!({
             "op": "app_info",
             "request_id": request_id,
         }),
         Cli::Help => serde_json::Value::Null,
+    };
+    if let (Some(pc), Some(obj)) = (cli.pc(), request.as_object_mut()) {
+        obj.insert("pc".into(), pc.into());
     }
+    request
+}
+
+/// Whether the running dock knows the request fields in `needs`. If it lacks
+/// one, returns the error reply to report in place of an answer.
+fn check_supported(needs: &[&str]) -> Result<Option<serde_json::Value>, String> {
+    if needs.is_empty() {
+        return Ok(None);
+    }
+    let info = send(&build_request(&Cli::AppInfo { pc: None }, &mint_request_id()), REPLY_TIMEOUT)?;
+    let known = info.pointer("/app/features").and_then(|f| f.as_array());
+    let missing = needs.iter().find(|n| !known.is_some_and(|k| k.iter().any(|f| f == *n)));
+    Ok(missing.map(|m| {
+        serde_json::json!({"ok": false, "error": {
+            "code": "unsupported",
+            "message": format!("The running Claude Dock is too old for `{m}`. Upgrade it."),
+        }})
+    }))
 }
 
 /// Send one request and return its reply. The error string explains why the
 /// dock could not be reached or did not answer.
-fn send(request: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn send(request: &serde_json::Value, within: Duration) -> Result<serde_json::Value, String> {
     let mut pipe = open_pipe()?;
     let line = format!("{request}\n");
     pipe.write_all(line.as_bytes())
@@ -287,12 +524,8 @@ fn send(request: &serde_json::Value) -> Result<serde_json::Value, String> {
             }
         }
     });
-    rx.recv_timeout(REPLY_TIMEOUT).map_err(|_| {
-        format!(
-            "Claude Dock did not answer within {} seconds",
-            REPLY_TIMEOUT.as_secs()
-        )
-    })
+    rx.recv_timeout(within)
+        .map_err(|_| format!("Claude Dock did not answer within {} seconds", within.as_secs()))
 }
 
 /// Connect to the dock's pipe, retrying briefly while every instance is busy.
@@ -314,12 +547,24 @@ fn open_pipe() -> Result<std::fs::File, String> {
 
 /// Print the outcome and pick the exit code.
 fn report(cli: &Cli, reply: &serde_json::Value) -> ExitCode {
+    // Printed for a failure too: a PC that isn't reachable comes with the
+    // sessions that were known last.
+    if let (Cli::SessionList { .. }, Some(sessions)) = (cli, reply.get("sessions")) {
+        let mut out = serde_json::json!({ "sessions": sessions });
+        if let Some(pc) = reply.get("pc") {
+            out["pc"] = pc.clone();
+        }
+        println!("{out}");
+    }
     if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         if let (Cli::Open { .. }, Some(terminal)) = (cli, reply.get("terminal")) {
             println!("{terminal}");
         }
-        if let (Cli::AppInfo, Some(app)) = (cli, reply.get("app")) {
+        if let (Cli::AppInfo { .. }, Some(app)) = (cli, reply.get("app")) {
             println!("{app}");
+        }
+        if let (Cli::PcList, Some(pcs)) = (cli, reply.get("pcs")) {
+            println!("{}", serde_json::json!({ "pcs": pcs }));
         }
         return ExitCode::SUCCESS;
     }
@@ -329,12 +574,16 @@ fn report(cli: &Cli, reply: &serde_json::Value) -> ExitCode {
         .and_then(|v| v.as_str())
         .unwrap_or("Claude Dock rejected the request.");
     eprintln!("claude-dock-ctl: {message} ({code})");
-    ExitCode::from(exit_code_for(code))
+    ExitCode::from(exit_code_for(code, cli.pc().is_some()))
 }
 
-fn exit_code_for(error_code: &str) -> u8 {
+fn exit_code_for(error_code: &str, on_other_pc: bool) -> u8 {
     match error_code {
         "not_found" => EXIT_NOT_FOUND,
+        "unreachable" => EXIT_UNREACHABLE,
+        "no_answer" => EXIT_NO_ANSWER,
+        // On this PC it is code 1, which callers from before `--pc` know.
+        "spawn_failed" if on_other_pc => EXIT_REMOTE_START_FAILED,
         _ => EXIT_REJECTED,
     }
 }
@@ -358,10 +607,10 @@ mod tests {
 
     #[test]
     fn parses_app_info_and_builds_its_request() {
-        assert_eq!(parse_args(&args(&["app", "info"])).unwrap(), Cli::AppInfo);
+        assert_eq!(parse_args(&args(&["app", "info"])).unwrap(), Cli::AppInfo { pc: None });
         assert!(parse_args(&args(&["app", "other"])).is_err());
         assert_eq!(
-            build_request(&Cli::AppInfo, "r1"),
+            build_request(&Cli::AppInfo { pc: None }, "r1"),
             serde_json::json!({"op": "app_info", "request_id": "r1"})
         );
     }
@@ -380,6 +629,9 @@ mod tests {
                 argv: None,
                 title: Some("Agent 3".into()),
                 focus: true,
+                env: vec![],
+                request_key: None,
+                pc: None,
             }
         );
     }
@@ -398,6 +650,9 @@ mod tests {
                 argv: Some(args(&["claude", "--model", "opus", "--title"])),
                 title: None,
                 focus: false,
+                env: vec![],
+                request_key: None,
+                pc: None,
             }
         );
     }
@@ -414,6 +669,14 @@ mod tests {
             &["term", "close", "a", "b"],
             &["term", "launch"],
             &["sessions"],
+            &["session", "list", "x"],
+            &["session", "list", "--pc"],
+            &["pc", "list", "--pc", "a"],
+            &["term", "type", "t1"],
+            &["term", "type", "--text", "a"],
+            &["term", "close", "t1", "--text", "a"],
+            &["term", "open", "--cwd", "x", "--env", "NAME"],
+            &["term", "open", "--cwd", "x", "--env", "A=1", "--env", "A=2"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "accepted {bad:?}");
         }
@@ -434,22 +697,56 @@ mod tests {
             argv: Some(args(&["claude"])),
             title: None,
             focus: true,
+            env: vec![],
+            request_key: None,
+            pc: None,
         };
         assert_eq!(
             build_request(&open, "r1"),
             serde_json::json!({"op": "term_open", "request_id": "r1", "cwd": "D:\\X", "focus": true, "argv": ["claude"]})
         );
         assert_eq!(
-            build_request(&Cli::Close { id: "t1-0".into() }, "r2"),
+            build_request(&Cli::Close { id: "t1-0".into(), pc: None }, "r2"),
             serde_json::json!({"op": "term_close", "request_id": "r2", "id": "t1-0"})
         );
     }
 
     #[test]
+    fn a_request_for_another_pc_names_it_and_needs_a_dock_that_knows_that() {
+        let cli = parse_args(&args(&[
+            "term", "open", "--pc", "desk", "--cwd", "E:/X", "--env", "A=b=c", "--request-key", "k1", "--", "claude", "--pc", "x",
+        ]))
+        .unwrap();
+        assert_eq!(cli.needs(), ["pc", "env", "request_key"]);
+        assert_eq!(
+            build_request(&cli, "r1"),
+            serde_json::json!({"op": "term_open", "request_id": "r1", "cwd": "E:/X", "focus": true, "pc": "desk",
+                "argv": ["claude", "--pc", "x"], "env": {"A": "b=c"}, "request_key": "k1"})
+        );
+        let list = parse_args(&args(&["session", "list", "--json", "--pc", "desk"])).unwrap();
+        assert_eq!(build_request(&list, "r2"), serde_json::json!({"op": "session_list", "request_id": "r2", "pc": "desk"}));
+        assert!(parse_args(&args(&["session", "list"])).unwrap().needs().is_empty());
+    }
+
+    #[test]
+    fn enter_follows_a_typed_text_unless_the_caller_decides() {
+        let keys = |a: &[&str]| match parse_args(&args(a)).unwrap() {
+            Cli::Type { keys, .. } => keys,
+            other => panic!("wrong command: {other:?}"),
+        };
+        assert_eq!(keys(&["term", "type", "t1", "--text", "-hi"]), ["enter"]);
+        assert!(keys(&["term", "type", "t1", "--text", "hi", "--no-enter"]).is_empty());
+        assert_eq!(keys(&["term", "type", "t1", "--key", "down", "--key", "enter"]), ["down", "enter"]);
+    }
+
+    #[test]
     fn error_codes_map_to_exit_codes() {
-        assert_eq!(exit_code_for("not_found"), EXIT_NOT_FOUND);
-        assert_eq!(exit_code_for("invalid_request"), EXIT_REJECTED);
-        assert_eq!(exit_code_for("spawn_failed"), EXIT_REJECTED);
-        assert_eq!(exit_code_for("something_new"), EXIT_REJECTED);
+        assert_eq!(exit_code_for("not_found", false), EXIT_NOT_FOUND);
+        assert_eq!(exit_code_for("invalid_request", true), EXIT_REJECTED);
+        assert_eq!(exit_code_for("spawn_failed", false), EXIT_REJECTED);
+        assert_eq!(exit_code_for("spawn_failed", true), EXIT_REMOTE_START_FAILED);
+        assert_eq!(exit_code_for("unreachable", true), EXIT_UNREACHABLE);
+        assert_eq!(exit_code_for("no_answer", true), EXIT_NO_ANSWER);
+        assert_eq!(exit_code_for("something_new", true), EXIT_REJECTED);
     }
 }

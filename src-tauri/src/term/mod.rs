@@ -150,6 +150,9 @@ struct Term {
     /// The `meta` last sent to the host, so `sync_meta` sends only changes.
     sent_meta: Option<serde_json::Value>,
     size: size::SizeShare,
+    tool: Option<ToolMark>,
+    /// Held while a program types, so that two of them don't mix their text.
+    typing: Arc<Mutex<()>>,
 }
 
 /// What the dock stores with each terminal on its PTY host, so a restarted UI
@@ -168,7 +171,51 @@ struct TermMeta {
     /// The terminal's position in the panel's row order.
     order: usize,
     selected: bool,
+    /// Set for a terminal that a program opened through the control API.
+    tool: Option<ToolMark>,
 }
+
+/// Marks a terminal that a program opened through the control API. Programs may
+/// type only into these, never into a terminal that the user opened.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct ToolMark {
+    /// The program's name for its request. A repeated request with the same key
+    /// gets this terminal and opens no second one.
+    key: Option<String>,
+}
+
+/// What a program can add when it opens a terminal through the control API.
+#[derive(Debug, Default)]
+pub struct ToolStart {
+    pub key: Option<String>,
+    /// Environment variables for the shell. They must pass `check_env`.
+    pub env: Vec<(String, String)>,
+}
+
+/// Why `create_for_tool` opened nothing.
+#[derive(Debug, PartialEq)]
+pub enum ToolStartError {
+    /// The key belongs to a terminal that has been closed since.
+    Closed,
+    Failed(String),
+}
+
+/// Why `tool_input` typed nothing.
+#[derive(Debug, PartialEq)]
+pub enum ToolInputError {
+    /// The terminal isn't open, or its shell has ended.
+    Gone(String),
+    /// The user opened this terminal, not a program.
+    NotAllowed,
+}
+
+/// The most characters that a program's environment variables may have together.
+const MAX_ENV: usize = 32 * 1024;
+
+/// How long the key of a closed terminal is remembered. A repeated request that
+/// arrives late must not start the same work again.
+const CLOSED_KEY_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl TermMeta {
     fn of(t: &Term, order: usize, selected: bool) -> Self {
@@ -182,6 +229,7 @@ impl TermMeta {
             geometry: t.geometry.map(|g| [rect(g.vp), rect(g.panel)]),
             order,
             selected,
+            tool: t.tool.clone(),
         }
     }
 
@@ -217,6 +265,9 @@ struct TermState {
     /// How the viewport shows the terminals of other PCs, by view key. An entry
     /// is added when one is first selected.
     remote_views: HashMap<String, RemoteView>,
+    /// The request keys of closed terminals, with the time of closing in epoch
+    /// ms. They are kept in memory only, for `CLOSED_KEY_KEPT_MS`.
+    closed_keys: Vec<(String, i64)>,
 }
 
 /// The viewport state of a terminal on another PC. It is kept in memory only.
@@ -238,7 +289,7 @@ impl TermState {
 pub struct TermManager {
     state: Mutex<TermState>,
     hosts: Hosts,
-    /// Hosts whose terminal list could not be read at startup. Their terminals
+    /// Hosts that could not be connected or listed at startup. Their terminals
     /// are unknown to the dock, so the dock never ends those hosts: not when
     /// retiring drained hosts, and not on "Close terminals".
     unlisted: Mutex<HashSet<String>>,
@@ -247,6 +298,9 @@ pub struct TermManager {
     /// `reattach` reading the list and registering the terminal. Applied and
     /// removed when the terminal is registered. Lock order: after `state`.
     early_exits: Mutex<HashMap<String, u32>>,
+    /// Held while a terminal with a request key is opened, so that two requests
+    /// with one key can't both find no terminal. Lock order: before `state`.
+    opening_keyed: Mutex<()>,
 }
 
 impl TermManager {
@@ -267,10 +321,11 @@ impl TermManager {
             }
         });
         TermManager {
-            state: Mutex::new(TermState { terms: HashMap::new(), order: Vec::new(), selected: None, remote_views: HashMap::new() }),
+            state: Mutex::new(TermState { terms: HashMap::new(), order: Vec::new(), selected: None, remote_views: HashMap::new(), closed_keys: Vec::new() }),
             hosts,
             unlisted: Mutex::new(HashSet::new()),
             early_exits: Mutex::new(HashMap::new()),
+            opening_keyed: Mutex::new(()),
         }
     }
 
@@ -302,7 +357,9 @@ impl TermManager {
     /// complete when the watcher first links sessions to terminals.
     pub fn reattach<R: Runtime>(&self, app: &AppHandle<R>, pids: &ShellPids) {
         let mut found: Vec<(TermMeta, Term)> = Vec::new();
-        for host in self.hosts.connect_running() {
+        let (hosts, failed) = self.hosts.connect_running();
+        self.unlisted.lock().unwrap_or_else(|p| p.into_inner()).extend(failed);
+        for host in hosts {
             let entries = match host.list() {
                 Ok(e) => e,
                 Err(e) => {
@@ -335,7 +392,7 @@ impl TermManager {
                     linked: meta.linked,
                     imposed_size: None,
                 };
-                let term = Term { info, host: host.clone(), geometry: meta.geometry(), sent_meta: Some(e.meta), size: Default::default() };
+                let term = Term { info, host: host.clone(), geometry: meta.geometry(), sent_meta: Some(e.meta), size: Default::default(), tool: meta.tool.clone(), typing: Default::default() };
                 found.push((meta, term));
             }
         }
@@ -506,6 +563,116 @@ impl TermManager {
         title: Option<&str>,
         select: bool,
     ) -> Result<TermInfo, String> {
+        self.open(app, pids, cwd, startup, title, select, None)
+    }
+
+    /// `create` for a program. Returns whether the terminal existed already,
+    /// because an earlier request had the same key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_for_tool<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        pids: &ShellPids,
+        cwd: &str,
+        startup: Startup<'_>,
+        title: Option<&str>,
+        select: bool,
+        tool: ToolStart,
+    ) -> Result<(TermInfo, bool), ToolStartError> {
+        let _opening = tool.key.is_some().then(|| self.opening_keyed.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(key) = tool.key.as_deref() {
+            let mut st = self.lock();
+            let has_key = |t: &&Term| t.tool.as_ref().is_some_and(|m| m.key.as_deref() == Some(key));
+            if let Some(term) = st.terms.values().find(has_key) {
+                return Ok((term.info.clone(), true));
+            }
+            forget_old_keys(&mut st.closed_keys, chrono::Utc::now().timestamp_millis());
+            if st.closed_keys.iter().any(|(k, _)| k == key) {
+                return Err(ToolStartError::Closed);
+            }
+            drop(st);
+            match self.hidden_key(key) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(ToolStartError::Failed(
+                        "This request key opened a terminal that the dock can't show. Restart the dock.".to_string(),
+                    ))
+                }
+                Err(e) => {
+                    return Err(ToolStartError::Failed(format!(
+                        "The dock can't tell whether this request key was used before: {e}"
+                    )))
+                }
+            }
+        }
+        self.open(app, pids, cwd, startup, title, select, Some(tool))
+            .map(|info| (info, false))
+            .map_err(ToolStartError::Failed)
+    }
+
+    /// Whether a terminal with this request key runs on a host that `reattach`
+    /// could not read. Fails if such a host still can't be read.
+    fn hidden_key(&self, key: &str) -> Result<bool, String> {
+        let hidden = self.unlisted.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if hidden.is_empty() {
+            return Ok(false);
+        }
+        let (added, failed) = self.hosts.connect_running();
+        // The dock shows none of their terminals, so it must not end these
+        // hosts either.
+        self.unlisted.lock().unwrap_or_else(|p| p.into_inner()).extend(added.iter().map(|h| h.build.clone()));
+        if failed.iter().any(|build| hidden.contains(build)) {
+            return Err("a terminal host doesn't answer.".to_string());
+        }
+        for host in self.hosts.all().iter().filter(|h| hidden.contains(&h.build)) {
+            let found = host.list()?.into_iter().any(|e| {
+                let meta: TermMeta = serde_json::from_value(e.meta).unwrap_or_default();
+                meta.tool.is_some_and(|m| m.key.as_deref() == Some(key))
+            });
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Types into a terminal that a program opened. The pieces are sent one by
+    /// one with a pause between them. Claude Code takes a text and an Enter that
+    /// arrive together for a paste, and doesn't send the message.
+    pub fn tool_input(&self, id: &str, pieces: &[String]) -> Result<(), ToolInputError> {
+        let gone = |e: &str| ToolInputError::Gone(e.to_string());
+        let typing = {
+            let st = self.lock();
+            let term = st.terms.get(id).ok_or_else(|| gone("That terminal is no longer open."))?;
+            if term.tool.is_none() {
+                return Err(ToolInputError::NotAllowed);
+            }
+            if !term.info.alive {
+                return Err(gone("The shell in that terminal has ended."));
+            }
+            term.typing.clone()
+        };
+        let _typing = typing.lock().unwrap_or_else(|p| p.into_inner());
+        for (i, piece) in pieces.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            self.write_bytes(id, piece.as_bytes()).map_err(ToolInputError::Gone)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        pids: &ShellPids,
+        cwd: &str,
+        startup: Startup<'_>,
+        title: Option<&str>,
+        select: bool,
+        tool: Option<ToolStart>,
+    ) -> Result<TermInfo, String> {
         let cwd = normalize_cwd(cwd)?;
         if let Startup::Command(line) = startup {
             check_command_line(line)?;
@@ -543,6 +710,10 @@ impl TermManager {
             }
         }
 
+        let (mark, env) = match tool {
+            Some(t) => (Some(ToolMark { key: t.key }), t.env),
+            None => (None, Vec::new()),
+        };
         let host = self.hosts.own()?;
         // The meta goes with the spawn, so even a UI that dies right after
         // this call leaves the next UI enough to show the terminal.
@@ -555,9 +726,10 @@ impl TermManager {
             geometry: None,
             order: usize::MAX,
             selected: false,
+            tool: mark.clone(),
         };
         let meta = serde_json::to_value(&meta).unwrap_or_default();
-        let shell_pid = host.spawn(&id, &shell, &cwd, shell_env(&id), START_ROWS, START_COLS, meta.clone())?;
+        let shell_pid = host.spawn(&id, &shell, &cwd, shell_env(&id, env), START_ROWS, START_COLS, meta.clone())?;
         info.shell_pid = shell_pid;
         let line = startup_line(app, &cwd, &startup);
         if let Some(line) = &line {
@@ -571,7 +743,7 @@ impl TermManager {
             // registration, so an exit report cannot slip in between and
             // leave a dead shell's pid behind.
             let mut st = self.lock();
-            let mut term = Term { info: info.clone(), host, geometry: None, sent_meta: Some(meta), size: Default::default() };
+            let mut term = Term { info: info.clone(), host, geometry: None, sent_meta: Some(meta), size: Default::default(), tool: mark, typing: Default::default() };
             self.settle_new(&mut term);
             if term.info.alive {
                 pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
@@ -620,6 +792,11 @@ impl TermManager {
                 .remove(id)
                 .ok_or_else(|| "That terminal is no longer open.".to_string())?;
             st.order.retain(|x| x != id);
+            if let Some(key) = term.tool.as_ref().and_then(|m| m.key.clone()) {
+                let now = chrono::Utc::now().timestamp_millis();
+                forget_old_keys(&mut st.closed_keys, now);
+                st.closed_keys.push((key, now));
+            }
             let was_selected = st.selected.as_deref() == Some(id);
             if was_selected {
                 st.selected = None;
@@ -1467,6 +1644,34 @@ pub(crate) fn check_command_line(line: &str) -> Result<(), String> {
     }
 }
 
+fn forget_old_keys(keys: &mut Vec<(String, i64)>, now: i64) {
+    keys.retain(|(_, at)| now.saturating_sub(*at) < CLOSED_KEY_KEPT_MS);
+}
+
+/// Whether a program may give these environment variables to a new terminal. The
+/// error says why not. It never contains a value, because a value can be secret.
+pub(crate) fn check_env(env: &[(String, String)]) -> Result<(), String> {
+    if env.iter().map(|(k, v)| k.chars().count() + v.chars().count()).sum::<usize>() > MAX_ENV {
+        return Err(format!("The environment variables have more than {MAX_ENV} characters together."));
+    }
+    for (i, (name, value)) in env.iter().enumerate() {
+        if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
+            return Err(format!("{name:?} can't be the name of an environment variable."));
+        }
+        if value.contains('\0') {
+            return Err(format!("The value of {name} contains a NUL character."));
+        }
+        if name.to_ascii_uppercase().starts_with("CLAUDE_DOCK_") {
+            return Err(format!("{name} is set by Claude Dock itself."));
+        }
+        // Windows compares the names without case.
+        if env[..i].iter().any(|(other, _)| other.eq_ignore_ascii_case(name)) {
+            return Err(format!("The environment variable {name} is given twice."));
+        }
+    }
+    Ok(())
+}
+
 /// Filename of the control-API command-line client, built beside the app exe.
 pub(crate) const CTL_EXE: &str = "claude-dock-ctl.exe";
 
@@ -1544,8 +1749,9 @@ pub(crate) fn clear_parent_session_env(cmd: &mut CommandBuilder) {
 /// nothing to it, so every rule about a dock shell's environment lives here.
 /// It is this process's environment without `PARENT_SESSION_VARS`, plus the
 /// dock's own variables, which are documented in docs/terminal-api.md.
+/// `given` comes from the program that opens the terminal, and wins.
 /// Windows compares variable names without case, and so does this function.
-fn shell_env(id: &str) -> Vec<(String, String)> {
+fn shell_env(id: &str, given: Vec<(String, String)>) -> Vec<(String, String)> {
     let base = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()));
     let mut extra: Vec<(String, String)> = vec![
@@ -1570,6 +1776,8 @@ fn shell_env(id: &str) -> Vec<(String, String)> {
     // release build.
     #[cfg(windows)]
     extra.push(("CLAUDE_DOCK_PIPE".into(), crate::ipc::PIPE_NAME.to_string()));
+    extra.retain(|(k, _)| !given.iter().any(|(g, _)| g.eq_ignore_ascii_case(k)));
+    extra.extend(given);
     build_env(base, extra)
 }
 
@@ -1857,6 +2065,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_programs_variables_replace_the_docks_and_bad_ones_are_refused() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let env = shell_env("t1", vec![pair("force_hyperlink", "0"), pair("MY_TASK", "3")]);
+        let of = |name: &str| env.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!((of("FORCE_HYPERLINK"), of("MY_TASK")), (vec!["0"], vec!["3"]));
+        assert!(check_env(&[pair("A", "x=y"), pair("B", "")]).is_ok());
+        for bad in [vec![pair("", "x")], vec![pair("A=B", "x")], vec![pair("Claude_Dock_Pipe", "x")], vec![pair("A", "1"), pair("a", "2")], vec![pair("A", "\0")], vec![pair("A", &"x".repeat(MAX_ENV))]] {
+            assert!(check_env(&bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn keys_of_closed_terminals_are_forgotten_after_a_day() {
+        let mut keys = vec![("old".to_string(), 0), ("new".to_string(), 10)];
+        forget_old_keys(&mut keys, CLOSED_KEY_KEPT_MS + 5);
+        assert_eq!(keys, vec![("new".to_string(), 10)]);
+    }
+
     // -- meta stored on the PTY host ---------------------------------------------
 
     #[test]
@@ -1870,6 +2097,7 @@ mod tests {
             geometry: Some([[10, 20, 800, 600], [0, 0, 300, 900]]),
             order: 3,
             selected: true,
+            tool: Some(ToolMark { key: Some("job-7".into()) }),
         };
         let back: TermMeta = serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();
         assert_eq!(back, meta);

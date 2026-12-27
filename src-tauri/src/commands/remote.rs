@@ -5,8 +5,6 @@
 use crate::projects::RecentProject;
 use crate::remote::client::{PcView, RemoteManager};
 use crate::remote::proto::{Action, Outcome};
-use crate::term::TermManager;
-use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State, Window};
 
@@ -80,6 +78,7 @@ async fn ask(app: AppHandle, pc: String, action: Action) -> Result<Outcome, Stri
     tauri::async_runtime::spawn_blocking(move || app.state::<RemoteManager>().ask(&pc, action))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// The folders that Claude Code was used in on that PC, newest first.
@@ -94,13 +93,9 @@ pub async fn remote_folders(app: AppHandle, pc: String) -> Result<Vec<RecentProj
 pub async fn remote_open(app: AppHandle, pc: String, cwd: String, resume: Option<String>) -> Result<(), String> {
     let opened = ask(app.clone(), pc.clone(), Action::Open { cwd, resume }).await?;
     let id = opened.terminal.ok_or("The dock there didn't open a terminal.")?;
-    let key = crate::remote::view_key(&pc, &id);
-    // The answer can come before the list that has the new terminal.
-    let until = Instant::now() + Duration::from_secs(5);
-    while !app.state::<RemoteManager>().contains(&key) && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    app.state::<TermManager>().select(&app, Some(key))
+    tauri::async_runtime::spawn_blocking(move || app.state::<RemoteManager>().show_new(&app, &pc, &id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

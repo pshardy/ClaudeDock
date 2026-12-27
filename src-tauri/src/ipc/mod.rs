@@ -14,7 +14,7 @@ pub mod event_schema;
 // Terminal control requests from scripts and sessions (docs/terminal-api.md).
 // They arrive on the named pipe, so the module is Windows-only like it.
 #[cfg(windows)]
-mod control;
+pub mod control;
 mod event_log;
 #[cfg(windows)]
 mod named_pipe;

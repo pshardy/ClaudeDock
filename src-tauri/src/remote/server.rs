@@ -172,6 +172,11 @@ pub fn hand_over<R: Runtime>(app: &AppHandle<R>, session: &str, needs_you: bool)
     true
 }
 
+/// Whether the watcher has listed this PC's sessions since the dock started.
+pub fn sessions_known<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<RemoteServer>().is_some_and(|s| s.sessions_known.load(Ordering::Relaxed))
+}
+
 /// The watcher calls this after each change of its sessions.
 pub fn sessions_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(server) = app.try_state::<RemoteServer>() {
@@ -291,7 +296,7 @@ async fn serve<R: Runtime>(app: AppHandle<R>, pipe: NamedPipeServer) {
         cut: tokio::sync::Notify::new(),
         sent: Mutex::default(),
     });
-    peer.queue.message(&Report::Hello { protocol: PROTOCOL, name: pc_name(), features: Vec::new() });
+    peer.queue.message(&Report::Hello { protocol: PROTOCOL, name: pc_name(), features: proto::features() });
     logging::log(&format!("REMOTE dock {} connected, protocol {protocol}", peer.id));
 
     if peer.accepted {
@@ -436,6 +441,7 @@ fn act<R: Runtime>(app: &AppHandle<R>, action: Action) -> Result<Outcome, String
         Action::Mute { sessions, muted } => tell(WatcherMsg::SetMuted { session_ids: sessions, muted })?,
         Action::Dismiss { session } => tell(WatcherMsg::DismissEnded { session_id: Some(session) })?,
         Action::Folders => outcome.folders = crate::projects::recent(app),
+        Action::Control { request } => outcome.reply = Some(crate::ipc::control::answer_other_pc(app, request)),
     }
     Ok(outcome)
 }
