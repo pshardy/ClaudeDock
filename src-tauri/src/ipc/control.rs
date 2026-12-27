@@ -127,7 +127,7 @@ impl Key {
 }
 
 /// Why a request failed. Serialized as the `error.code` string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// The request itself is wrong: bad JSON shape, an unknown op, a bad
@@ -146,7 +146,8 @@ pub enum ErrorCode {
     /// The other PC got the request, but its answer didn't arrive. It may have
     /// been done.
     NoAnswer,
-    /// The dock on the other PC is too old for the request.
+    /// The dock on the other PC is too old for the request, or it answered with
+    /// an error code that this dock doesn't know.
     Unsupported,
 }
 
@@ -395,6 +396,11 @@ fn pass_on<R: Runtime>(app: &AppHandle<R>, pc: &str, mut request: Value) -> Valu
         }),
         Err((code, message)) => to_value(&Reply::err(request_id, code, message)),
     };
+    if let Some(code) = reply.pointer_mut("/error/code") {
+        if serde_json::from_value::<ErrorCode>(code.clone()).is_err() {
+            *code = serde_json::to_value(ErrorCode::Unsupported).unwrap_or_default();
+        }
+    }
     // The messages can name folders of the other PC, so only the code is logged.
     logging::log(&format!(
         "TERM api op={op_name} pc={pc} -> {}",

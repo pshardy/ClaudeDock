@@ -50,7 +50,7 @@ claude-dock-ctl --help
 | `-- <program> [args...]` | Instead of `--command`. Everything after `--` is one program and its arguments. The dock quotes each of them for PowerShell, so spaces, quotes, `$` and backticks arrive exactly as given. |
 | `--title <name>` | The name shown for the terminal in the dock. The default is the folder name. While a Claude session runs in the terminal, the dock shows the session's title instead. |
 | `--no-focus` | Add the terminal without showing it. By default, the new terminal is selected, which shows the dock and focuses the terminal. |
-| `--env <NAME=value>` | Sets an environment variable in the terminal's shell. Can be repeated. Names that start with `CLAUDE_DOCK_` are refused, because the dock sets those. All variables together may have up to 32,768 characters. |
+| `--env <NAME=value>` | Sets an environment variable in the terminal's shell. Can be repeated. `--env NAME` takes the value from the environment of `claude-dock-ctl` itself. Use that form for a secret, because other programs on the PC can see a command line. Names that start with `CLAUDE_DOCK_` are refused, because the dock sets those. All variables together may have up to 32,768 characters. |
 | `--request-key <key>` | The caller's own name for this request, with up to 200 characters. See [Repeating a request](#repeating-a-request). |
 | `--pc <id>` | Opens the terminal on another PC. See [Other PCs](#other-pcs). |
 
@@ -303,7 +303,7 @@ A failure:
 | `spawn_failed` | The request was valid, but the pseudo-terminal or the shell failed to start, or the dock was still starting up. |
 | `unreachable` | The PC in `pc` is not connected. Nothing was done there. A `session_list` still carries `pc` and the `sessions` that were known last. |
 | `no_answer` | The request was sent to the PC in `pc`, but no answer came. It may have been carried out. |
-| `unsupported` | The dock on the PC in `pc` is too old for the request. |
+| `unsupported` | The dock on the PC in `pc` is too old for the request, or it answered with an error code that this dock doesn't know. |
 
 `error.message` is a sentence meant for a person, and its wording may change. Program against `error.code`.
 
@@ -386,7 +386,7 @@ The rest of the environment is Claude Dock's own, which it inherited when it sta
 
 ## Security
 
-The pipe uses the default Windows access rules for a named pipe. Only the user who runs Claude Dock, SYSTEM and Administrators can write to it. Other users get read access only. Low-integrity processes, such as sandboxed browser tabs, cannot write to it either. The API therefore lets a client do nothing that a program running as the same user could not already do. If the pipe's creation code in `named_pipe.rs` ever sets its own security descriptor, it must keep these limits, because a writer can run any command as the dock's user.
+The pipe uses the default Windows access rules for a named pipe. Only the user who runs Claude Dock, SYSTEM and Administrators can write to it. Other users get read access only. Low-integrity processes, such as sandboxed browser tabs, cannot write to it either. `claude-dock-ctl` checks that the pipe belongs to the user, to an administrator or to the system before it sends anything, because another user's program could take the pipe's name while the dock isn't running. A client that sends secrets over the raw protocol should do the same. The API therefore lets a client do nothing that a program running as the same user could not already do. If the pipe's creation code in `named_pipe.rs` ever sets its own security descriptor, it must keep these limits, because a writer can run any command as the dock's user.
 
 ## For maintainers
 

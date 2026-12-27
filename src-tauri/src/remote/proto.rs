@@ -39,6 +39,69 @@ pub const MAX_INPUT: usize = 32 * 1024;
 /// The largest frame the serving dock accepts.
 pub const MAX_REQUEST: usize = 1024 * 1024;
 
+/// The largest JSON message that the viewing dock accepts. Terminal output has
+/// the larger limit of `ptyhost::proto`.
+pub const MAX_REPORT: usize = 4 * 1024 * 1024;
+
+/// What the viewing dock takes from a list at most. A faulty or hostile dock
+/// must not fill the memory here.
+pub const MAX_TERMINALS: usize = 300;
+pub const MAX_SESSIONS: usize = 1000;
+pub const MAX_FOLDERS: usize = 500;
+
+/// The largest size, as rows and columns, at which a terminal is shown for
+/// another viewer. The window reserves memory for every cell.
+const MAX_GRID: Grid = (500, 1000);
+
+const MAX_NAME: usize = 40;
+const MAX_TEXT: usize = 4000;
+
+/// Whether `id` can name a session or a terminal of another PC. It becomes part
+/// of view keys, notification links and log lines.
+pub fn is_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `text` from another PC with at most `max` characters, without control
+/// characters. Line breaks and tabs become spaces.
+pub fn clean(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .take(max)
+        .collect()
+}
+
+/// `clean` for the name that a PC reports.
+pub fn clean_name(name: &str) -> String {
+    clean(name, MAX_NAME)
+}
+
+fn clean_all<'a>(texts: impl IntoIterator<Item = &'a mut String>) {
+    for text in texts {
+        *text = clean(text, MAX_TEXT);
+    }
+}
+
+/// `clean` for every text in a JSON value, and for the names of its fields.
+pub fn clean_json(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => *text = clean(text, MAX_TEXT),
+        Value::Array(items) => items.iter_mut().for_each(clean_json),
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(name, mut field)| {
+                    clean_json(&mut field);
+                    (clean(&name, MAX_NAME), field)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
 /// How often each side sends `Ping`, and how long it waits for the next
 /// frame before it takes the connection for dead.
 pub const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -231,7 +294,45 @@ pub struct RemoteSession {
     pub end_reason: Option<String>,
 }
 
+impl RemoteTerm {
+    /// Makes a terminal from another PC safe to show and store in memory.
+    /// Returns false if it can't be used.
+    pub fn accept(&mut self) -> bool {
+        clean_all([&mut self.title, &mut self.cwd]);
+        self.imposed_size =
+            self.imposed_size.filter(|(r, c)| (1..=MAX_GRID.0).contains(r) && (1..=MAX_GRID.1).contains(c));
+        is_id(&self.id)
+    }
+}
+
 impl RemoteSession {
+    /// The same as `RemoteTerm::accept`.
+    pub fn accept(&mut self) -> bool {
+        clean_all([&mut self.cwd, &mut self.host, &mut self.activity]);
+        clean_all(
+            [
+                &mut self.repo_root,
+                &mut self.project,
+                &mut self.name,
+                &mut self.ai_title,
+                &mut self.custom_name,
+                &mut self.current_task,
+                &mut self.waiting_message,
+                &mut self.last_reply,
+                &mut self.model,
+                &mut self.end_reason,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        if let Some(w) = &mut self.worktree {
+            clean_all([&mut w.root]);
+            clean_all([&mut w.branch, &mut w.parent].into_iter().flatten());
+        }
+        self.terminal = self.terminal.take().filter(|t| is_id(t));
+        is_id(&self.id)
+    }
+
     /// Moves every time by `offset` ms, from the other PC's clock to this one's.
     pub fn shift_times(&mut self, offset: i64) {
         for t in [
@@ -245,6 +346,21 @@ impl RemoteSession {
         .flatten()
         {
             *t = t.saturating_add(offset);
+        }
+    }
+}
+
+impl Outcome {
+    /// Makes an answer from another PC safe to show.
+    pub fn accept(&mut self) {
+        clean_all(&mut self.error);
+        self.terminal = self.terminal.take().filter(|t| is_id(t));
+        self.folders.truncate(MAX_FOLDERS);
+        for f in &mut self.folders {
+            clean_all([&mut f.path, &mut f.name]);
+        }
+        if let Some(reply) = &mut self.reply {
+            clean_json(reply);
         }
     }
 }
@@ -356,6 +472,34 @@ mod tests {
         assert_eq!(serde_json::from_slice::<RemoteTerm>(term).unwrap().imposed_size, None);
         let session = br#"{"id":"s","cwd":"c","host":"Dock","activity":"dreaming","later":1}"#;
         assert_eq!(serde_json::from_slice::<RemoteSession>(session).unwrap().activity, "dreaming");
+    }
+
+    #[test]
+    fn what_another_pc_sends_is_cut_and_cleaned() {
+        let long = "x".repeat(MAX_TEXT * 2);
+        let mut s: RemoteSession = serde_json::from_value(serde_json::json!({
+            "id": "s-1", "terminal": "a/b", "cwd": "c\u{1b}]52;c;AA\u{7}", "host": "Dock", "activity": "busy",
+            "last_reply": long, "name": "two\nlines"
+        }))
+        .unwrap();
+        assert!(s.accept());
+        assert_eq!((s.cwd.as_str(), s.terminal.as_deref(), s.name.as_deref()), ("c]52;c;AA", None, Some("two lines")));
+        assert_eq!(s.last_reply.unwrap().len(), MAX_TEXT);
+        s.id = "a\" --takeover".into();
+        s.last_reply = None;
+        assert!(!s.accept());
+
+        let mut t: RemoteTerm = serde_json::from_value(serde_json::json!({
+            "id": "t1-0", "title": "a", "cwd": "c", "alive": true, "created_at": 1, "imposed_size": [65535, 65535]
+        }))
+        .unwrap();
+        assert!(t.accept() && t.imposed_size.is_none());
+        t.imposed_size = Some((50, 200));
+        assert!(t.accept() && t.imposed_size.is_some());
+
+        let mut reply = serde_json::json!({"error": {"message": "a\u{9b}b", "code\u{1b}": [1, "\u{1b}c"]}});
+        clean_json(&mut reply);
+        assert_eq!(reply, serde_json::json!({"error": {"message": "ab", "code": [1, "c"]}}));
     }
 
     #[test]

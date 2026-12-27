@@ -53,6 +53,16 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// The most of the command's error output that is kept.
 const MAX_ERROR: usize = 300;
 
+/// How many frames wait for the command to take them. Typing fails when the
+/// queue is full. A paste is sent in frames of `MAX_INPUT` bytes.
+const OUTGOING: usize = 1024;
+
+/// How many notifications wait for the list that has their session.
+const MAX_EARLY: usize = 50;
+
+/// How many notifications one PC can show in a minute.
+const MAX_NOTIFIED: usize = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -132,7 +142,7 @@ struct State {
     sessions_known: bool,
     viewers: HashMap<String, View>,
     /// Frames for the other dock, while connected.
-    out: Option<mpsc::Sender<Vec<u8>>>,
+    out: Option<mpsc::SyncSender<Vec<u8>>>,
     /// Who waits for the answer to an `Action`, by its number.
     asked: HashMap<u64, mpsc::Sender<Outcome>>,
     /// What the other dock was told last in `Request::Looking`.
@@ -140,6 +150,8 @@ struct State {
     /// Notifications about sessions that the list here lacked, because the
     /// newest list was still on its way. They count once it has arrived.
     early: Vec<(String, bool)>,
+    /// The notifications of the last minute: session, needs-you, time.
+    notified: Vec<(String, bool, Instant)>,
     /// The running command.
     child: Option<Arc<Mutex<Child>>>,
 }
@@ -384,7 +396,7 @@ impl RemoteManager {
 
 impl State {
     fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.out.as_ref().and_then(|tx| tx.send(bytes).ok()).ok_or_else(not_reachable)
+        self.out.as_ref().and_then(|tx| tx.try_send(bytes).ok()).ok_or_else(not_reachable)
     }
 
     fn send(&self, request: &Request) -> Result<(), String> {
@@ -457,6 +469,7 @@ impl Link {
                 asked: HashMap::new(),
                 looking: (None, None),
                 early: Vec::new(),
+                notified: Vec::new(),
                 child: None,
             }),
             retry: Default::default(),
@@ -557,7 +570,7 @@ impl Link {
         self: &Arc<Self>,
         child: Arc<Mutex<Child>>,
         heard: Arc<Mutex<Instant>>,
-        out: mpsc::Sender<Vec<u8>>,
+        out: mpsc::SyncSender<Vec<u8>>,
     ) -> mpsc::Sender<()> {
         let (over, ended) = mpsc::channel();
         let link = self.clone();
@@ -572,7 +585,9 @@ impl Link {
                 end(&mut lock(&child));
                 return;
             }
-            let _ = out.send(proto::encode(&Request::Ping));
+            // A full queue means that the other dock doesn't read. This thread
+            // must not wait for it.
+            let _ = out.try_send(proto::encode(&Request::Ping));
         });
         over
     }
@@ -631,7 +646,7 @@ impl Link {
         std::thread::spawn(move || {
             let _ = said_tx.send(first_error(stderr));
         });
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(OUTGOING);
         std::thread::spawn(move || write_all(stdin, &rx));
         let heard = Arc::new(Mutex::new(Instant::now()));
         let child = Arc::new(Mutex::new(child));
@@ -671,7 +686,7 @@ impl Link {
         app: &AppHandle<R>,
         mut from: ChildStdout,
         heard: &Mutex<Instant>,
-        out: mpsc::Sender<Vec<u8>>,
+        out: mpsc::SyncSender<Vec<u8>>,
         was_connected: &mut bool,
     ) -> Result<(), String> {
         let mut preamble = Preamble::default();
@@ -701,7 +716,7 @@ impl Link {
                     ));
                 }
                 *was_connected = true;
-                self.connected(name, features, out.clone());
+                self.connected(proto::clean_name(&name), features, out.clone());
                 self.emit(app);
                 continue;
             }
@@ -711,7 +726,11 @@ impl Link {
                     self.show(&id, InvokeResponseBody::Raw(data));
                 }
                 Frame::Json(body) => match serde_json::from_slice(&body) {
-                    Ok(Report::Terminals { terminals }) => self.set_terminals(app, terminals),
+                    Ok(Report::Terminals { mut terminals }) => {
+                        terminals.truncate(proto::MAX_TERMINALS);
+                        terminals.retain_mut(|t| t.accept());
+                        self.set_terminals(app, terminals);
+                    }
                     // The window clears the terminal when it gets text instead
                     // of bytes.
                     Ok(Report::Replay { id }) => {
@@ -719,6 +738,8 @@ impl Link {
                     }
                     Ok(Report::Sessions { now, mut sessions }) => {
                         let offset = chrono::Utc::now().timestamp_millis() - now;
+                        sessions.truncate(proto::MAX_SESSIONS);
+                        sessions.retain_mut(|s| s.accept());
                         for s in &mut sessions {
                             s.shift_times(offset);
                         }
@@ -733,14 +754,18 @@ impl Link {
                             self.notify(app, &session, needs_you);
                         }
                     }
-                    Ok(Report::Did { n, outcome }) => {
+                    Ok(Report::Did { n, mut outcome }) => {
+                        outcome.accept();
                         if let Some(waiting) = lock(&self.state).asked.remove(&n) {
                             let _ = waiting.send(outcome);
                         }
                     }
                     Ok(Report::Attention { session, needs_you }) => {
-                        if !self.notify(app, &session, needs_you) {
-                            lock(&self.state).early.push((session, needs_you));
+                        if proto::is_id(&session) && !self.notify(app, &session, needs_you) {
+                            let mut st = lock(&self.state);
+                            if st.early.len() < MAX_EARLY {
+                                st.early.push((session, needs_you));
+                            }
                         }
                     }
                     Ok(Report::Hello { .. } | Report::Ping) | Err(_) => {}
@@ -756,12 +781,14 @@ impl Link {
         let Some(session) = self.session(|id| id == session) else {
             return false;
         };
-        crate::notify::dispatcher::on_remote(app, &session, needs_you);
+        if may_notify(&mut lock(&self.state).notified, &session.id, needs_you, Instant::now()) {
+            crate::notify::dispatcher::on_remote(app, &session, needs_you);
+        }
         let _ = lock(&self.state).send(&Request::Noticed { session: session.id });
         true
     }
 
-    fn connected(&self, name: String, features: Vec<String>, out: mpsc::Sender<Vec<u8>>) {
+    fn connected(&self, name: String, features: Vec<String>, out: mpsc::SyncSender<Vec<u8>>) {
         let mut st = lock(&self.state);
         st.status = Status::Connected;
         st.error = None;
@@ -806,6 +833,20 @@ impl Link {
         }
         self.emit(app);
     }
+}
+
+/// Whether one more notification may be shown, and if so, records it. A normal
+/// dock never reaches these limits. A faulty one must not flood the user.
+fn may_notify(shown: &mut Vec<(String, bool, Instant)>, session: &str, needs_you: bool, now: Instant) -> bool {
+    shown.retain(|(_, _, at)| now.duration_since(*at) < Duration::from_secs(60));
+    let repeated = shown
+        .iter()
+        .any(|(s, n, at)| s == session && *n == needs_you && now.duration_since(*at) < Duration::from_secs(3));
+    if repeated || shown.len() >= MAX_NOTIFIED {
+        return false;
+    }
+    shown.push((session.to_string(), needs_you, now));
+    true
 }
 
 /// Windows' own `ssh`, where `ssh` alone is asked for. Git for Windows brings
@@ -862,7 +903,16 @@ fn read_frame(from: &mut impl Read, heard: &Mutex<Instant>) -> std::io::Result<F
             Ok(n)
         }
     }
-    frames::read_frame(&mut Listening(from, heard))
+    let mut from = Listening(from, heard);
+    let mut header = [0u8; 5];
+    from.read_exact(&mut header)?;
+    let (len, kind) = frames::parse_header(header)?;
+    if kind == frames::KIND_JSON && len > proto::MAX_REPORT {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the message is too large"));
+    }
+    let mut body = vec![0u8; len];
+    from.read_exact(&mut body)?;
+    frames::decode_body(kind, body)
 }
 
 /// The first line with words that the command writes to standard error. The
@@ -880,5 +930,22 @@ fn first_error(mut from: ChildStderr) -> String {
     }
     let text = String::from_utf8_lossy(&text);
     let line = text.lines().map(str::trim).find(|l| l.chars().any(char::is_alphabetic)).unwrap_or_default();
-    line.chars().take(MAX_ERROR).collect()
+    proto::clean(line, MAX_ERROR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_notifications_is_cut() {
+        let (mut shown, t0) = (Vec::new(), Instant::now());
+        assert!(may_notify(&mut shown, "a", true, t0));
+        assert!(!may_notify(&mut shown, "a", true, t0 + Duration::from_secs(1)));
+        assert!(may_notify(&mut shown, "a", false, t0 + Duration::from_secs(1)));
+        assert!(may_notify(&mut shown, "a", true, t0 + Duration::from_secs(4)));
+        let allowed = (0..100).filter(|i| may_notify(&mut shown, &format!("s{i}"), true, t0)).count();
+        assert_eq!(allowed, MAX_NOTIFIED - 3);
+        assert!(may_notify(&mut shown, "b", true, t0 + Duration::from_secs(70)));
+    }
 }

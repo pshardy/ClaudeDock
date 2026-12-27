@@ -14,7 +14,11 @@
 // the handle for `term close`. Errors go to stderr, and the exit code says what
 // kind of failure it was (see `HELP`).
 
+#[path = "../pipe_owner.rs"]
+mod pipe_owner;
+
 use std::io::{BufRead, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +43,10 @@ const REMOTE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Windows' ERROR_PIPE_BUSY: every instance of the pipe is serving a client.
 const ERROR_PIPE_BUSY: i32 = 231;
+
+/// Windows' SECURITY_IDENTIFICATION: the program at the other end of the pipe
+/// can see who this user is, but can't act as this user.
+const SECURITY_IDENTIFICATION: u32 = 1 << 16;
 
 const EXIT_REJECTED: u8 = 1;
 const EXIT_NO_DOCK: u8 = 2;
@@ -89,7 +97,9 @@ term open
                       the terminal, exactly like opening one from the dock.
   --env <NAME=value>  Set an environment variable in the terminal. Can be
                       repeated. Names that start with CLAUDE_DOCK_ are
-                      refused.
+                      refused. `--env NAME` takes the value from this
+                      program's own environment. Use that for a secret,
+                      because other programs can see a command line.
   --request-key <key> Your own name for this request, up to 200 characters.
                       If a terminal was opened with the same key before, it is
                       returned with "existing":true and nothing new starts. So
@@ -355,9 +365,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--no-focus" => focus = false,
             "--env" => {
                 let given = value("--env")?;
-                // The message leaves the text out, because it may be a secret.
-                let (name, value) = given.split_once('=').ok_or("`--env` needs the form NAME=value")?;
-                env.push((name.to_string(), value.to_string()));
+                env.push(match given.split_once('=') {
+                    Some((name, value)) => (name.to_string(), value.to_string()),
+                    None => {
+                        let value = std::env::var(&given)
+                            .map_err(|_| format!("`--env {given}`: that variable isn't set here"))?;
+                        (given, value)
+                    }
+                });
             }
             "--request-key" => request_key = Some(value("--request-key")?),
             "--pc" => pc = Some(value("--pc")?),
@@ -532,8 +547,13 @@ fn send(request: &serde_json::Value, within: Duration) -> Result<serde_json::Val
 fn open_pipe() -> Result<std::fs::File, String> {
     let started = Instant::now();
     loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
-            Ok(pipe) => return Ok(pipe),
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION);
+        match options.open(PIPE_NAME) {
+            Ok(pipe) => {
+                pipe_owner::check(&pipe).map_err(|e| format!("could not connect to Claude Dock: {e}"))?;
+                return Ok(pipe);
+            }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && started.elapsed() < BUSY_RETRY_FOR => {
                 std::thread::sleep(BUSY_RETRY_EVERY);
             }
@@ -554,17 +574,17 @@ fn report(cli: &Cli, reply: &serde_json::Value) -> ExitCode {
         if let Some(pc) = reply.get("pc") {
             out["pc"] = pc.clone();
         }
-        println!("{out}");
+        print_json(&out);
     }
     if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         if let (Cli::Open { .. }, Some(terminal)) = (cli, reply.get("terminal")) {
-            println!("{terminal}");
+            print_json(terminal);
         }
         if let (Cli::AppInfo { .. }, Some(app)) = (cli, reply.get("app")) {
-            println!("{app}");
+            print_json(app);
         }
         if let (Cli::PcList, Some(pcs)) = (cli, reply.get("pcs")) {
-            println!("{}", serde_json::json!({ "pcs": pcs }));
+            print_json(&serde_json::json!({ "pcs": pcs }));
         }
         return ExitCode::SUCCESS;
     }
@@ -573,8 +593,23 @@ fn report(cli: &Cli, reply: &serde_json::Value) -> ExitCode {
         .pointer("/error/message")
         .and_then(|v| v.as_str())
         .unwrap_or("Claude Dock rejected the request.");
-    eprintln!("claude-dock-ctl: {message} ({code})");
+    // A text can come from another PC. A control character in it could make the
+    // caller's terminal do something.
+    let line = format!("{message} ({code})").replace(char::is_control, " ");
+    eprintln!("claude-dock-ctl: {line}");
     ExitCode::from(exit_code_for(code, cli.pc().is_some()))
+}
+
+/// Prints one JSON line without any control character. serde escapes only the
+/// ones below U+0020, and the others can appear only inside a string.
+fn print_json(value: &serde_json::Value) {
+    println!("{}", escape_controls(&value.to_string()));
+}
+
+fn escape_controls(json: &str) -> String {
+    json.chars()
+        .map(|c| if c.is_control() { format!("\\u{:04x}", c as u32) } else { c.to_string() })
+        .collect()
 }
 
 fn exit_code_for(error_code: &str, on_other_pc: bool) -> u8 {
@@ -675,7 +710,7 @@ mod tests {
             &["term", "type", "t1"],
             &["term", "type", "--text", "a"],
             &["term", "close", "t1", "--text", "a"],
-            &["term", "open", "--cwd", "x", "--env", "NAME"],
+            &["term", "open", "--cwd", "x", "--env", "CLAUDE_DOCK_TEST_UNSET"],
             &["term", "open", "--cwd", "x", "--env", "A=1", "--env", "A=2"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "accepted {bad:?}");
@@ -726,6 +761,21 @@ mod tests {
         let list = parse_args(&args(&["session", "list", "--json", "--pc", "desk"])).unwrap();
         assert_eq!(build_request(&list, "r2"), serde_json::json!({"op": "session_list", "request_id": "r2", "pc": "desk"}));
         assert!(parse_args(&args(&["session", "list"])).unwrap().needs().is_empty());
+    }
+
+    #[test]
+    fn printed_json_has_no_control_characters_and_means_the_same() {
+        let value = serde_json::json!({"a": "x\u{1b}]52;\u{9d}\u{7f}é"});
+        let line = escape_controls(&value.to_string());
+        assert!(!line.chars().any(char::is_control));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap(), value);
+    }
+
+    #[test]
+    fn a_variable_without_a_value_is_taken_from_the_environment() {
+        let cli = parse_args(&args(&["term", "open", "--cwd", "x", "--env", "SystemRoot"])).unwrap();
+        let Cli::Open { env, .. } = cli else { panic!("wrong command") };
+        assert_eq!(env, [("SystemRoot".to_string(), std::env::var("SystemRoot").unwrap())]);
     }
 
     #[test]

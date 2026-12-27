@@ -299,18 +299,22 @@ async fn serve<R: Runtime>(app: AppHandle<R>, pipe: NamedPipeServer) {
     peer.queue.message(&Report::Hello { protocol: PROTOCOL, name: pc_name(), features: proto::features() });
     logging::log(&format!("REMOTE dock {} connected, protocol {protocol}", peer.id));
 
-    if peer.accepted {
-        {
-            let server = app.state::<RemoteServer>();
-            let mut peers = server.peers();
-            if !server.allowed.load(Ordering::Relaxed) {
-                return;
-            }
-            peers.push(peer.clone());
-        }
-        terminals_changed(&app);
-        send_sessions(&app);
+    if !peer.accepted {
+        // It reads the version from the greeting and tells its user. It isn't in
+        // `peers`, so it must not stay after access is turned off.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), write_reports(&app, &peer, wr)).await;
+        return;
     }
+    {
+        let server = app.state::<RemoteServer>();
+        let mut peers = server.peers();
+        if !server.allowed.load(Ordering::Relaxed) {
+            return;
+        }
+        peers.push(peer.clone());
+    }
+    terminals_changed(&app);
+    send_sessions(&app);
     tokio::select! {
         () = peer.cut.notified() => {}
         () = read_requests(&app, &peer, &mut rd) => {}

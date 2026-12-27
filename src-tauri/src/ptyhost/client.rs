@@ -345,7 +345,11 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> std::io::Result<Frame
 async fn open_pipe(pipe: &str, deadline: Instant) -> std::io::Result<NamedPipeClient> {
     loop {
         match ClientOptions::new().open(pipe) {
-            Ok(client) => return Ok(client),
+            Ok(client) => {
+                // A shell's environment and everything typed goes through it.
+                crate::pipe_owner::check(&client)?;
+                return Ok(client);
+            }
             Err(e) if Instant::now() < deadline
                 && (e.raw_os_error() == Some(ERROR_PIPE_BUSY)
                     || e.kind() == std::io::ErrorKind::NotFound) =>

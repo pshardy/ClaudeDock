@@ -18,8 +18,14 @@
 // Exit codes: 0 when the connection ended, 2 when no dock answers on the pipe,
 // 64 for a wrong command line. The reason is on standard error.
 //
+// It can run with administrator rights, so everything typed on the other PC must
+// not reach a pipe that another user's program made. `pipe_owner` checks that.
+//
 // Like the other helpers in src/bin, this program is not linked against the
 // Tauri lib. It repeats the pipe name and `MAGIC`.
+
+#[path = "../pipe_owner.rs"]
+mod pipe_owner;
 
 use std::io::{Read, Write};
 use std::process::exit;
@@ -91,7 +97,8 @@ async fn open(pipe: &str) -> std::io::Result<NamedPipeClient> {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            other => return other,
+            Ok(client) => return pipe_owner::check(&client).map(|()| client),
+            Err(e) => return Err(e),
         }
     }
 }

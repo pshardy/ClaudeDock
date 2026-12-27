@@ -16,6 +16,8 @@ mod menu;
 mod nav;
 mod notify;
 mod paths;
+#[cfg(windows)]
+mod pipe_owner;
 mod plan;
 mod projects;
 // Public so the integration test in tests/pty_host.rs can speak the protocol.

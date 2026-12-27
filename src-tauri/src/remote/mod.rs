@@ -58,8 +58,14 @@ impl RemotePc {
 /// installer puts it there. SSH may start `cmd` or PowerShell over there, so
 /// `cmd` is asked to fill in the folder. PowerShell drops quotes around a text
 /// without spaces, so the path itself can't be quoted, and it may have a space.
-/// `cd` takes such a path as it is.
-const BRIDGE: &str = r#"cmd /c "cd /d %LOCALAPPDATA%\ClaudeDock\bin && .\claude-dock-remote.exe""#;
+/// `cd` takes such a path as it is. `/d` skips the commands that `cmd` can be
+/// set to run at every start.
+///
+/// The user's own programs can change this folder. If the SSH sign-in has
+/// administrator rights, such a program could get them that way. The README says
+/// how to avoid that: the key on the other PC names the program to run, in a
+/// folder that only administrators can change, and this command is ignored.
+const BRIDGE: &str = r#"cmd /d /c "cd /d %LOCALAPPDATA%\ClaudeDock\bin && .\claude-dock-remote.exe""#;
 
 /// The command that reaches the dock on `host` over SSH. `host` is what the
 /// user gives `ssh`: a name from their SSH settings, an address, or
@@ -73,7 +79,8 @@ pub fn ssh_command(host: &str) -> Result<Vec<String>, String> {
         return Err("Enter the PC's name or address as you'd give it to ssh, such as user@pc.".to_string());
     }
     let args = [
-        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", host, BRIDGE,
+        // No forwarding, even if the user's SSH settings turn it on for all hosts.
+        "ssh", "-T", "-a", "-x", "-o", "ClearAllForwardings=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", host, BRIDGE,
     ];
     Ok(args.map(str::to_string).to_vec())
 }

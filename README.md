@@ -49,14 +49,39 @@ On each PC that you want to reach:
 
 1. Install Claude Dock with `build-and-run.bat`, and turn on **Start at login** in its Settings. The dock runs in your desktop session, so you must be signed in to Windows there.
 2. In Settings, under **Other PCs**, turn on **Let other PCs connect**. It is off by default.
-3. Set up the OpenSSH server of Windows, and allow your SSH key to sign in as the same Windows user that runs the dock.
+3. Set up the OpenSSH server of Windows, and allow your SSH key to sign in as the same Windows user that runs the dock. If that user is an administrator, limit the key as described below.
 
 On the PC that you work at:
 
 1. Check that `ssh user@pc` signs in without asking for a password. The first time, SSH also asks you to confirm the other PC's key.
 2. In Settings, under **Other PCs**, enter a name and that same `user@pc`, and click **Add**. A name from your SSH configuration works too.
 
-Anyone who can sign in to a PC over SSH as you can then type into its dock terminals. They could already run any program there, so this gives them nothing new, but keep your SSH key safe.
+Anyone who can sign in to a PC over SSH as you can then type into its dock terminals, so keep your SSH key safe.
+
+#### Limit the key
+
+Windows gives an administrator's SSH sign-in full administrator rights, without asking. The dock doesn't need them. A key that can only start the dock's connection program is safer in two ways: a stolen key gives no administrator shell, and a harmful program on the other PC can't use the dock's sign-in to become an administrator.
+
+1. Make a key that only the dock uses, for example with `ssh-keygen -t ed25519 -f %USERPROFILE%\.ssh\claude_dock`. Name it in `%USERPROFILE%\.ssh\config`, so that `ssh` uses it for that PC:
+
+   ```
+   Host desk
+       HostName desk.local
+       User me
+       IdentityFile ~/.ssh/claude_dock
+       IdentitiesOnly yes
+   ```
+
+2. On the other PC, copy `%LOCALAPPDATA%\ClaudeDock\bin\claude-dock-remote.exe` as an administrator to `C:\Program Files\ClaudeDock`. Only administrators can change files there.
+3. In `C:\ProgramData\ssh\administrators_authorized_keys` on the other PC, put this in front of the key, on the same line. Change the addresses to those of your network:
+
+   ```
+   from="192.168.1.0/24",restrict,command="C:\PROGRA~1\ClaudeDock\claude-dock-remote.exe"
+   ```
+
+4. In the dock's Settings, add the PC with the name from step 1, such as `desk`.
+
+`ssh desk` then gives no shell any more. It starts only the connection program. Copy that program again after an upgrade of the dock on that PC. An older copy keeps working as long as the dock doesn't report a problem with the connection.
 
 ### Use it
 
