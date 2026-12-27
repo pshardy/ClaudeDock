@@ -13,6 +13,8 @@
 // std channel for the reply, so it must not be made from inside an async task.
 // Commands that are async move their terminal calls to `spawn_blocking`.
 
+use super::dsr::DSR_ANSWER;
+use super::fanout::{Delivered, Fanout, Viewer, ViewerId};
 use super::proto::{self, Frame, FromHost, TermEntry, ToHost};
 use crate::logging;
 use std::collections::HashMap;
@@ -62,57 +64,22 @@ pub struct HostConn {
     outbox: UnboundedSender<Vec<u8>>,
     /// Requests waiting for their reply, by request id.
     pending: Mutex<HashMap<u64, mpsc::Sender<FromHost>>>,
-    /// The viewport's output channel for each subscribed terminal.
-    channels: Mutex<HashMap<String, Attached>>,
+    /// The viewers of each terminal that has or had any. An entry stays until
+    /// the terminal closes, because `Fanout` remembers answered queries.
+    viewers: Mutex<HashMap<String, Fanout>>,
     alive: AtomicBool,
 }
 
-/// One terminal's viewport channel, and the state of its latest attach.
-struct Attached {
-    channel: Channel<InvokeResponseBody>,
-    replay: ReplayGate,
-}
+/// The dock's own terminal window, which gets output through a Tauri channel.
+struct Window(Channel<InvokeResponseBody>);
 
-/// Decides which output frames reach a channel that has just attached.
-///
-/// A viewport can attach while an earlier subscription to the same terminal
-/// is still live, for example after a webview reload. Output frames the host
-/// sent for the earlier subscription can then arrive after the new channel is
-/// registered, and the replay ring that follows contains the same bytes. So
-/// from the attach until the `Subscribed` reply, output is held back, and only
-/// the last frame held is kept. The host sends the ring and then `Subscribed`
-/// while holding the lock its reader thread needs for live output, so nothing
-/// arrives between them: the last frame held is the ring. Public so the host's
-/// end-to-end test in tests/pty_host.rs can check it against a real host.
-#[derive(Debug, Default)]
-pub struct ReplayGate {
-    /// The request id of the `Subscribe` being waited on.
-    awaiting: Option<u64>,
-    held: Option<Vec<u8>>,
-}
-
-impl ReplayGate {
-    pub fn waiting_for(req: u64) -> Self {
-        ReplayGate { awaiting: Some(req), held: None }
+impl Viewer for Window {
+    fn replay(&self, ring: Vec<u8>) -> bool {
+        ring.is_empty() || self.0.send(InvokeResponseBody::Raw(ring)).is_ok()
     }
 
-    /// The bytes to send now for one output frame, or `None` to send nothing.
-    pub fn output(&mut self, data: Vec<u8>) -> Option<Vec<u8>> {
-        if self.awaiting.is_some() {
-            self.held = Some(data);
-            return None;
-        }
-        Some(data)
-    }
-
-    /// The replay ring to send when `Subscribed` for request `req` arrives, if
-    /// this gate was waiting for it. Output passes straight through afterwards.
-    pub fn subscribed(&mut self, req: u64) -> Option<Vec<u8>> {
-        if self.awaiting != Some(req) {
-            return None;
-        }
-        self.awaiting = None;
-        self.held.take().filter(|ring| !ring.is_empty())
+    fn output(&self, data: &[u8]) -> bool {
+        self.0.send(InvokeResponseBody::Raw(data.to_vec())).is_ok()
     }
 }
 
@@ -187,7 +154,7 @@ impl HostConn {
     }
 
     pub fn close(&self, id: &str) -> Result<(), String> {
-        lock(&self.channels).remove(id);
+        lock(&self.viewers).remove(id);
         match self.request(|req| ToHost::Close { req, id: id.to_string() })? {
             FromHost::Closed { .. } => Ok(()),
             other => Err(unexpected(&other)),
@@ -212,21 +179,34 @@ impl HostConn {
         let _ = self.send(&ToHost::SetMeta { id: id.to_string(), meta });
     }
 
-    /// Streams a terminal's output into the viewport's `channel`: the replay
-    /// ring first, then live output. The channel is registered before the
-    /// request goes out, so the ring cannot arrive before it. Attaching again,
-    /// as a reloaded viewport does, replaces the channel and replays again;
-    /// `ReplayGate` keeps the earlier subscription's output out of the new
-    /// channel.
+    /// Streams a terminal's output into the terminal window's `channel`: the
+    /// replay ring first, then live output. Attaching again, as a reloaded
+    /// window does, replaces the channel and replays again.
     pub fn attach(&self, id: &str, channel: Channel<InvokeResponseBody>) -> Result<(), String> {
+        self.attach_viewer(id, ViewerId::Local, Box::new(Window(channel)))
+    }
+
+    /// Streams a terminal's output to `viewer`, beside any viewers it already
+    /// has: the replay ring first, then live output. A viewer with the same
+    /// `viewer_id` is replaced.
+    pub fn attach_viewer(&self, id: &str, viewer_id: ViewerId, viewer: Box<dyn Viewer>) -> Result<(), String> {
         let req = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
-        // `Subscribe` is queued under the `channels` lock, as `deliver` queues
-        // `Unsubscribe`, so the host always gets the two in the order the map
-        // changed. Otherwise a stale `Unsubscribe` could overtake this request
-        // and end the new subscription. Queuing never blocks.
-        let mut map = lock(&self.channels);
-        map.insert(id.to_string(), Attached { channel, replay: ReplayGate::waiting_for(req) });
+        // `Subscribe` is queued under the `viewers` lock, as `Unsubscribe` is,
+        // so the host always gets the two in the order the map changed.
+        // Otherwise a stale `Unsubscribe` could overtake this request and end
+        // the new subscription. Queuing never blocks. The viewer is registered
+        // first, so the ring cannot arrive before it.
+        let mut map = lock(&self.viewers);
+        map.entry(id.to_string()).or_default().attach(viewer_id, viewer, req);
         self.send(&ToHost::Subscribe { req, id: id.to_string() })
+    }
+
+    /// Stops streaming a terminal's output to one viewer.
+    pub fn detach_viewer(&self, id: &str, viewer_id: ViewerId) {
+        let mut map = lock(&self.viewers);
+        if map.get_mut(id).is_some_and(|f| f.detach(viewer_id)) {
+            let _ = self.send(&ToHost::Unsubscribe { id: id.to_string() });
+        }
     }
 
     /// Asks the host to close every terminal and exit, then waits up to
@@ -253,35 +233,21 @@ impl HostConn {
     fn deliver(&self, frame: Frame, events: &EventSink) {
         match frame {
             Frame::Output { id, data } => {
-                // The send happens under the `channels` lock, so a frame and
-                // the ring released by `Subscribed` can never swap places.
-                let mut map = lock(&self.channels);
-                let delivered = match map.get_mut(&id) {
-                    Some(att) => match att.replay.output(data) {
-                        Some(bytes) => att.channel.send(InvokeResponseBody::Raw(bytes)).is_ok(),
-                        None => true,
-                    },
-                    None => false,
-                };
-                if !delivered {
-                    // The viewport went away (a reload), or this is output of
-                    // a subscription nobody wants any more. Stop the stream,
-                    // so the host answers cursor queries again until the next
-                    // attach. Queued under the lock: see `attach`.
-                    map.remove(&id);
-                    let _ = self.send(&ToHost::Unsubscribe { id });
+                // The viewers get the bytes under the `viewers` lock, so a
+                // frame and a ring released by `Subscribed` never swap places.
+                let mut map = lock(&self.viewers);
+                if let Some(fanout) = map.get_mut(&id) {
+                    let done = fanout.output(data);
+                    self.finish(&id, done);
                 }
             }
             Frame::Json(body) => match serde_json::from_slice::<FromHost>(&body) {
                 Ok(FromHost::Exited { id, code }) => events(HostEvent::Exited { build: self.build.clone(), id, code }),
                 Ok(FromHost::Subscribed { req, id }) => {
-                    let mut map = lock(&self.channels);
-                    if let Some(att) = map.get_mut(&id) {
-                        if let Some(ring) = att.replay.subscribed(req) {
-                            if att.channel.send(InvokeResponseBody::Raw(ring)).is_err() {
-                                map.remove(&id);
-                            }
-                        }
+                    let mut map = lock(&self.viewers);
+                    if let Some(fanout) = map.get_mut(&id) {
+                        let done = fanout.subscribed(req);
+                        self.finish(&id, done);
                     }
                 }
                 Ok(reply) => {
@@ -290,13 +256,29 @@ impl HostConn {
                     } else if let FromHost::Error { req, .. } = reply {
                         // A `Subscribe` failed, because the terminal is gone.
                         // Nothing waits on that reply, so forget the attach.
-                        lock(&self.channels).retain(|_, att| att.replay.awaiting != Some(req));
+                        let mut map = lock(&self.viewers);
+                        if let Some((id, fanout)) = map.iter_mut().find(|(_, f)| f.awaits(req)) {
+                            let done = fanout.refused(req);
+                            self.finish(id, done);
+                        }
                     }
                 }
                 // A message from a newer host that this UI does not know.
                 Err(_) => {}
             },
             Frame::Input { .. } => {}
+        }
+    }
+
+    /// Does what `Fanout` asks for after a frame of terminal `id`. Called with
+    /// the `viewers` lock held, so an `Unsubscribe` keeps its place in the
+    /// order (see `attach_viewer`).
+    fn finish(&self, id: &str, done: Delivered) {
+        for _ in 0..done.queries {
+            let _ = self.input(id, DSR_ANSWER);
+        }
+        if done.unsubscribe {
+            let _ = self.send(&ToHost::Unsubscribe { id: id.to_string() });
         }
     }
 }
@@ -369,7 +351,7 @@ async fn open_pipe(pipe: &str, deadline: Instant) -> std::io::Result<NamedPipeCl
 /// Connects to the host with build id `build`, says hello, and starts the
 /// connection's reader and writer tasks.
 async fn connect(build: String, deadline: Instant, events: EventSink) -> Result<Arc<HostConn>, String> {
-    let pipe = proto::pipe_name(&build);
+    let pipe = pipe_name(&build);
     let client = open_pipe(&pipe, deadline)
         .await
         .map_err(|e| format!("Couldn't connect to the terminal host on {pipe}: {e}"))?;
@@ -412,7 +394,7 @@ async fn connect(build: String, deadline: Instant, events: EventSink) -> Result<
         pid,
         outbox: tx,
         pending: Mutex::new(HashMap::new()),
-        channels: Mutex::new(HashMap::new()),
+        viewers: Mutex::new(HashMap::new()),
         alive: AtomicBool::new(true),
     });
     tauri::async_runtime::spawn(async move {
@@ -431,13 +413,28 @@ async fn connect(build: String, deadline: Instant, events: EventSink) -> Result<
             conn.alive.store(false, Ordering::Release);
             // Dropping the senders wakes every waiting request with an error.
             lock(&conn.pending).clear();
-            lock(&conn.channels).clear();
+            lock(&conn.viewers).clear();
             logging::log(&format!("PTYHOST lost build={} pid={}", conn.build, conn.pid));
             events(HostEvent::Lost { build: conn.build.clone() });
         });
     }
     logging::log(&format!("PTYHOST connected build={build} pid={pid} protocol={protocol}"));
     Ok(conn)
+}
+
+/// `proto::PIPE_PREFIX`, with the instance name of a debug dock that has one
+/// (see `devbuild::instance`).
+fn pipe_prefix() -> String {
+    #[cfg(debug_assertions)]
+    if !crate::devbuild::instance().is_empty() {
+        return format!("{}{}-", proto::PIPE_PREFIX, &crate::devbuild::instance()[1..]);
+    }
+    proto::PIPE_PREFIX.to_string()
+}
+
+/// The full pipe name of the host with build id `build`.
+fn pipe_name(build: &str) -> String {
+    format!(r"\\.\pipe\{}{build}", pipe_prefix())
 }
 
 /// The build ids of every host serving a pipe with this build's prefix.
@@ -449,7 +446,7 @@ fn running_builds() -> Vec<String> {
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let build = name.strip_prefix(proto::PIPE_PREFIX)?.to_string();
+            let build = name.strip_prefix(&pipe_prefix())?.to_string();
             is_build_id(&build).then_some(build)
         })
         .collect();
@@ -540,6 +537,7 @@ fn launch_host(exe: &Path, log: &Path) -> Result<(), String> {
     cmd.arg("--detach")
         .arg("--log")
         .arg(log)
+        .args(own_pipe())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -558,6 +556,16 @@ fn launch_host(exe: &Path, log: &Path) -> Result<(), String> {
     }
     logging::log("PTYHOST launcher started the host");
     Ok(())
+}
+
+/// The arguments that give a host its pipe name, when that is not the host's own
+/// default. Only a debug dock with an instance name needs them.
+fn own_pipe() -> Vec<String> {
+    let name = pipe_name(proto::BUILD_ID);
+    if name == proto::pipe_name(proto::BUILD_ID) {
+        return Vec::new();
+    }
+    vec!["--pipe".to_string(), name]
 }
 
 /// Every host this UI is connected to.
@@ -655,29 +663,6 @@ mod tests {
         assert!(!is_build_id("test-1234"));
         assert!(!is_build_id("0123456789ABCDEF"));
         assert!(!is_build_id("0123456789abcde"));
-    }
-
-    #[test]
-    fn replay_gate_drops_stale_output_and_sends_the_ring_once() {
-        let mut gate = ReplayGate::waiting_for(7);
-        // Output from an earlier subscription, then the ring, both before
-        // `Subscribed`: only the ring may reach the channel.
-        assert_eq!(gate.output(b"stale".to_vec()), None);
-        assert_eq!(gate.output(b"ring".to_vec()), None);
-        // A `Subscribed` for some other request releases nothing.
-        assert_eq!(gate.subscribed(6), None);
-        assert_eq!(gate.subscribed(7), Some(b"ring".to_vec()));
-        // Live output passes straight through afterwards.
-        assert_eq!(gate.output(b"live".to_vec()), Some(b"live".to_vec()));
-        assert_eq!(gate.subscribed(7), None);
-    }
-
-    #[test]
-    fn replay_gate_sends_nothing_for_an_empty_ring() {
-        let mut gate = ReplayGate::waiting_for(1);
-        assert_eq!(gate.output(Vec::new()), None);
-        assert_eq!(gate.subscribed(1), None);
-        assert_eq!(gate.output(b"x".to_vec()), Some(b"x".to_vec()));
     }
 
     #[test]

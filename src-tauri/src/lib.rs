@@ -24,6 +24,7 @@ mod repo;
 // Public so `examples/usage_probe.rs` can drive the production refresh path
 // end-to-end (a costly-to-fake ConPTY + real-claude flow; see that file).
 pub mod refresh;
+mod remote;
 mod settings;
 mod state;
 mod term;
@@ -244,11 +245,19 @@ pub fn run() {
             commands::settings::save_default_layout,
             commands::settings::reset_layout,
             commands::settings::toggle_settings,
+            commands::remote::remote_list,
+            commands::remote::remote_attach,
+            commands::remote::remote_detach,
+            commands::remote::remote_write,
+            commands::remote::remote_resize,
+            commands::remote::remote_take_size,
+            commands::remote::remote_reconnect,
             commands::term::term_create,
             commands::term::term_drag_create,
             commands::term::term_close,
             commands::term::term_write,
             commands::term::term_resize,
+            commands::term::term_take_size,
             commands::term::term_attach,
             commands::term::term_select,
             commands::term::term_rename,
@@ -376,6 +385,11 @@ pub fn run() {
             app.manage(term::TermManager::new(app.handle(), &shell_pids));
             app.manage(shell_pids.clone());
             app.state::<term::TermManager>().reattach(app.handle(), &shell_pids);
+            // Docks on other PCs. Neither line does anything until the user
+            // sets one up.
+            app.manage(remote::client::RemoteManager::new(settings::read(app.handle()).remote_pcs));
+            app.state::<remote::client::RemoteManager>().start(app.handle());
+            remote::server::start(app.handle());
 
             // Hidden usage-refresh session: the manager the `refresh_usage`
             // command drives, plus the registry of its session ids the watcher
@@ -697,7 +711,7 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     let mut context = tauri::generate_context!();
     #[cfg(debug_assertions)]
     {
-        context.config_mut().identifier = devbuild::IDENTIFIER.to_string();
+        context.config_mut().identifier = format!("{}{}", devbuild::IDENTIFIER, devbuild::instance());
         context.package_info_mut().name = devbuild::PRODUCT_NAME.to_string();
     }
     context

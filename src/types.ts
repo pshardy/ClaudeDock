@@ -113,13 +113,48 @@ export interface TermInfo {
   /** Whether the viewport is linked to the dock while this terminal is
    *  selected: dragging either window moves both. New terminals start linked. */
   linked: boolean;
+  /** Rows and columns to show the terminal at, while a dock on another PC
+   *  decides its size. Absent when this window decides. */
+  imposed_size?: [number, number];
 }
 
 /** Whole-state payload both webviews mirror. Mirrors `term::TerminalsPayload`. */
 export interface TerminalsPayload {
   terminals: TermInfo[];
-  /** The terminal shown in the viewport window, or null when it's hidden. */
+  /** The terminal shown in the viewport window, or null when it's hidden. It
+   *  is the id of a terminal in `terminals`, or the `key` of a remote one. */
   selected: string | null;
+  /** The link flag of the selected terminal when it is on another PC. */
+  remote_linked: boolean | null;
+}
+
+/** A terminal of a dock on another PC. Mirrors `remote::client::TermView`. */
+export interface RemoteTerm {
+  /** What `term_select` takes to show it. */
+  key: string;
+  /** Its id on that PC. */
+  id: string;
+  title: string;
+  /** The folder on that PC. Only for display. */
+  cwd: string;
+  alive: boolean;
+  exit_code: number | null;
+  created_at: number;
+  imposed_size: [number, number] | null;
+}
+
+/** A PC whose dock this one connects to. Mirrors `remote::client::PcView`. */
+export interface RemotePcView {
+  id: string;
+  name: string;
+  status: "connecting" | "connected" | "unreachable";
+  /** Why the last attempt to connect failed. */
+  error: string | null;
+  /** When the PC last sent anything (epoch ms), or null before the first
+   *  connection. Up to date only while it isn't connected. */
+  last_contact: number | null;
+  /** The last known terminals, also while it isn't connected. */
+  terminals: RemoteTerm[];
 }
 
 /** One place in the back/forward history: a dock terminal, or the external
@@ -252,6 +287,10 @@ export interface AppSettings {
    *  viewport, or null until one is saved. Written only by the
    *  `save_default_layout` command, never through `set_settings`. */
   defaultLayout: DefaultLayout | null;
+  /** Let docks on other PCs show and use this dock's terminals. */
+  remoteAccess: boolean;
+  /** The other PCs whose docks this one connects to. */
+  remotePcs: { id: string; name: string; command: string[] }[];
 }
 
 /** A window rectangle in physical pixels. Mirrors the Rust `placement::Rect`. */

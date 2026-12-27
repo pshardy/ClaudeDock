@@ -28,6 +28,23 @@ pub const IDENTIFIER: &str = "com.claudedock.devbuild";
 #[cfg(debug_assertions)]
 pub const PRODUCT_NAME: &str = "ClaudeDock Dev";
 
+/// Tells several debug docks on one PC apart. It is `-` and the value of
+/// `CLAUDE_DOCK_DEV_INSTANCE`, or empty without that variable. It is part of the
+/// bundle identifier and of the names of the PTY host's pipe and the pipe for
+/// other docks. Two instances then share no terminals, settings or logs, and
+/// one can connect to the other like a dock on another PC. The hook pipe has
+/// one name, so only the instance started first gets hook events. Letters and
+/// digits only; other characters are dropped.
+#[cfg(debug_assertions)]
+pub fn instance() -> &'static str {
+    static SUFFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SUFFIX.get_or_init(|| {
+        let name = std::env::var("CLAUDE_DOCK_DEV_INSTANCE").unwrap_or_default();
+        let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        if name.is_empty() { name } else { format!("-{name}") }
+    })
+}
+
 /// Bundle identifier of the release build, from tauri.conf.json. A debug build
 /// uses it to find the release build's app data directory.
 #[cfg(debug_assertions)]

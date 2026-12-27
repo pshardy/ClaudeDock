@@ -79,6 +79,12 @@ pub struct Settings {
     /// at this viewport's offset from the panel. Not part of `SettingsPatch`,
     /// because `set_default_layout` is its only writer.
     pub default_layout: Option<DefaultLayout>,
+    /// Let docks on other PCs show and use this dock's terminals. Default off.
+    /// Read at startup.
+    pub remote_access: bool,
+    /// The other PCs whose docks this one connects to. Read at startup.
+    #[serde(deserialize_with = "crate::remote::lenient_pcs")]
+    pub remote_pcs: Vec<crate::remote::RemotePc>,
 }
 
 /// The visible rects (DWM extended frame bounds) of the panel and the terminal
@@ -137,6 +143,8 @@ impl Default for Settings {
             session_order: SESSION_ORDER_AUTO.to_string(),
             show_session_model: false,
             default_layout: None,
+            remote_access: false,
+            remote_pcs: Vec::new(),
         }
     }
 }

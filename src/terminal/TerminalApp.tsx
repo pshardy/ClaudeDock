@@ -18,16 +18,18 @@
 // the PTY properly. The size is shared by all panes and persisted. While the
 // media viewer is open, Ctrl+wheel zooms the image or video there instead.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { Link2, Link2Off } from "lucide-react";
-import { XtermPane, type XtermPaneHandle } from "./XtermPane";
+import { XtermPane, type PaneTerminal, type XtermPaneHandle } from "./XtermPane";
+import { localWire, remoteWire } from "./wire";
 import { ConversationBar } from "./ConversationBar";
 import { MediaStrip } from "./MediaStrip";
 import { MediaViewer } from "./MediaViewer";
 import { MediaPreview } from "./MediaPreview";
 import { useTerminals } from "@/store/terminals";
+import { useRemote, useRemoteSync } from "@/store/remote";
 import { seedWithRetry } from "@/lib/seed";
 import { useMouseNav } from "@/lib/useMouseNav";
 import { useMedia, useMediaSync } from "@/store/media";
@@ -51,6 +53,29 @@ function isBrowserAccelerator(e: KeyboardEvent): boolean {
   return false;
 }
 
+/** One terminal's pane, with the connection to its terminal. `pc` is the other
+ *  PC's id, or null for a terminal of this dock. */
+function TerminalPane({
+  pc,
+  remoteId,
+  term,
+  ...rest
+}: {
+  pc: string | null;
+  remoteId?: string;
+  term: PaneTerminal;
+  selected: boolean;
+  fontSize: number;
+  onAtLatestChange: (atLatest: boolean) => void;
+  ref?: Ref<XtermPaneHandle>;
+}) {
+  const wire = useMemo(
+    () => (pc !== null && remoteId ? remoteWire(pc, remoteId) : localWire(term.id)),
+    [pc, remoteId, term.id],
+  );
+  return <XtermPane term={term} wire={wire} {...rest} />;
+}
+
 export default function TerminalApp() {
   const terminals = useTerminals((s) => s.terminals);
   const selected = useTerminals((s) => s.selected);
@@ -62,6 +87,7 @@ export default function TerminalApp() {
   // reserved on the first fit. Otherwise the grid would resize once on load.
   const mediaStrip = useSettings((s) => s.settings?.mediaStrip ?? "expanded");
   useMediaSync();
+  useRemoteSync();
   useMouseNav();
 
   useEffect(() => {
@@ -118,7 +144,22 @@ export default function TerminalApp() {
     };
   }, []);
 
-  const current = terminals.find((t) => t.id === selected) ?? null;
+  const pcs = useRemote((s) => s.pcs);
+  const remoteLinked = useTerminals((s) => s.remoteLinked);
+  const local = terminals.find((t) => t.id === selected) ?? null;
+  const remotePc = pcs.find((p) => p.terminals.some((t) => t.key === selected)) ?? null;
+  const remoteTerm = remotePc?.terminals.find((t) => t.key === selected) ?? null;
+  /** The selected terminal, from this PC or another one. */
+  const current = local
+    ? { id: local.id, title: local.title, place: shortPath(local.cwd), linked: local.linked }
+    : remotePc && remoteTerm
+      ? {
+          id: remoteTerm.key,
+          title: remoteTerm.title,
+          place: `${remotePc.name} · ${shortPath(remoteTerm.cwd)}`,
+          linked: remoteLinked,
+        }
+      : null;
   /** The pane of the selected terminal. */
   const paneRef = useRef<XtermPaneHandle>(null);
   /** Whether the selected terminal is scrolled to the bottom. */
@@ -162,7 +203,7 @@ export default function TerminalApp() {
           </h1>
           {current && (
             <span className="min-w-0 truncate text-xs text-muted-foreground">
-              {shortPath(current.cwd)}
+              {current.place}
             </span>
           )}
         </div>
@@ -194,10 +235,11 @@ export default function TerminalApp() {
           </button>
         </div>
       </header>
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-col">
         {terminals.map((t) => (
-          <XtermPane
+          <TerminalPane
             key={t.id}
+            pc={null}
             ref={t.id === selected ? paneRef : undefined}
             term={t}
             selected={t.id === selected}
@@ -205,6 +247,27 @@ export default function TerminalApp() {
             onAtLatestChange={setAtLatest}
           />
         ))}
+        {pcs.flatMap((pc) =>
+          pc.terminals.map((t) => (
+            <TerminalPane
+              key={t.key}
+              pc={pc.id}
+              remoteId={t.id}
+              ref={t.key === selected ? paneRef : undefined}
+              term={{ ...t, id: t.key }}
+              selected={t.key === selected}
+              fontSize={fontSize}
+              onAtLatestChange={setAtLatest}
+            />
+          )),
+        )}
+        {remotePc && remotePc.status !== "connected" && (
+          // Over the terminal, so it doesn't change the terminal's size.
+          <div className="absolute inset-x-0 bottom-0 border-t border-border bg-background/95 px-3 py-1.5 text-xs text-muted-foreground">
+            {remotePc.name} isn't reachable. The terminal keeps running there. Typing works again
+            once the connection is back.
+          </div>
+        )}
       </div>
       {current && (
         <ConversationBar
@@ -213,7 +276,7 @@ export default function TerminalApp() {
           onStepMessage={(direction) => paneRef.current?.stepMessage(direction)}
         />
       )}
-      {current && <MediaStrip terminalId={current.id} mode={mediaStrip} />}
+      {local && <MediaStrip terminalId={local.id} mode={mediaStrip} />}
       {current && <MediaViewer />}
       <MediaPreview />
     </main>

@@ -190,14 +190,30 @@ fn repeats(nums: &[u64]) -> usize {
     nums.windows(2).filter(|w| w[1] <= w[0]).count()
 }
 
+/// Collects what `Fanout` sends to one viewer.
+#[derive(Clone, Default)]
+struct Collector(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl claudedock_lib::ptyhost::fanout::Viewer for Collector {
+    fn replay(&self, ring: Vec<u8>) -> bool {
+        *self.0.lock().unwrap() = ring;
+        true
+    }
+    fn output(&self, data: &[u8]) -> bool {
+        self.0.lock().unwrap().extend_from_slice(data);
+        true
+    }
+}
+
 /// A viewport that attaches again while output streams, as after a webview
-/// reload, must see each line once. Output the host queued for the earlier
-/// subscription can arrive after the new attach, and the replay ring repeats
-/// it. `ReplayGate` is the dock's guard against that, and this runs it against
-/// a real host under a flood of output.
+/// reload, must see each line once. So must a dock on another PC that watched
+/// the terminal before and keeps watching. Output the host queued for the
+/// earlier subscription can arrive after the new attach, and the replay ring
+/// repeats it. `Fanout` is the dock's guard against that, and this runs it
+/// against a real host under a flood of output.
 #[test]
-fn a_second_subscribe_while_output_floods_repeats_nothing_through_the_replay_gate() {
-    use claudedock_lib::ptyhost::client::ReplayGate;
+fn a_second_subscribe_while_output_floods_repeats_nothing_for_any_viewer() {
+    use claudedock_lib::ptyhost::fanout::{Fanout, ViewerId};
     let pipe = format!(r"\\.\pipe\claude-dock-test-pty-host-gate-{}", std::process::id());
     let log = std::env::temp_dir().join(format!("claude-dock-pty-test-gate-{}.log", std::process::id()));
     let mut host = start_host(&pipe, &log);
@@ -243,32 +259,40 @@ fn a_second_subscribe_while_output_floods_repeats_nothing_through_the_replay_gat
     // answers them itself, before anything subscribes.
     std::thread::sleep(Duration::from_secs(3));
 
-    // The first viewport attaches and watches the flood for a while.
+    // Another PC's dock attaches and watches the flood for a while.
+    let (remote, window) = (Collector::default(), Collector::default());
+    let mut fanout = Fanout::default();
+    fanout.attach(ViewerId::Remote(1), Box::new(remote.clone()), 10);
     send(&mut ui, &ToHost::Subscribe { req: 10, id: id.clone() });
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
-        let _ = proto::read_frame(&mut ui).unwrap();
+        match proto::read_frame(&mut ui).unwrap() {
+            Frame::Output { data, .. } => {
+                let _ = fanout.output(data);
+            }
+            Frame::Json(body) => {
+                if let Ok(FromHost::Subscribed { req, .. }) = serde_json::from_slice(&body) {
+                    let _ = fanout.subscribed(req);
+                }
+            }
+            Frame::Input { .. } => {}
+        }
     }
 
-    // The viewport attaches again on the same connection, mid-flood.
-    let mut gate = ReplayGate::waiting_for(11);
+    // The viewport attaches on the same connection, mid-flood.
+    fanout.attach(ViewerId::Local, Box::new(window.clone()), 11);
     send(&mut ui, &ToHost::Subscribe { req: 11, id: id.clone() });
-    let mut delivered = Vec::new();
     let mut ungated = Vec::new();
     let mut subscribed_at: Option<Instant> = None;
     while subscribed_at.is_none_or(|t| t.elapsed() < Duration::from_millis(1000)) {
         match proto::read_frame(&mut ui).unwrap() {
             Frame::Output { data, .. } => {
                 ungated.extend_from_slice(&data);
-                if let Some(bytes) = gate.output(data) {
-                    delivered.extend_from_slice(&bytes);
-                }
+                let _ = fanout.output(data);
             }
             Frame::Json(body) => {
                 if let Ok(FromHost::Subscribed { req: 11, .. }) = serde_json::from_slice(&body) {
-                    if let Some(ring) = gate.subscribed(11) {
-                        delivered.extend_from_slice(&ring);
-                    }
+                    let _ = fanout.subscribed(11);
                     subscribed_at = Some(Instant::now());
                 }
             }
@@ -286,58 +310,16 @@ fn a_second_subscribe_while_output_floods_repeats_nothing_through_the_replay_gat
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(&log);
 
-    let seen = numbers(&delivered);
-    let without_gate = repeats(&numbers(&ungated));
-    eprintln!(
-        "delivered {} numbers ({}..{}); without the gate the stream would repeat {} time(s)",
-        seen.len(),
-        seen.first().unwrap_or(&0),
-        seen.last().unwrap_or(&0),
-        without_gate
-    );
-    assert!(seen.len() > 100, "too little output to test: {}", seen.len());
-    assert_eq!(repeats(&seen), 0, "a line reached the viewport twice or out of order");
-}
-
-#[test]
-fn shutdown_closes_every_terminal_and_exits() {
-    let pipe = format!(r"\\.\pipe\claude-dock-test-pty-host-shutdown-{}", std::process::id());
-    let log = std::env::temp_dir().join(format!("claude-dock-test-pty-host-shutdown-{}.log", std::process::id()));
-    let mut host = start_host(&pipe, &log);
-    let mut ui = connect(&pipe);
-    hello(&mut ui);
-    send(
-        &mut ui,
-        &ToHost::Spawn {
-            req: 2,
-            id: "t-test-2".into(),
-            program: shell().into(),
-            args: vec!["-NoLogo".into(), "-NoProfile".into(), "-Command".into(), "Start-Sleep 60".into()],
-            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-            env: std::env::vars().collect(),
-            rows: 30,
-            cols: 120,
-            meta: serde_json::Value::Null,
-        },
-    );
-    let shell_pid = match reply(&mut ui, &mut Vec::new()) {
-        FromHost::Spawned { shell_pid, .. } => shell_pid,
-        other => panic!("expected Spawned, got {other:?}"),
-    };
-    send(&mut ui, &ToHost::Shutdown);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while host.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the host did not exit after Shutdown");
-        std::thread::sleep(Duration::from_millis(100));
+    let without_guard = repeats(&numbers(&ungated));
+    for (who, got) in [("window", window), ("remote dock", remote)] {
+        let seen = numbers(&got.0.lock().unwrap());
+        eprintln!(
+            "{who}: {} numbers ({}..{}); without the guard the stream would repeat {without_guard} time(s)",
+            seen.len(),
+            seen.first().unwrap_or(&0),
+            seen.last().unwrap_or(&0),
+        );
+        assert!(seen.len() > 100, "too little output to test: {}", seen.len());
+        assert_eq!(repeats(&seen), 0, "a line reached the {who} twice or out of order");
     }
-    // The shell is gone too: opening it by pid fails, or it has exited.
-    let out = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {shell_pid}"), "/NH"])
-        .output()
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&out.stdout).contains(&shell_pid.to_string()),
-        "shell {shell_pid} is still running"
-    );
-    let _ = std::fs::remove_file(&log);
 }

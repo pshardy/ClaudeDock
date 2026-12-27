@@ -101,7 +101,7 @@ $releaseDataDir = Join-Path $env:APPDATA 'com.claudedock.dev'
 $claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
 $appExe = 'claudedock.exe'
 $hostExe = 'claude-dock-pty-host.exe'
-$helpers = @('claude-dock-ctl.exe', 'claude-dock-hook.exe')
+$helpers = @('claude-dock-ctl.exe', 'claude-dock-hook.exe', 'claude-dock-remote.exe')
 
 function Write-Step([string]$text) {
     Write-Host "== $text" -ForegroundColor Cyan
@@ -385,7 +385,7 @@ if (-not $SkipBuild -and -not $UseStaged -and -not $DryRun) {
             if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed. If dev.bat is running, stop it and try again.' }
 
             # `tauri build` runs `cargo build --bins`, which builds the app with
-            # its embedded page and also the PTY host and the two helpers. Do
+            # its embedded page and also the PTY host and the three helpers. Do
             # not add a separate `cargo build` for them. It would run without
             # the Cargo feature `tauri/custom-protocol` that `tauri build`
             # turns on, so it would compile the whole crate a second time. If

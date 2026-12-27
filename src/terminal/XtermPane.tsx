@@ -25,7 +25,7 @@
 // repaints the whole screen on every resize, so we batch the storm.
 
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
@@ -33,12 +33,12 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import type { IDecoration, IMarker } from "@xterm/xterm";
-import type { TermInfo } from "@/types";
 import { useMedia } from "@/store/media";
 import { filePathLinks } from "./fileLinks";
 import { findMediaLine, mediaLinks, namedItem } from "./mediaLinks";
 import { previewEnter, previewLeave } from "./MediaPreview";
 import { stepUserMessage, type MessageRows } from "./userMessages";
+import type { Grid, Wire } from "./wire";
 
 /** Background of the terminal rows that refer to the hovered thumbnail. The
  *  decoration API takes only #RRGGBB, so this is a fixed dark blue that keeps
@@ -84,6 +84,16 @@ const THEME = {
 
 const RESIZE_DEBOUNCE_MS = 50;
 
+/** The terminal a pane shows, from this PC or another one. */
+export interface PaneTerminal {
+  /** Unique among all panes. */
+  id: string;
+  cwd: string;
+  alive: boolean;
+  exit_code: number | null;
+  imposed_size?: [number, number] | null;
+}
+
 /** How much history a pane keeps, in TERMINAL ROWS — not in lines of output.
  *  A wrapped line costs one row per screen width it spans, so in a pane this
  *  narrow a long block of prose burns rows several times faster than it reads.
@@ -104,10 +114,11 @@ const SCROLLBACK_ROWS = 20000;
  *  PowerShell), so no image bytes ever cross the PTY and we only have to send
  *  the keystroke. Written straight to the PTY rather than via term.paste, which
  *  would wrap the escape sequence in bracketed-paste markers. */
-function pasteFromClipboard(term: Terminal, id: string) {
+function pasteFromClipboard(term: Terminal, wire: Wire) {
   void invoke<boolean>("clipboard_has_image")
     .then((hasImage) => {
-      if (hasImage) return invoke("term_write", { id, data: "\x1bv" });
+      // Claude on another PC would read the clipboard there.
+      if (hasImage && !wire.remote) return wire.write("\x1bv");
       return readText().then((text) => {
         if (text) term.paste(text);
       });
@@ -160,7 +171,10 @@ interface Handles {
    *  the cursor up a number of rows that depends on the terminal's size. In a
    *  grid of another size, such as xterm's initial 80x24, the redraw lands on
    *  the wrong rows, and old copies of the text stay in the scrollback. */
-  attach: () => void;
+  attach: (grid: Grid) => void;
+  /** Matches the grid to the pane, or to the size that a dock on another PC
+   *  decides, and reports the pane's own size to the backend either way. */
+  sizeToPane: () => void;
 }
 
 /** Highlights `rows` for MESSAGE_FLASH_MS. Returns a function that removes the
@@ -205,12 +219,15 @@ export interface XtermPaneHandle {
 
 export function XtermPane({
   term: info,
+  wire,
   selected,
   fontSize,
   onAtLatestChange,
   ref,
 }: {
-  term: TermInfo;
+  term: PaneTerminal;
+  /** Must stay the same object for as long as the pane exists. */
+  wire: Wire;
   selected: boolean;
   /** Shared, user-zoomable size (Ctrl+=/−/0 in TerminalApp); changing it
    *  reflows the PTY via the same fit→resize path a window resize takes. */
@@ -223,6 +240,9 @@ export function XtermPane({
   const hostRef = useRef<HTMLDivElement>(null);
   const handlesRef = useRef<Handles | null>(null);
   const debounceRef = useRef<number>(0);
+  const imposed = info.imposed_size;
+  const imposedRef = useRef(imposed);
+  imposedRef.current = imposed;
   /** The message that stepMessage last went to, and its highlight. */
   const stepRef = useRef<{ marker: IMarker; removeFlash: () => void } | null>(null);
   const clearStep = () => {
@@ -238,6 +258,11 @@ export function XtermPane({
 
     if (!handlesRef.current) {
       // First time this terminal is shown: build the emulator and wire the PTY.
+      // A path in another PC's terminal belongs to that PC, so only web links
+      // open here, and no path is looked up.
+      const open = (event: MouseEvent, uri: string) => {
+        if (!wire.remote || /^https?:\/\//i.test(uri)) openLink(event, uri, info.cwd);
+      };
       const term = new Terminal({
         fontFamily: FONT_STACK,
         fontSize,
@@ -251,51 +276,53 @@ export function XtermPane({
         // not http(s), which includes a bare relative path. openLink filters
         // the schemes itself.
         linkHandler: {
-          activate: (event, uri) => openLink(event, uri, info.cwd),
+          activate: (event, uri) => open(event, uri),
           allowNonHttpProtocols: true,
         },
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
-      term.loadAddon(new WebLinksAddon((event, uri) => openLink(event, uri, info.cwd)));
-      // Before filePathLinks: xterm prefers the earlier provider's link, so
-      // `Read(shot.png)` opens the viewer rather than the file.
-      term.registerLinkProvider(
-        mediaLinks(
-          term,
-          () => useMedia.getState().byTerminal[info.id]?.items ?? [],
-          info.cwd,
-          {
-            hover: (item) => useMedia.getState().setHoveredFromText(item.id),
-            leave: () => useMedia.getState().setHoveredFromText(null),
-            open: (item) => {
-              const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
-              const index = items.findIndex((i) => i.id === item.id);
-              if (index >= 0) useMedia.getState().openViewer(info.id, index);
+      term.loadAddon(new WebLinksAddon(open));
+      if (!wire.remote) {
+        // Before filePathLinks: xterm prefers the earlier provider's link, so
+        // `Read(shot.png)` opens the viewer rather than the file.
+        term.registerLinkProvider(
+          mediaLinks(
+            term,
+            () => useMedia.getState().byTerminal[info.id]?.items ?? [],
+            info.cwd,
+            {
+              hover: (item) => useMedia.getState().setHoveredFromText(item.id),
+              leave: () => useMedia.getState().setHoveredFromText(null),
+              open: (item) => {
+                const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
+                const index = items.findIndex((i) => i.id === item.id);
+                if (index >= 0) useMedia.getState().openViewer(info.id, index);
+              },
             },
-          },
-        ),
-      );
-      term.registerLinkProvider(
-        filePathLinks(
-          term,
-          (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
-          (event, text) => openLink(event, text, info.cwd),
-          {
-            enter: (event, text) => {
-              previewEnter(event, text, info.cwd);
-              // A video or image path also highlights its thumbnail in the strip.
-              const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
-              const named = namedItem(items, text, info.cwd);
-              if (named) useMedia.getState().setHoveredFromText(named.id);
+          ),
+        );
+        term.registerLinkProvider(
+          filePathLinks(
+            term,
+            (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
+            (event, text) => openLink(event, text, info.cwd),
+            {
+              enter: (event, text) => {
+                previewEnter(event, text, info.cwd);
+                // A video or image path also highlights its thumbnail in the strip.
+                const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
+                const named = namedItem(items, text, info.cwd);
+                if (named) useMedia.getState().setHoveredFromText(named.id);
+              },
+              leave: () => {
+                previewLeave();
+                useMedia.getState().setHoveredFromText(null);
+              },
             },
-            leave: () => {
-              previewLeave();
-              useMedia.getState().setHoveredFromText(null);
-            },
-          },
-        ),
-      );
+          ),
+        );
+      }
       term.open(host);
       try {
         term.loadAddon(new WebglAddon());
@@ -326,7 +353,7 @@ export function XtermPane({
           (e.ctrlKey && !e.altKey && k === "v") ||
           (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Insert")
         ) {
-          pasteFromClipboard(term, info.id);
+          pasteFromClipboard(term, wire);
           return handled();
         }
 
@@ -350,7 +377,7 @@ export function XtermPane({
         // so we write LF straight to the PTY. NOT via term.paste, which rewrites
         // \n to \r and would therefore submit.
         if (e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey) {
-          void invoke("term_write", { id: info.id, data: "\n" });
+          void wire.write("\n").catch(() => {});
           return handled();
         }
 
@@ -366,7 +393,7 @@ export function XtermPane({
           copySelection(term);
           term.clearSelection();
         } else {
-          pasteFromClipboard(term, info.id);
+          pasteFromClipboard(term, wire);
         }
       });
 
@@ -375,23 +402,51 @@ export function XtermPane({
         // message again. Other escape sequences are ignored, because xterm also
         // sends focus reports and replies to queries through onData.
         if (!data.startsWith("\x1b") || data.startsWith("\x1b[200~")) clearStep();
-        void invoke("term_write", { id: info.id, data }).catch(() => {});
+        void wire.write(data).catch(() => {});
       });
 
-      // Raw PTY bytes arrive as ArrayBuffers; the ring-buffer backlog is the
-      // first message, so a late first view (or a reload) redraws history.
       let attached = false;
-      const attach = () => {
+      const attach = (grid: Grid) => {
         if (attached) return;
         attached = true;
-        const channel = new Channel<ArrayBuffer>();
-        channel.onmessage = (buf) => {
-          term.write(new Uint8Array(buf));
-        };
-        void invoke("term_attach", { id: info.id, channel }).catch(() => {});
+        void wire.attach(term, grid).catch(() => {});
       };
 
-      handlesRef.current = { term, fit, attach };
+      let lastOwn: Grid | undefined;
+      const sizeToPane = () => {
+        const el = hostRef.current;
+        const imposed = imposedRef.current;
+        if (!el || el.clientWidth === 0 || el.clientHeight === 0) {
+          // A hidden host has no size to fit to, and the next show refits. But
+          // the pane still receives output, so its grid must follow a size that
+          // another window decides, and go back when this one decides again.
+          if (attached && imposed) term.resize(imposed[1], imposed[0]);
+          else if (attached && lastOwn) term.resize(lastOwn.cols, lastOwn.rows);
+          return;
+        }
+        let own: Grid | undefined;
+        try {
+          if (imposed) {
+            own = fit.proposeDimensions();
+            term.resize(imposed[1], imposed[0]);
+            // If the grid is higher than the pane, show its bottom, because
+            // Claude's input is there. The row heights are known after a frame.
+            requestAnimationFrame(() => {
+              el.scrollTop = el.scrollHeight;
+            });
+          } else {
+            fit.fit();
+            own = { rows: term.rows, cols: term.cols };
+          }
+        } catch {
+          // Output in a grid of the wrong size is better than a blank pane.
+        }
+        lastOwn = own ?? lastOwn;
+        attach(own ?? { rows: term.rows, cols: term.cols });
+        if (own) void wire.resize({ rows: own.rows, cols: own.cols }).catch(() => {});
+      };
+
+      handlesRef.current = { term, fit, attach, sizeToPane };
     }
 
     const handles = handlesRef.current;
@@ -402,25 +457,10 @@ export function XtermPane({
     }
     const scheduleFit = () => {
       window.clearTimeout(debounceRef.current);
-      debounceRef.current = window.setTimeout(() => {
-        const h = handlesRef.current;
-        const el = hostRef.current;
-        // A hidden host has no size to fit to. The next show refits.
-        if (!h || !el || el.clientWidth === 0 || el.clientHeight === 0) return;
-        try {
-          h.fit.fit();
-        } catch {
-          // Output in a grid of the wrong size is better than a blank pane.
-          h.attach();
-          return;
-        }
-        h.attach();
-        void invoke("term_resize", {
-          id: info.id,
-          rows: h.term.rows,
-          cols: h.term.cols,
-        }).catch(() => {});
-      }, RESIZE_DEBOUNCE_MS);
+      debounceRef.current = window.setTimeout(
+        () => handlesRef.current?.sizeToPane(),
+        RESIZE_DEBOUNCE_MS,
+      );
     };
 
     // Fit once the flex layout has settled, then track window resizes.
@@ -434,7 +474,21 @@ export function XtermPane({
       ro.disconnect();
       window.clearTimeout(debounceRef.current);
     };
-  }, [selected, info.id, fontSize]);
+  }, [selected, info.id, wire, fontSize]);
+
+  // Another PC's dock took over the size, changed it, or gave it back.
+  const imposedKey = imposed?.join("x");
+  const knownImposed = useRef(imposedKey);
+  useEffect(() => {
+    if (knownImposed.current === imposedKey) return;
+    knownImposed.current = imposedKey;
+    handlesRef.current?.sizeToPane();
+  }, [imposedKey]);
+
+  /** The user works here, so this window decides the size again. */
+  const takeSize = () => {
+    if (imposedRef.current) void wire.takeSize().catch(() => {});
+  };
 
   useImperativeHandle(ref, () => ({
     stepMessage: (direction) => {
@@ -503,14 +557,24 @@ export function XtermPane({
   // Terminal removed from the list (closed): release the emulator.
   useEffect(() => {
     return () => {
+      if (handlesRef.current) wire.detach();
       handlesRef.current?.term.dispose();
       handlesRef.current = null;
     };
   }, []);
 
   return (
-    <div className={selected ? "relative min-h-0 flex-1 p-1.5" : "hidden"}>
-      <div ref={hostRef} className="h-full w-full" />
+    <div
+      className={selected ? "relative min-h-0 flex-1 p-1.5" : "hidden"}
+      onPointerDownCapture={takeSize}
+      onKeyDownCapture={takeSize}
+    >
+      <div ref={hostRef} className={imposed ? "h-full w-full overflow-auto" : "h-full w-full"} />
+      {imposed && (
+        <div className="absolute right-3 top-2 rounded border border-border bg-background/90 px-2 py-1 text-xs text-muted-foreground">
+          Sized for another window. Click here to fit it to this one.
+        </div>
+      )}
       {!info.alive && (
         <div className="absolute inset-x-0 bottom-0 border-t border-border bg-background/95 px-3 py-1.5 text-xs text-muted-foreground">
           Process exited

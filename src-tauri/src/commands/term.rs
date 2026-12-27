@@ -3,6 +3,7 @@
 // write/resize/attach. All real work (PTY lifecycle, placement, emits) lives
 // in the term module; commands just express the intent.
 
+use crate::ptyhost::fanout::ViewerId;
 use crate::term::{ShellPids, Startup, TermInfo, TermManager, TerminalsPayload};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, State};
@@ -61,12 +62,20 @@ pub fn term_write(mgr: State<'_, TermManager>, id: String, data: String) -> Resu
 
 #[tauri::command]
 pub fn term_resize(
+    app: AppHandle,
     mgr: State<'_, TermManager>,
     id: String,
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
-    mgr.resize(&id, rows, cols)
+    mgr.resize(&app, &id, ViewerId::Local, (rows, cols))
+}
+
+/// The user clicked or typed in the viewport while a dock on another PC decided
+/// this terminal's size. The viewport decides it from here on.
+#[tauri::command]
+pub fn term_take_size(app: AppHandle, mgr: State<'_, TermManager>, id: String) -> Result<(), String> {
+    mgr.mark_used(&app, &id, ViewerId::Local)
 }
 
 /// Bind the viewport's output channel for one terminal. The ring-buffer

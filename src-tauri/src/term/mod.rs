@@ -36,10 +36,12 @@
 // survives webview reloads.
 
 pub mod placement;
+pub mod size;
 
 use crate::logging;
 use crate::nav::{self, NavEntry};
 use crate::ptyhost::client::{HostConn, HostEvent, Hosts};
+use crate::ptyhost::fanout::{Viewer, ViewerId};
 use portable_pty::CommandBuilder;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -112,6 +114,10 @@ pub struct TermInfo {
     /// each window drags alone and the viewport reopens where it was left. New
     /// terminals start linked. The flag lives only as long as the terminal.
     pub linked: bool,
+    /// The rows and columns the viewport must show this terminal at, while a
+    /// dock on another PC decides its size (see `size`). `None` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imposed_size: Option<size::Grid>,
 }
 
 /// The visible rects of the viewport and the panel, recorded the last time
@@ -128,7 +134,11 @@ struct ViewportMemory {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TerminalsPayload {
     pub terminals: Vec<TermInfo>,
+    /// The id of a terminal in `terminals`, or the key of a terminal on
+    /// another PC.
     pub selected: Option<String>,
+    /// The link flag of the selected terminal, when it is on another PC.
+    pub remote_linked: Option<bool>,
 }
 
 struct Term {
@@ -139,6 +149,7 @@ struct Term {
     geometry: Option<ViewportMemory>,
     /// The `meta` last sent to the host, so `sync_meta` sends only changes.
     sent_meta: Option<serde_json::Value>,
+    size: size::SizeShare,
 }
 
 /// What the dock stores with each terminal on its PTY host, so a restarted UI
@@ -200,7 +211,28 @@ struct TermState {
     /// order of its own, so this is where the panel's row order lives; the user
     /// rewrites it by dragging rows. `payload()` is the only reader.
     order: Vec<String>,
+    /// The terminal the viewport shows: a key of `terms`, or the key of a
+    /// terminal on another PC (`remote::view_key`).
     selected: Option<String>,
+    /// How the viewport shows the terminals of other PCs, by view key. An entry
+    /// is added when one is first selected.
+    remote_views: HashMap<String, RemoteView>,
+}
+
+/// The viewport state of a terminal on another PC. It is kept in memory only.
+struct RemoteView {
+    linked: bool,
+    geometry: Option<ViewportMemory>,
+}
+
+impl TermState {
+    /// The link flag and the remembered geometry of a local or remote terminal.
+    fn view(&mut self, key: &str) -> Option<(&mut bool, &mut Option<ViewportMemory>)> {
+        if let Some(t) = self.terms.get_mut(key) {
+            return Some((&mut t.info.linked, &mut t.geometry));
+        }
+        self.remote_views.get_mut(key).map(|v| (&mut v.linked, &mut v.geometry))
+    }
 }
 
 pub struct TermManager {
@@ -235,7 +267,7 @@ impl TermManager {
             }
         });
         TermManager {
-            state: Mutex::new(TermState { terms: HashMap::new(), order: Vec::new(), selected: None }),
+            state: Mutex::new(TermState { terms: HashMap::new(), order: Vec::new(), selected: None, remote_views: HashMap::new() }),
             hosts,
             unlisted: Mutex::new(HashSet::new()),
             early_exits: Mutex::new(HashMap::new()),
@@ -301,8 +333,9 @@ impl TermManager {
                     alive: e.alive,
                     exit_code: e.exit_code,
                     linked: meta.linked,
+                    imposed_size: None,
                 };
-                let term = Term { info, host: host.clone(), geometry: meta.geometry(), sent_meta: Some(e.meta) };
+                let term = Term { info, host: host.clone(), geometry: meta.geometry(), sent_meta: Some(e.meta), size: Default::default() };
                 found.push((meta, term));
             }
         }
@@ -493,6 +526,7 @@ impl TermManager {
             alive: true,
             exit_code: None,
             linked: true,
+            imposed_size: None,
         };
         {
             // Same-folder terminals (the common quick-session pattern) get a
@@ -537,7 +571,7 @@ impl TermManager {
             // registration, so an exit report cannot slip in between and
             // leave a dead shell's pid behind.
             let mut st = self.lock();
-            let mut term = Term { info: info.clone(), host, geometry: None, sent_meta: Some(meta) };
+            let mut term = Term { info: info.clone(), host, geometry: None, sent_meta: Some(meta), size: Default::default() };
             self.settle_new(&mut term);
             if term.info.alive {
                 pids.lock().unwrap_or_else(|p| p.into_inner()).insert(shell_pid, id.clone());
@@ -679,23 +713,144 @@ impl TermManager {
     /// Keystrokes from xterm.js, verbatim. Never translate `\r` → `\r\n`:
     /// ConPTY cooks input itself and a doubled newline double-executes.
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
-        self.host_of(id)?.input(id, data.as_bytes())
+        let host = {
+            let mut st = self.lock();
+            let t = st.terms.get_mut(id).ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            // While another window decides the size, the viewport asks for it
+            // with `term_take_size`. Otherwise this only records the use, so a
+            // dock that reconnects doesn't take the size away.
+            if t.size.imposed_on(ViewerId::Local).is_none() {
+                let _ = t.size.used(ViewerId::Local);
+            }
+            t.host.clone()
+        };
+        host.input(id, data.as_bytes())
     }
 
-    pub fn resize(&self, id: &str, rows: u16, cols: u16) -> Result<(), String> {
-        self.host_of(id)?.resize(id, rows, cols)
+    pub fn write_bytes(&self, id: &str, data: &[u8]) -> Result<(), String> {
+        self.host_of(id)?.input(id, data)
+    }
+
+    /// Records the size that `viewer` has room for, and resizes the terminal
+    /// if that viewer decides its size (see `size`).
+    pub fn resize<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        id: &str,
+        viewer: ViewerId,
+        grid: size::Grid,
+    ) -> Result<(), String> {
+        self.share_size(app, id, |s| s.want(viewer, grid))
+    }
+
+    /// The user works with this terminal in `viewer` now, so that viewer
+    /// decides its size from here on.
+    pub fn mark_used<R: Runtime>(&self, app: &AppHandle<R>, id: &str, viewer: ViewerId) -> Result<(), String> {
+        self.share_size(app, id, |s| s.used(viewer))
+    }
+
+    /// A dock on another PC reconnected. It decides the size again if it did
+    /// before and nobody used the terminal since.
+    pub fn reclaim_size<R: Runtime>(&self, app: &AppHandle<R>, id: &str, viewer: ViewerId) -> Result<(), String> {
+        self.share_size(app, id, |s| s.reclaim(viewer))
+    }
+
+    /// Streams a terminal's output to a dock on another PC, beside the
+    /// viewport: the replay ring first, then live output.
+    pub fn attach_remote(&self, id: &str, viewer: u64, sink: Box<dyn Viewer>) -> Result<(), String> {
+        self.host_of(id)?.attach_viewer(id, ViewerId::Remote(viewer), sink)
+    }
+
+    /// Stops streaming to a dock on another PC. The viewport decides the size
+    /// again if that dock did.
+    pub fn detach_remote<R: Runtime>(&self, app: &AppHandle<R>, id: &str, viewer: u64) {
+        let viewer = ViewerId::Remote(viewer);
+        if let Ok(host) = self.host_of(id) {
+            host.detach_viewer(id, viewer);
+            let _ = self.share_size(app, id, |s| s.left(viewer));
+        }
+    }
+
+    /// Changes who shares a terminal's size, gives the terminal the size that
+    /// results, and tells the windows when the viewport's own size no longer
+    /// counts, or counts again. The resize is queued under the lock, so two
+    /// changes at once reach the host in the order they were decided.
+    fn share_size<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        id: &str,
+        change: impl FnOnce(&mut size::SizeShare) -> Option<size::Grid>,
+    ) -> Result<(), String> {
+        let (result, changed) = {
+            let mut st = self.lock();
+            let t = st.terms.get_mut(id).ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            let result = match change(&mut t.size) {
+                Some((rows, cols)) => t.host.resize(id, rows, cols),
+                None => Ok(()),
+            };
+            let imposed = t.size.imposed_on(ViewerId::Local);
+            (result, std::mem::replace(&mut t.info.imposed_size, imposed) != imposed)
+        };
+        if changed {
+            self.emit(app);
+        } else {
+            // The size that another PC's dock must show can still be new.
+            crate::remote::server::terminals_changed(app);
+        }
+        result
+    }
+
+    /// The terminals as the dock on another PC gets them.
+    pub fn remote_list(&self, viewer: u64) -> Vec<crate::remote::proto::RemoteTerm> {
+        let terminals = self.payload().terminals;
+        let st = self.lock();
+        terminals
+            .into_iter()
+            .map(|t| crate::remote::proto::RemoteTerm {
+                imposed_size: st.terms.get(&t.id).and_then(|x| x.size.imposed_on(ViewerId::Remote(viewer))),
+                id: t.id,
+                title: t.title,
+                cwd: t.cwd,
+                alive: t.alive,
+                exit_code: t.exit_code,
+                created_at: t.created_at,
+            })
+            .collect()
+    }
+
+    /// A terminal on another PC closed. If the viewport shows it, it is hidden.
+    pub fn forget_view<R: Runtime>(&self, app: &AppHandle<R>, key: &str) {
+        let was_selected = {
+            let mut st = self.lock();
+            st.remote_views.remove(key);
+            let was_selected = st.selected.as_deref() == Some(key);
+            if was_selected {
+                st.selected = None;
+            }
+            was_selected
+        };
+        nav::retain(app, |e| !matches!(e, NavEntry::Terminal { id } if id == key));
+        if was_selected {
+            if let Some(vp) = app.get_webview_window("terminal") {
+                let _ = vp.hide();
+            }
+            set_link_enabled(false);
+            self.emit(app);
+        }
     }
 
     /// Bind the viewport's output channel. The host sends the replay ring
     /// first and then live output, with no gap and no duplicate. From then on
-    /// the viewport's xterm.js answers the shell's cursor queries.
+    /// the viewport's xterm.js answers the shell's cursor queries, also while
+    /// a dock on another PC shows the same terminal.
     pub fn attach(&self, id: &str, channel: Channel<InvokeResponseBody>) -> Result<(), String> {
         self.host_of(id)?.attach(id, channel)
     }
 
-    /// Whether terminal `id` is still listed, running or exited.
+    /// Whether terminal `id` is still listed, running or exited. `id` can also
+    /// be the key of a terminal on another PC that was selected before.
     pub fn contains(&self, id: &str) -> bool {
-        self.lock().terms.contains_key(id)
+        self.lock().view(id).is_some()
     }
 
     fn host_of(&self, id: &str) -> Result<Arc<HostConn>, String> {
@@ -713,9 +868,18 @@ impl TermManager {
                 // The outgoing terminal keeps where its viewport ended up,
                 // including moves that skip the drag loop, such as Aero Snap.
                 self.remember_geometry(app);
+                let remote = crate::remote::is_view_key(&id)
+                    && app
+                        .try_state::<crate::remote::client::RemoteManager>()
+                        .is_some_and(|m| m.contains(&id));
                 {
                     let mut st = self.lock();
-                    if !st.terms.contains_key(&id) {
+                    if remote {
+                        st.remote_views
+                            .entry(id.clone())
+                            .or_insert(RemoteView { linked: true, geometry: None });
+                    }
+                    if st.view(&id).is_none() {
                         return Err("That terminal is no longer open.".to_string());
                     }
                     st.selected = Some(id.clone());
@@ -822,7 +986,9 @@ impl TermManager {
             missing.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
             terminals.extend(missing);
         }
-        TerminalsPayload { terminals, selected: st.selected.clone() }
+        let selected = st.selected.clone();
+        let remote_linked = selected.as_ref().and_then(|id| st.remote_views.get(id)).map(|v| v.linked);
+        TerminalsPayload { terminals, selected, remote_linked }
     }
 
     /// Shells still running — the quit guard's "you'd kill N terminals" count.
@@ -910,12 +1076,12 @@ impl TermManager {
             return;
         }
         let linked = {
-            let st = self.lock();
+            let mut st = self.lock();
             if st.selected.as_deref() != Some(id) {
                 return;
             }
-            match st.terms.get(id) {
-                Some(t) => t.info.linked,
+            match st.view(id) {
+                Some((linked, _)) => *linked,
                 None => return,
             }
         };
@@ -929,11 +1095,8 @@ impl TermManager {
     pub fn set_linked<R: Runtime>(&self, app: &AppHandle<R>, id: &str, linked: bool) -> Result<(), String> {
         let is_selected = {
             let mut st = self.lock();
-            let t = st
-                .terms
-                .get_mut(id)
-                .ok_or_else(|| "That terminal is no longer open.".to_string())?;
-            t.info.linked = linked;
+            let (flag, _) = st.view(id).ok_or_else(|| "That terminal is no longer open.".to_string())?;
+            *flag = linked;
             st.selected.as_deref() == Some(id)
         };
         if is_selected {
@@ -961,8 +1124,8 @@ impl TermManager {
         {
             let mut st = self.lock();
             if let Some(id) = st.selected.clone() {
-                if let Some(t) = st.terms.get_mut(&id) {
-                    t.geometry = Some(mem);
+                if let Some((_, geometry)) = st.view(&id) {
+                    *geometry = Some(mem);
                 }
             }
         }
@@ -1022,6 +1185,9 @@ impl TermManager {
             t.geometry = Some(mem);
             t.info.linked = true;
         }
+        for v in st.remote_views.values_mut() {
+            *v = RemoteView { linked: true, geometry: Some(mem) };
+        }
         st.selected.is_some()
     }
 
@@ -1039,14 +1205,14 @@ impl TermManager {
     /// saved with.
     fn show_selected_at<R: Runtime>(&self, app: &AppHandle<R>, focus: bool, panel_at: Option<placement::Rect>) {
         let (id, linked, memory) = {
-            let st = self.lock();
+            let mut st = self.lock();
             let Some(id) = st.selected.clone() else {
                 return;
             };
-            let Some(t) = st.terms.get(&id) else {
+            let Some((linked, geometry)) = st.view(&id) else {
                 return;
             };
-            (id, t.info.linked, t.geometry)
+            (id, *linked, *geometry)
         };
         // Read after the terminal lock is released, so the two locks are never
         // held together.
@@ -1062,8 +1228,8 @@ impl TermManager {
         let placed = show_viewport(app, focus, place_linked, memory, panel_at);
         set_link_enabled(linked);
         if let Some(mem) = placed {
-            if let Some(t) = self.lock().terms.get_mut(&id) {
-                t.geometry = Some(mem);
+            if let Some((_, geometry)) = self.lock().view(&id) {
+                *geometry = Some(mem);
             }
             self.sync_meta();
         }
@@ -1072,6 +1238,7 @@ impl TermManager {
     fn emit<R: Runtime>(&self, app: &AppHandle<R>) {
         self.sync_meta();
         let _ = app.emit("terminals-update", self.payload());
+        crate::remote::server::terminals_changed(app);
     }
 
     /// Sends each terminal's current `TermMeta` to its host, if it changed

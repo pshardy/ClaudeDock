@@ -20,6 +20,7 @@ pub mod nav;
 pub mod plan;
 pub mod recent_projects;
 pub mod refresh;
+pub mod remote;
 pub mod session_menu;
 pub mod set_muted;
 pub mod set_plan_review;

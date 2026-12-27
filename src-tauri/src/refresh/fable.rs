@@ -123,7 +123,7 @@ fn request_usage(cwd: &Path) -> Result<Option<RateWindow>, String> {
 
 /// Kill `child` and every process it started. An npm install runs as `cmd.exe`
 /// with the real claude below it, and `Child::kill` ends only `cmd.exe`.
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let _ = no_window(Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]))
