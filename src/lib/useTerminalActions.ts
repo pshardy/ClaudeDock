@@ -20,7 +20,8 @@ const promoting = new Set<string>();
 /** Click handlers that close or promote the dock terminal `termId`, each after a
  *  confirmation. `sessionId` is the live Claude session inside it, or null for
  *  a bare shell. `name` is the name the row shows, which the confirmation
- *  quotes. `alive` is false for a terminal whose shell has exited. Both
+ *  quotes. `alive` is false for a terminal whose shell has exited. `pc` is set
+ *  for a terminal on another PC, which can be closed but not promoted. Both
  *  handlers stop propagation, so the row under the button does not also
  *  receive the click. */
 export function useTerminalActions(
@@ -28,25 +29,35 @@ export function useTerminalActions(
   sessionId: string | null,
   name: string,
   alive: boolean,
+  pc?: { id: string; name: string },
 ) {
+  const end = () =>
+    pc
+      ? invoke("remote_close", { pc: pc.id, id: termId }).catch((err: unknown) => {
+          useSessions
+            .getState()
+            .setFocusError(typeof err === "string" ? err : "Couldn't close that terminal.");
+        })
+      : invoke("term_close", { id: termId }).catch(() => {});
+
   const close = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!alive) {
-      void invoke("term_close", { id: termId }).catch(() => {});
+      void end();
       return;
     }
     const anchor = anchorOf(e);
     void (async () => {
       const ok = await askConfirm({
         anchor,
-        title: `Close “${name}”?`,
+        title: pc ? `Close “${name}” on ${pc.name}?` : `Close “${name}”?`,
         message: sessionId
           ? "The shell and the Claude session in it end."
           : "The shell and anything running in it end.",
         confirmLabel: "Close terminal",
         destructive: true,
       });
-      if (ok) await invoke("term_close", { id: termId }).catch(() => {});
+      if (ok) await end();
     })();
   };
 

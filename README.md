@@ -12,6 +12,7 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 - Opens Claude in embedded terminals beside the panel. These terminals keep running when the dock is upgraded.
 - Shows your 5-hour and weekly plan usage, and when each resets. The weekly Fable limit appears once you have used some of it.
 - Shows the images and videos a session produces, and can open a session's plan in its own window for review.
+- Shows and controls the Claude sessions of your other PCs too, if you set them up. See [Sessions on other PCs](#sessions-on-other-pcs).
 - Lives in the system tray. The panel can stay on top of other windows, or not.
 
 To open a Claude terminal in a folder, drag the + button beside Terminals onto that folder in File Explorer. You can also drag a folder from Explorer and drop it anywhere on the dock.
@@ -31,6 +32,45 @@ Clicking a session brings its IDE window or dock terminal to the front. The dock
 The arrows beside the dock's title go back and forward through the sessions you visited. The back and forward buttons of a mouse do the same while the pointer is over the dock or its terminal window. A session leaves this history when it closes.
 
 Some tools run Claude Code in the background through the TypeScript Agent SDK, for example Rider's AI Assistant. The dock hides those sessions by default. To show them, turn off **Hide SDK sessions** in Settings.
+
+## Sessions on other PCs
+
+One dock can show the sessions of your other Windows PCs. They appear in the same list as local sessions. When you click one, its terminal opens beside the dock with the conversation so far, and you can type into it.
+
+### How it works
+
+Each PC runs its own Claude Dock, which looks after the sessions on that PC. Your dock connects to the others over SSH. It opens no network port of its own, and SSH does the sign-in, so the dock stores no key or password.
+
+The sessions keep running on their own PC. If the connection drops or you close your dock, nothing happens to them. The dock doesn't save anything of a remote conversation on your PC. It only shows it while you're connected.
+
+### Set it up
+
+On each PC that you want to reach:
+
+1. Install Claude Dock with `build-and-run.bat`, and turn on **Start at login** in its Settings. The dock runs in your desktop session, so you must be signed in to Windows there.
+2. In Settings, under **Other PCs**, turn on **Let other PCs connect**. It is off by default.
+3. Set up the OpenSSH server of Windows, and allow your SSH key to sign in as the same Windows user that runs the dock.
+
+On the PC that you work at:
+
+1. Check that `ssh user@pc` signs in without asking for a password. The first time, SSH also asks you to confirm the other PC's key.
+2. In Settings, under **Other PCs**, enter a name and that same `user@pc`, and click **Add**. A name from your SSH configuration works too.
+
+Anyone who can sign in to a PC over SSH as you can then type into its dock terminals. They could already run any program there, so this gives them nothing new, but keep your SSH key safe.
+
+### Use it
+
+- Each PC has a line below the plan usage. Its filter button shows only the sessions on that PC, and a second click shows all of them again. Its + button opens a new terminal there, in a folder where Claude Code was used before.
+- A remote session has the PC's name and a colored edge, and its terminal has a line in the same color on top. The color comes from the PC's name, so it is always the same. You can pick another one in Settings.
+- Sessions of the same repository are grouped together, whichever PC they run on. The dock compares the repository name at the end of the address of the remote `origin`, or the folder's name if there is no `origin`. A heading names the PC when all its sessions run on one other PC, and shows an icon with two screens when they run on several.
+- You can rename, mute, close and resume remote sessions as usual. Sessions outside a dock terminal, for example in VS Code, are listed, but you can't open them from another PC.
+- While your dock is connected, it shows the notifications for the other PC, and the dock there stays silent. These notifications name only the PC, because Windows keeps them in its notification center.
+- While your dock shows a terminal of the other PC, its plans are answered in the terminal and not in the plan window.
+- A terminal has one size. The PC where you last clicked or typed in it decides that size, and the other one shows it with empty borders.
+
+When a PC can't be reached, its sessions stay in the list, dimmed, with the time of the last contact. The dock keeps trying to connect, and **Reconnect** tries at once. The line of the PC shows the reason, for example an error from SSH.
+
+Image paste, the media strip, file links and the plan window don't work with remote terminals yet.
 
 ## Changes to your Claude Code settings
 

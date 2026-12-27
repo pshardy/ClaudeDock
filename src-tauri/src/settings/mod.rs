@@ -80,9 +80,8 @@ pub struct Settings {
     /// because `set_default_layout` is its only writer.
     pub default_layout: Option<DefaultLayout>,
     /// Let docks on other PCs show and use this dock's terminals. Default off.
-    /// Read at startup.
     pub remote_access: bool,
-    /// The other PCs whose docks this one connects to. Read at startup.
+    /// The other PCs whose docks this one connects to.
     #[serde(deserialize_with = "crate::remote::lenient_pcs")]
     pub remote_pcs: Vec<crate::remote::RemotePc>,
 }
@@ -170,6 +169,8 @@ pub struct SettingsPatch {
     pub media_group_minutes: Option<u32>,
     pub session_order: Option<String>,
     pub show_session_model: Option<bool>,
+    pub remote_access: Option<bool>,
+    pub remote_pcs: Option<Vec<crate::remote::RemotePc>>,
 }
 
 /// In-memory canonical settings, written by `update` and read by commands and
@@ -308,6 +309,12 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     if let Some(v) = patch.show_session_model {
         next.show_session_model = v;
     }
+    if let Some(v) = patch.remote_access {
+        next.remote_access = v;
+    }
+    if let Some(v) = patch.remote_pcs {
+        next.remote_pcs = v;
+    }
 
     // Pin mode → dock z-order. Idempotent, but only touch it on change.
     if next.pin_mode != prev.pin_mode {
@@ -336,6 +343,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
 
     save(app, &next);
     let _ = app.emit("settings-update", &next);
+    if next.remote_access != prev.remote_access || next.remote_pcs != prev.remote_pcs {
+        crate::remote::settings_changed(app, &next);
+    }
     next
 }
 

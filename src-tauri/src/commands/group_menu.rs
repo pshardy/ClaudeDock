@@ -11,6 +11,7 @@
 // keeps off screen, so passing them is what guarantees the menu acts on exactly
 // the rows the user can see. `label` and `renamed` come from the panel for the
 // same reason: group names are panel state and the backend stores none.
+// `remote_keys` names the sessions on other PCs, by `SessionView::key`.
 
 use tauri::{AppHandle, Window};
 
@@ -25,6 +26,8 @@ pub async fn open_group_menu(
     label: String,
     renamed: bool,
     session_ids: Vec<String>,
+    remote_keys: Option<Vec<String>>,
 ) -> Result<(), String> {
-    crate::menu::popup_group_menu(&app, window, &group_key, &label, renamed, session_ids)
+    let remote_keys = remote_keys.unwrap_or_default();
+    crate::menu::popup_group_menu(&app, window, &group_key, &label, renamed, session_ids, remote_keys)
 }

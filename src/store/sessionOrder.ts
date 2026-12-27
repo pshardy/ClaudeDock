@@ -65,6 +65,8 @@ interface SessionOrderState {
     rowIds: string[],
     knownIds: ReadonlySet<string> | null,
   ) => void;
+  /** Give a group's place to its new key, unless that one has a place. */
+  moveGroupKey: (from: string, to: string) => void;
   /** Store a new on-screen order after a move. `groupKeys` and `rowIds` hold
    *  only what is on screen; keys that are not on screen keep their places. */
   apply: (groupKeys: string[], rowIds: string[]) => void;
@@ -90,6 +92,13 @@ export const useSessionOrder = create<SessionOrderState>((set, get) => ({
       writeList(ROWS_KEY, next.rows);
     }
     if (next.groups || next.rows) set(next);
+  },
+  moveGroupKey: (from, to) => {
+    const { groups } = get();
+    if (!groups.includes(from) || groups.includes(to)) return;
+    const next = groups.map((k) => (k === from ? to : k));
+    writeList(GROUPS_KEY, next);
+    set({ groups: next });
   },
   apply: (groupKeys, rowIds) => {
     const { groups, rows } = get();

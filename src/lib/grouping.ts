@@ -9,6 +9,14 @@
 // above it forms a group of its own, so every session has a heading and the row
 // itself no longer has to spell out where it is.
 //
+// OTHER PCS. A session on another PC joins the group of the local repo with the
+// same project name (`Session.project`), because the folder differs from PC to
+// PC. Without such a repo here, the project gets a group of its own. If two local
+// repos have the name, neither is the right one, so the project also gets its
+// own group. A folder of another PC outside a repo is a group for that PC only.
+// Group keys are stored with the order, the names and the folds, and nothing
+// about another PC's folders may be saved here, so those keys hold a hash.
+//
 // SUB-GROUPS. Inside a repo group, sub-worktrees nest under their parent
 // worktree. The backend names a worktree's parent (`Worktree.parent`, see
 // `crate::repo` for the naming rule), so `network-tests-chars` nests under
@@ -115,8 +123,8 @@ function makeHeader(
   path: string,
   isRepo: boolean,
   names: Record<string, string>,
+  key = path.toLowerCase(),
 ): GroupHeader {
-  const key = path.toLowerCase();
   const folderLabel = basename(path);
   const name = names[key];
   return {
@@ -200,6 +208,60 @@ export function clusterRows(group: SessionGroup): {
   return { sessions, entries };
 }
 
+/** A short text that stands for `text`, in any case, without showing it. */
+function hash(text: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (const c of text.toLowerCase()) {
+    const n = c.codePointAt(0)!;
+    a = Math.imul(a ^ n, 0x01000193) >>> 0;
+    b = Math.imul(b ^ n, 0x85ebca6b) >>> 0;
+  }
+  return a.toString(36) + b.toString(36);
+}
+
+/** The key of a project's group while no folder on this PC is known for it. */
+export function projectKey(name: string): string {
+  return `project/${hash(name)}`;
+}
+
+/** The key of a worktree's sub-group. The same folder can exist on two PCs. */
+function nestKey(s: Session, path: string): string {
+  return s.remote ? `pc/${s.remote.pc}/${hash(path)}` : path.toLowerCase();
+}
+
+/** The folder of each local project, by its lowercased name, or null when two
+ *  repos here have that name. */
+export function projectPaths(sessions: Session[]): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  for (const s of sessions) {
+    if (s.remote || !s.project || !s.repo_root) continue;
+    const name = s.project.toLowerCase();
+    const seen = out.get(name);
+    const same = seen === undefined || seen?.toLowerCase() === s.repo_root.toLowerCase();
+    out.set(name, same ? s.repo_root : null);
+  }
+  return out;
+}
+
+/** The path that a session's group is keyed on, and whether it is a repo. */
+function placeOf(
+  s: Session,
+  homes: Map<string, string | null>,
+): { path: string; key: string; isRepo: boolean } {
+  if (!s.remote) {
+    const path = s.repo_root ?? s.cwd;
+    return { path, key: path.toLowerCase(), isRepo: s.repo_root != null };
+  }
+  if (!s.project) {
+    return { path: s.cwd, key: `pc/${s.remote.pc}/${hash(s.cwd)}`, isRepo: false };
+  }
+  const home = homes.get(s.project.toLowerCase());
+  return home
+    ? { path: home, key: home.toLowerCase(), isRepo: true }
+    : { path: s.project, key: projectKey(s.project), isRepo: true };
+}
+
 /** Find the sub-groups of one repo group and fill `subs` and `subOf`. A
  *  session's nest key is its worktree's parent, or the worktree itself when it
  *  has no parent. A nest key becomes a sub-group when two or more sessions
@@ -210,17 +272,17 @@ function findSubs(g: SessionGroup, names: Record<string, string>) {
   for (const s of g.sessions) {
     if (!s.worktree) continue;
     const path = s.worktree.parent ?? s.worktree.root;
-    const key = path.toLowerCase();
+    const key = nestKey(s, path);
     nestPath.set(key, path);
     countByNest.set(key, (countByNest.get(key) ?? 0) + 1);
   }
   for (const [key, count] of countByNest) {
     if (count < 2) continue;
-    g.subs.set(key, makeHeader(nestPath.get(key)!, true, names));
+    g.subs.set(key, makeHeader(nestPath.get(key)!, true, names, key));
   }
   for (const s of g.sessions) {
     if (!s.worktree) continue;
-    const key = (s.worktree.parent ?? s.worktree.root).toLowerCase();
+    const key = nestKey(s, s.worktree.parent ?? s.worktree.root);
     const sub = g.subs.get(key);
     if (!sub) continue;
     g.subOf.set(s.session_id, key);
@@ -234,19 +296,24 @@ function findSubs(g: SessionGroup, names: Record<string, string>) {
  *
  *  `names` is the user's own name per group key (`@/store/groups`). It belongs
  *  here rather than in the heading, because the name is what decides whether two
- *  headings read alike, and that is what `qualifier` answers. */
+ *  headings read alike, and that is what `qualifier` answers.
+ *
+ *  `remembered` has the folders of projects whose last local session has ended.
+ *  A project's group then keeps its key, and with it its name and fold. */
 export function buildGroups(
   sessions: Session[],
   names: Record<string, string> = {},
+  remembered: Record<string, string> = {},
 ): SessionGroup[] {
+  const homes = new Map<string, string | null>(Object.entries(remembered));
+  for (const [name, path] of projectPaths(sessions)) homes.set(name, path);
   const by = new Map<string, SessionGroup>();
   for (const s of sessions) {
-    const path = s.repo_root ?? s.cwd;
-    const key = path.toLowerCase();
+    const { path, key, isRepo } = placeOf(s, homes);
     let g = by.get(key);
     if (!g) {
       g = {
-        ...makeHeader(path, s.repo_root != null, names),
+        ...makeHeader(path, isRepo, names, key),
         sessions: [],
         rank: PRIORITY.unknown,
         subs: new Map(),

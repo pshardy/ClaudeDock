@@ -7,7 +7,8 @@
 // new replay of that terminal. The viewer then shows the present state, and
 // memory stays bounded.
 //
-// Lists of terminals replace each other, because only the newest one matters.
+// The list of terminals and the list of sessions each replace an older one that
+// still waits, because only the newest one matters.
 // They and other messages go before output, and terminals take turns, so one
 // that prints a lot does not delay the others.
 
@@ -37,6 +38,7 @@ struct Pending {
 struct Inner {
     messages: VecDeque<Vec<u8>>,
     terminals: Option<Vec<u8>>,
+    sessions: Option<Vec<u8>>,
     output: HashMap<String, Pending>,
     /// Terminals with something to send, in the order of their turns.
     turns: VecDeque<String>,
@@ -89,6 +91,12 @@ impl OutQueue {
     pub fn terminals(&self, msg: &Report) {
         let bytes = encode(msg);
         self.change(|q| q.terminals = Some(bytes));
+    }
+
+    /// Queues the list of sessions, in place of one that still waits.
+    pub fn sessions(&self, msg: &Report) {
+        let bytes = encode(msg);
+        self.change(|q| q.sessions = Some(bytes));
     }
 
     /// Starts a terminal's output anew.
@@ -146,7 +154,7 @@ impl OutQueue {
 }
 
 fn take(q: &mut Inner) -> Option<Next> {
-    if let Some(bytes) = q.messages.pop_front().or_else(|| q.terminals.take()) {
+    if let Some(bytes) = q.messages.pop_front().or_else(|| q.terminals.take()).or_else(|| q.sessions.take()) {
         return Some(Next::Send(bytes));
     }
     let id = q.turns.pop_front()?;

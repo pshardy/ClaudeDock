@@ -43,14 +43,25 @@ pub fn toast<R: tauri::Runtime>(
     title: &str,
     body: &str,
 ) -> Result<(), String> {
+    toast_link(app, &format!("claudedock://focus/{session_id}"), title, body)
+}
+
+/// Raise a native toast whose click opens `link`, a `claudedock://` URI that
+/// this dock handles. Off Windows a click does nothing.
+pub fn toast_link<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    link: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = app; // toast identity is process-wide; no handle needed here
-        win_toast::show(APP_USER_MODEL_ID, session_id, title, body)
+        win_toast::show(APP_USER_MODEL_ID, link, title, body)
     }
     #[cfg(not(windows))]
     {
-        let _ = session_id; // click-to-focus is Windows-only for now
+        let _ = link; // click handling is Windows-only for now
         use tauri_plugin_notification::NotificationExt;
         app.notification()
             .builder()

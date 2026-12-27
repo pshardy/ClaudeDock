@@ -43,6 +43,8 @@
 
 use crate::logging;
 use crate::plan;
+use crate::remote::client::RemoteManager;
+use crate::remote::proto::Action;
 use crate::settings::SettingsStore;
 use crate::state::SessionRegistry;
 use crate::term::TermManager;
@@ -62,6 +64,12 @@ pub const ID_PREFIX: &str = "sess:";
 /// Marks the group-menu ids. Deliberately not a prefix of `ID_PREFIX`, so the
 /// two never collide when `handle_event` picks them apart.
 pub const GROUP_PREFIX: &str = "grp:";
+
+/// Marks the menu ids of a session on another PC: `rem:<action>:<key>`, with the
+/// key of `remote::client::SessionView`. These menus have only what the other
+/// PC's dock can do, so plan review is missing: with the terminal open here,
+/// plans are answered in it.
+pub const REMOTE_PREFIX: &str = "rem:";
 
 /// The event the panel listens for to open its inline rename box. Renaming is
 /// the one action that isn't a backend mutation — it puts an input on the row —
@@ -131,6 +139,66 @@ pub fn popup_session_menu<R: Runtime>(
 
     menu.popup(window)
         .map_err(|e| format!("couldn't show the menu: {e}"))
+}
+
+/// Build the menu of a session on another PC and show it at the cursor. Blocks
+/// like `popup_session_menu`.
+pub fn popup_remote_menu<R: Runtime>(app: &AppHandle<R>, window: Window<R>, key: &str) -> Result<(), String> {
+    let session = app
+        .state::<RemoteManager>()
+        .session(key)
+        .ok_or_else(|| "That session is no longer in the list.".to_string())?;
+    let mut entries: Vec<(&str, &str)> = Vec::new();
+    if session.ended {
+        entries.push(("dismiss", "Remove from recently ended"));
+    } else {
+        entries.push(("rename", "Rename"));
+        if session.has_custom_name {
+            entries.push(("reset-name", "Reset to auto title"));
+        }
+        entries.push(if session.muted {
+            ("unmute", "Unmute notifications")
+        } else {
+            ("mute", "Mute notifications")
+        });
+    }
+    let build = || -> tauri::Result<Menu<R>> {
+        let menu = Menu::new(app)?;
+        for (action, label) in entries {
+            menu.append(&MenuItem::with_id(app, format!("{REMOTE_PREFIX}{action}:{key}"), label, true, None::<&str>)?)?;
+        }
+        Ok(menu)
+    };
+    build()
+        .map_err(|e| format!("couldn't build the menu: {e}"))?
+        .popup(window)
+        .map_err(|e| format!("couldn't show the menu: {e}"))
+}
+
+/// Act on a pick from the menu of a session on another PC.
+fn handle_remote_event<R: Runtime>(app: &AppHandle<R>, rest: &str) {
+    let Some((action, key)) = rest.split_once(':') else {
+        return;
+    };
+    logging::log(&format!("MENU {action} session={key}"));
+    if action == "rename" {
+        let _ = app.emit_to("main", RENAME_EVENT, key);
+        return;
+    }
+    let Some(s) = app.state::<RemoteManager>().session(key) else {
+        return;
+    };
+    let request = match action {
+        "reset-name" => Action::Rename {
+            session: Some(s.id),
+            terminal: s.terminal.as_deref().and_then(|t| t.rsplit('/').next()).map(str::to_string),
+            name: String::new(),
+        },
+        "mute" | "unmute" => Action::Mute { sessions: vec![s.id], muted: action == "mute" },
+        "dismiss" => Action::Dismiss { session: s.id },
+        _ => return,
+    };
+    ask_remote(app, s.pc, request);
 }
 
 /// A recently-ended row can't be muted or renamed; it can only be dropped.
@@ -259,7 +327,16 @@ fn plan_submenu<R: Runtime>(
 /// opened before the first pick is delivered replaces the slot, and the stale
 /// pick then finds no rows and does nothing — rather than acting on the wrong
 /// group's sessions.
-static OPEN_GROUP: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
+static OPEN_GROUP: Mutex<Option<(u64, GroupMembers)>> = Mutex::new(None);
+
+/// The sessions that a group menu acts on.
+#[derive(Clone, Default)]
+struct GroupMembers {
+    local: Vec<String>,
+    /// Sessions on other PCs, by `remote::client::SessionView::key`. They can be
+    /// muted. Plan review doesn't apply to them (see `REMOTE_PREFIX`).
+    remote: Vec<String>,
+}
 
 /// Hands out one generation per group menu opened. Wrapping would take
 /// 2^64 right-clicks.
@@ -285,10 +362,10 @@ fn plan_scope<R: Runtime>(app: &AppHandle<R>) -> String {
 /// What the group's menu needs to know about the sessions under one heading.
 /// Read once, under the registry lock, so every item describes one moment.
 struct GroupRows {
-    /// The ids the menu's actions act on — the ones the panel named that are
+    /// What the menu's actions act on — the sessions the panel named that are
     /// still live. Parking the raw list instead would aim a bulk action at
     /// tombstones as well; they no-op today, and this keeps it that way.
-    ids: Vec<String>,
+    members: GroupMembers,
     count: usize,
     all_muted: bool,
     any_muted: bool,
@@ -302,8 +379,11 @@ struct GroupRows {
     inherited: Option<bool>,
 }
 
-fn read_group<R: Runtime>(app: &AppHandle<R>, session_ids: &[String]) -> Option<GroupRows> {
+fn read_group<R: Runtime>(app: &AppHandle<R>, session_ids: &[String], remote_keys: &[String]) -> Option<GroupRows> {
     let scope = plan_scope(app);
+    // Before the registry is locked, so the two locks are never held together.
+    let manager = app.state::<RemoteManager>();
+    let remote: Vec<_> = remote_keys.iter().filter_map(|k| manager.session(k)).filter(|s| !s.ended).collect();
     let registry = app.try_state::<SessionRegistry>()?;
     let list = crate::state::read_registry(&registry);
     let rows: Vec<&crate::watcher::SessionSnapshot> = session_ids
@@ -311,14 +391,17 @@ fn read_group<R: Runtime>(app: &AppHandle<R>, session_ids: &[String]) -> Option<
         .filter_map(|id| list.iter().find(|s| &s.session_id == id))
         .filter(|s| s.ended_at.is_none())
         .collect();
-    if rows.is_empty() {
+    if rows.is_empty() && remote.is_empty() {
         return None;
     }
     Some(GroupRows {
-        ids: rows.iter().map(|s| s.session_id.clone()).collect(),
-        count: rows.len(),
-        all_muted: rows.iter().all(|s| s.muted),
-        any_muted: rows.iter().any(|s| s.muted),
+        members: GroupMembers {
+            local: rows.iter().map(|s| s.session_id.clone()).collect(),
+            remote: remote.iter().map(|s| s.key.clone()).collect(),
+        },
+        count: rows.len() + remote.len(),
+        all_muted: rows.iter().all(|s| s.muted) && remote.iter().all(|s| s.muted),
+        any_muted: rows.iter().any(|s| s.muted) || remote.iter().any(|s| s.muted),
         plan_review: shared(rows.iter().map(|s| s.plan_review)),
         inherited: shared(rows.iter().map(|s| {
             plan::decide_review(&scope, Some((None, s.dock_terminal_id.is_some()))).is_yes()
@@ -338,13 +421,14 @@ pub fn popup_group_menu<R: Runtime>(
     label: &str,
     renamed: bool,
     session_ids: Vec<String>,
+    remote_keys: Vec<String>,
 ) -> Result<(), String> {
-    let rows = read_group(app, &session_ids)
+    let rows = read_group(app, &session_ids, &remote_keys)
         .ok_or_else(|| "Those sessions are no longer in the list.".to_string())?;
     // Park the rows under this menu's generation. The pick arrives after this
     // call returns, so they have to stay behind — see `OPEN_GROUP`.
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-    *OPEN_GROUP.lock().unwrap_or_else(|p| p.into_inner()) = Some((generation, rows.ids.clone()));
+    *OPEN_GROUP.lock().unwrap_or_else(|p| p.into_inner()) = Some((generation, rows.members.clone()));
 
     let menu = group_menu(app, group_key, label, renamed, generation, &rows)
         .map_err(|e| format!("couldn't build the menu: {e}"))?;
@@ -441,8 +525,10 @@ fn group_menu<R: Runtime>(
     if let Some(unmute) = unmute.as_ref() {
         items.push(unmute);
     }
-    items.push(&sep_c);
-    items.push(&plans);
+    if !rows.members.local.is_empty() {
+        items.push(&sep_c);
+        items.push(&plans);
+    }
     Menu::with_items(app, &items)
 }
 
@@ -503,15 +589,15 @@ struct GroupRenameRequest {
     reset: bool,
 }
 
-/// The session ids parked for menu `generation`, or an empty list when a newer
-/// group menu has already replaced them.
-fn open_group_rows(generation: u64) -> Vec<String> {
+/// The sessions parked for menu `generation`, or none when a newer group menu has
+/// already replaced them.
+fn open_group_rows(generation: u64) -> GroupMembers {
     OPEN_GROUP
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .filter(|(gen, _)| *gen == generation)
-        .map(|(_, ids)| ids.clone())
+        .map(|(_, members)| members.clone())
         .unwrap_or_default()
 }
 
@@ -525,14 +611,17 @@ fn handle_group_event<R: Runtime>(app: &AppHandle<R>, rest: &str) {
     let Ok(generation) = generation.parse::<u64>() else {
         return;
     };
-    let session_ids = open_group_rows(generation);
+    let GroupMembers { local: session_ids, remote } = open_group_rows(generation);
     // One line per actual choice, with the row count, so the log shows how wide
     // a bulk action reached. A count of 0 on a mute or plan action means the
     // pick came from a menu whose rows have already been replaced.
     logging::log(&format!(
         "MENU group {action} rows={} key={group_key}",
-        session_ids.len()
+        session_ids.len() + remote.len()
     ));
+    if matches!(action, "mute" | "unmute") {
+        mute_remote(app, &remote, action == "mute");
+    }
     match action {
         "rename" | "reset-name" => {
             let _ = app.emit_to(
@@ -589,6 +678,10 @@ fn handle_group_event<R: Runtime>(app: &AppHandle<R>, rest: &str) {
 pub fn handle_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
     if let Some(rest) = id.strip_prefix(GROUP_PREFIX) {
         handle_group_event(app, rest);
+        return;
+    }
+    if let Some(rest) = id.strip_prefix(REMOTE_PREFIX) {
+        handle_remote_event(app, rest);
         return;
     }
     let Some(rest) = id.strip_prefix(ID_PREFIX) else {
@@ -649,6 +742,29 @@ pub fn handle_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         ),
         _ => {}
     }
+}
+
+/// Mutes or unmutes sessions on other PCs, with one request for each PC.
+fn mute_remote<R: Runtime>(app: &AppHandle<R>, keys: &[String], muted: bool) {
+    let mut by_pc: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for s in keys.iter().filter_map(|k| app.state::<RemoteManager>().session(k)) {
+        by_pc.entry(s.pc).or_default().push(s.id);
+    }
+    for (pc, sessions) in by_pc {
+        ask_remote(app, pc, Action::Mute { sessions, muted });
+    }
+}
+
+/// Sends a menu's action to another PC on its own thread, because menu events
+/// arrive on the main thread and the answer can take seconds. The panel shows a
+/// failure like that of any other action.
+fn ask_remote<R: Runtime>(app: &AppHandle<R>, pc: String, action: Action) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = app.state::<RemoteManager>().ask(&pc, action) {
+            let _ = app.emit_to("main", "nav-error", Some(e));
+        }
+    });
 }
 
 /// Clear the manual name on both sides. A dock terminal and the session running
@@ -747,13 +863,13 @@ mod tests {
     /// spending the rows of the menu that replaced it.
     #[test]
     fn open_group_rows_only_answer_for_their_own_generation() {
-        *OPEN_GROUP.lock().unwrap() = Some((4, vec!["s1".to_string()]));
-        assert_eq!(open_group_rows(4), vec!["s1".to_string()]);
+        *OPEN_GROUP.lock().unwrap() = Some((4, GroupMembers { local: vec!["s1".to_string()], ..Default::default() }));
+        assert_eq!(open_group_rows(4).local, ["s1"]);
         assert!(
-            open_group_rows(3).is_empty(),
+            open_group_rows(3).local.is_empty(),
             "an older menu's pick must find nothing"
         );
-        assert!(open_group_rows(5).is_empty());
+        assert!(open_group_rows(5).local.is_empty());
     }
 
     /// Windows eats `&` in a menu label as a mnemonic marker, and a group's

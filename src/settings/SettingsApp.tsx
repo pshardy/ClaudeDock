@@ -12,6 +12,8 @@ import { ConfirmPopover } from "@/components/ConfirmPopover";
 import { PIN_MODES } from "@/lib/pinModes";
 import { anchorOf, askConfirm } from "@/store/confirm";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
+import { useRemoteSync } from "@/store/remote";
+import { OtherPcs } from "./OtherPcs";
 import type { AppSettings, DefaultLayout, PixelRect } from "@/types";
 
 const FONT_MIN = 9;
@@ -378,6 +380,7 @@ function ClaudeHooksControls() {
 
 export default function SettingsApp() {
   useSettingsSync();
+  useRemoteSync();
   const settings = useSettings((s) => s.settings);
 
   if (!settings) {
@@ -561,6 +564,20 @@ export default function SettingsApp() {
               />
             </StackedRow>
           )}
+        </Section>
+
+        <Section title="Other PCs">
+          <Row
+            title="Let other PCs connect"
+            description="Whoever can sign in here over SSH can then use this dock's terminals."
+          >
+            <Toggle
+              label="Let other PCs connect"
+              checked={s.remoteAccess}
+              onChange={(v) => void updateSettings({ remoteAccess: v })}
+            />
+          </Row>
+          <OtherPcs pcs={s.remotePcs} />
         </Section>
 
         <Section title="Claude Code">

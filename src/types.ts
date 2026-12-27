@@ -143,18 +143,58 @@ export interface RemoteTerm {
   imposed_size: [number, number] | null;
 }
 
+/** A Claude session of a dock on another PC. Mirrors
+ *  `remote::client::SessionView`. The fields mean the same as in `Session`. */
+export interface RemoteSessionView {
+  /** Names the session here. Never equal to a local session's id. */
+  key: string;
+  /** The `key` of the terminal it runs in, or null outside a dock terminal. */
+  terminal_key: string | null;
+  /** Its id and its terminal's id on that PC. */
+  id: string;
+  terminal: string | null;
+  cwd: string;
+  repo_root: string | null;
+  worktree: Worktree | null;
+  project: string | null;
+  host: string;
+  name: string | null;
+  ai_title: string | null;
+  custom_name: string | null;
+  /** An `Activity`, or a value that only a newer dock knows. */
+  activity: string;
+  activity_since: number | null;
+  updated_at: number | null;
+  started_at: number | null;
+  current_task: string | null;
+  waiting_message: string | null;
+  last_reply: string | null;
+  model: string | null;
+  context_pct: number | null;
+  status_ts: number | null;
+  agents: number;
+  muted: boolean;
+  ended_at: number | null;
+  end_reason: string | null;
+}
+
 /** A PC whose dock this one connects to. Mirrors `remote::client::PcView`. */
 export interface RemotePcView {
   id: string;
   name: string;
+  /** The color the user chose, a name in `@/lib/pcColor`, or null. */
+  color: string | null;
   status: "connecting" | "connected" | "unreachable";
   /** Why the last attempt to connect failed. */
   error: string | null;
   /** When the PC last sent anything (epoch ms), or null before the first
    *  connection. Up to date only while it isn't connected. */
   last_contact: number | null;
-  /** The last known terminals, also while it isn't connected. */
+  /** The last known terminals and sessions, also while it isn't connected. */
   terminals: RemoteTerm[];
+  sessions: RemoteSessionView[];
+  /** Whether `sessions` was received since the dock started. */
+  sessions_known: boolean;
 }
 
 /** One place in the back/forward history: a dock terminal, or the external
@@ -193,6 +233,9 @@ export interface Session {
    *  share its heading. Null when no `.git` exists above the folder; the list
    *  then groups by the folder itself. */
   repo_root: string | null;
+  /** The repository's name, or null outside one. Sessions of one repository on
+   *  several PCs are grouped by it. */
+  project: string | null;
   /** The linked worktree `cwd` sits in, or null outside a worktree. The row
    *  shows its branch, because the heading names only the main checkout. */
   worktree: Worktree | null;
@@ -240,6 +283,20 @@ export interface Session {
   /** Tombstone marker (epoch ms): set only on "recently ended" entries. */
   ended_at: number | null;
   end_reason: string | null;
+  /** Set for a session on another PC (see `@/lib/remoteSessions`). Its
+   *  `session_id` is then the `key` of its `RemoteSessionView`, and its folders
+   *  are only for display. */
+  remote?: {
+    pc: string;
+    mark: { name: string; color: string };
+    reachable: boolean;
+    /** When that PC last sent anything (epoch ms). */
+    lastContact: number | null;
+    /** The session's and its terminal's id there. */
+    id: string;
+    terminalId: string | null;
+    terminalKey: string | null;
+  };
 }
 
 /** App settings — mirrors the Rust `Settings` struct (camelCase on the wire).
@@ -290,7 +347,19 @@ export interface AppSettings {
   /** Let docks on other PCs show and use this dock's terminals. */
   remoteAccess: boolean;
   /** The other PCs whose docks this one connects to. */
-  remotePcs: { id: string; name: string; command: string[] }[];
+  remotePcs: RemotePcSetting[];
+}
+
+/** One other PC in the settings. Mirrors `remote::RemotePc`. */
+export interface RemotePcSetting {
+  /** Letters, digits, `-` and `_`. */
+  id: string;
+  /** Empty means the name that the PC reports. */
+  name: string;
+  /** The program that connects to that PC's dock, and its arguments. */
+  command: string[];
+  /** A name in `@/lib/pcColor`. Absent means the color for the PC's name. */
+  color?: string;
 }
 
 /** A window rectangle in physical pixels. Mirrors the Rust `placement::Rect`. */

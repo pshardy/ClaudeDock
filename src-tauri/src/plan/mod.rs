@@ -407,10 +407,17 @@ pub fn should_review<R: Runtime>(app: &AppHandle<R>, session_id: &str) -> Review
         let list = crate::state::read_registry(&reg);
         list.iter()
             .find(|s| s.session_id == session_id)
-            .map(|s| (s.plan_review, s.dock_terminal_id.is_some()))
+            .map(|s| (s.plan_review, s.dock_terminal_id.clone()))
     });
+    // The user works with this terminal from another PC and can't see a window
+    // here, so the plan is answered in the terminal, whatever else is set.
+    if let Some((_, Some(terminal))) = &session {
+        if crate::remote::server::is_shown_elsewhere(app, terminal) {
+            return ReviewDecision::No("shown on another PC");
+        }
+    }
 
-    decide_review(&scope, session)
+    decide_review(&scope, session.map(|(own, terminal)| (own, terminal.is_some())))
 }
 
 /// The rule itself, with no app state in the way. `session` is `None` when the

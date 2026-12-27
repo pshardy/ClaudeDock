@@ -128,6 +128,37 @@ fn parse_focus_url(argv: &[String]) -> Option<String> {
     })
 }
 
+/// Extract the key of a session on another PC from a
+/// `claudedock://remote/<key>` argument. The key itself holds slashes.
+fn parse_remote_url(argv: &[String]) -> Option<String> {
+    argv.iter().find_map(|a| {
+        let key = a.trim().strip_prefix("claudedock://remote/")?;
+        Some(key.split(['?', '#']).next().unwrap_or(key).trim_end_matches('/').to_string())
+    })
+}
+
+/// Shows the terminal of a session on another PC, after a click on its toast.
+/// The click may have started the dock, so this waits up to 10 seconds for the
+/// connection. A session outside a terminal only brings up the panel.
+fn handle_remote_request<R: Runtime>(app: &AppHandle<R>, key: String) {
+    show_panel(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for _ in 0..50 {
+            let found = app.state::<remote::client::RemoteManager>().session(&key);
+            if let Some(session) = found {
+                if let Some(view) = session.terminal {
+                    let shown = app.state::<term::TermManager>().select(&app, Some(view));
+                    logging::log(&format!("toast-focus session={key} shown={}", shown.is_ok()));
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        logging::log(&format!("toast-focus session={key} -> not listed after wait"));
+    });
+}
+
 /// Focus the IDE window for a session named by a clicked toast. The session may
 /// not be in the registry yet on a cold start (the watcher discovers it
 /// asynchronously), so retry briefly. Runs on its own thread so it never blocks
@@ -176,6 +207,10 @@ pub fn run() {
                 upgrade::hand_over(app, &exe, || {
                     let _ = app.save_window_state(PANEL_STATE_FLAGS);
                 });
+                return;
+            }
+            if let Some(key) = parse_remote_url(&argv) {
+                handle_remote_request(app, key);
                 return;
             }
             match parse_focus_url(&argv) {
@@ -252,6 +287,15 @@ pub fn run() {
             commands::remote::remote_resize,
             commands::remote::remote_take_size,
             commands::remote::remote_reconnect,
+            commands::remote::remote_this_pc,
+            commands::remote::remote_ssh_command,
+            commands::remote::remote_folders,
+            commands::remote::remote_open,
+            commands::remote::remote_close,
+            commands::remote::remote_rename,
+            commands::remote::remote_mute,
+            commands::remote::remote_dismiss,
+            commands::remote::remote_session_menu,
             commands::term::term_create,
             commands::term::term_drag_create,
             commands::term::term_close,
@@ -385,11 +429,10 @@ pub fn run() {
             app.manage(term::TermManager::new(app.handle(), &shell_pids));
             app.manage(shell_pids.clone());
             app.state::<term::TermManager>().reattach(app.handle(), &shell_pids);
-            // Docks on other PCs. Neither line does anything until the user
-            // sets one up.
-            app.manage(remote::client::RemoteManager::new(settings::read(app.handle()).remote_pcs));
-            app.state::<remote::client::RemoteManager>().start(app.handle());
-            remote::server::start(app.handle());
+            // Docks on other PCs. The connections start further down, once
+            // everything that they report on is there.
+            app.manage(remote::client::RemoteManager::default());
+            app.manage(remote::server::RemoteServer::default());
 
             // Hidden usage-refresh session: the manager the `refresh_usage`
             // command drives, plus the registry of its session ids the watcher
@@ -426,6 +469,8 @@ pub fn run() {
             app.manage(plan::PlanManager::new());
             // Phase 1b: ingest hook events (replay buffered + listen on the pipe).
             ipc::start(app.handle().clone(), watcher_tx);
+            // Nothing starts here until the user sets up another PC.
+            remote::settings_changed(app.handle(), &settings::read(app.handle()));
             // Phase 1c: read-only check that the hooks are installed + current.
             hooks::verify_on_startup(app.handle());
 
@@ -435,6 +480,9 @@ pub fn run() {
             let argv: Vec<String> = std::env::args().collect();
             if let Some(session_id) = parse_focus_url(&argv) {
                 handle_focus_request(app.handle(), session_id);
+            }
+            if let Some(key) = parse_remote_url(&argv) {
+                handle_remote_request(app.handle(), key);
             }
 
             // Dev-only webview self-heal. Debug builds load the panel from the

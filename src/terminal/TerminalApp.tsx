@@ -32,6 +32,8 @@ import { useTerminals } from "@/store/terminals";
 import { useRemote, useRemoteSync } from "@/store/remote";
 import { seedWithRetry } from "@/lib/seed";
 import { useMouseNav } from "@/lib/useMouseNav";
+import { markOf } from "@/lib/remoteSessions";
+import { PcLabel } from "@/components/PcLabel";
 import { useMedia, useMediaSync } from "@/store/media";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { shortPath } from "@/lib/format";
@@ -156,10 +158,12 @@ export default function TerminalApp() {
       ? {
           id: remoteTerm.key,
           title: remoteTerm.title,
-          place: `${remotePc.name} · ${shortPath(remoteTerm.cwd)}`,
+          place: shortPath(remoteTerm.cwd),
           linked: remoteLinked,
         }
       : null;
+  /** The other PC's name and color, while one of its terminals is shown. */
+  const mark = !local && remotePc ? markOf(remotePc) : null;
   /** The pane of the selected terminal. */
   const paneRef = useRef<XtermPaneHandle>(null);
   /** Whether the selected terminal is scrolled to the bottom. */
@@ -196,11 +200,15 @@ export default function TerminalApp() {
       <header
         data-tauri-drag-region="deep"
         className="flex select-none items-center justify-between border-b border-border px-3 py-1.5"
+        // A line in the PC's color on top marks a terminal on another PC. A
+        // shadow, so it takes no room and the terminal keeps its size.
+        style={mark ? { boxShadow: `inset 0 2px 0 ${mark.color}` } : undefined}
       >
         <div className="flex min-w-0 items-baseline gap-2">
           <h1 className="truncate text-sm font-semibold tracking-tight">
             {current?.title ?? "Terminal"}
           </h1>
+          {mark && <PcLabel mark={mark} className="shrink-0 self-center text-xs" />}
           {current && (
             <span className="min-w-0 truncate text-xs text-muted-foreground">
               {current.place}
@@ -263,10 +271,24 @@ export default function TerminalApp() {
         )}
         {remotePc && remotePc.status !== "connected" && (
           // Over the terminal, so it doesn't change the terminal's size.
-          <div className="absolute inset-x-0 bottom-0 border-t border-border bg-background/95 px-3 py-1.5 text-xs text-muted-foreground">
-            {remotePc.name} isn't reachable. The terminal keeps running there. Typing works again
-            once the connection is back.
-          </div>
+          <>
+            <div className="pointer-events-none absolute inset-0 bg-background/50" />
+            <div className="absolute inset-x-0 top-3 flex justify-center px-3">
+              <div className="flex items-center gap-3 rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-md">
+                <span>
+                  {remotePc.name} isn't reachable. Typing works again once the connection is back.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void invoke("remote_reconnect", { pc: remotePc.id }).catch(() => {})}
+                  title="Try to connect now. The dock also tries by itself."
+                  className="shrink-0 rounded border border-border px-2 py-0.5 font-medium transition-colors hover:bg-accent"
+                >
+                  Reconnect
+                </button>
+              </div>
+            </div>
+          </>
         )}
       </div>
       {current && (

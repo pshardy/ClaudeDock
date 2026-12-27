@@ -40,7 +40,7 @@ const HEAD_BYTES: u64 = 64 * 1024;
 const CWD_PROBES: usize = 3;
 
 /// One folder Claude Code has run in, as the [+] menu shows it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecentProject {
     /// The real working directory, backslash-normalized.
     pub path: String,

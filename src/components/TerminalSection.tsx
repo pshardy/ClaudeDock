@@ -46,8 +46,10 @@ import { parentPath, relativeTime } from "@/lib/format";
 import { buildTermGroups, flattenGroups, type TermGroup } from "@/lib/grouping";
 import { useReorder } from "@/lib/useReorder";
 import { GroupHeading } from "./GroupHeading";
+import { RemoteTerminals } from "./RemoteTerminals";
 import { TerminalRow } from "./TerminalRow";
 import { useGroups } from "@/store/groups";
+import { useRemote } from "@/store/remote";
 import { moveSection, startSectionDrag, useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useTerminals } from "@/store/terminals";
@@ -79,6 +81,9 @@ const DRAG_THRESHOLD = 8;
 
 export function TerminalSection() {
   const terminals = useTerminals((s) => s.terminals);
+  /** With the terminals of other PCs. */
+  const total =
+    terminals.length + useRemote((s) => s.pcs.reduce((n, pc) => n + pc.terminals.length, 0));
   const selected = useTerminals((s) => s.selected);
   // Folding hides the rows only. The header, with [+] and the recent-folders
   // menu, stays, and a folder dropped on the panel still opens a terminal.
@@ -260,7 +265,7 @@ export function TerminalSection() {
               ? "Drop folder → new Claude terminal"
               : dragOut
                 ? "Release over a folder in Explorer…"
-                : `Terminals${terminals.length > 0 ? ` (${terminals.length})` : ""}`}
+                : `Terminals${total > 0 ? ` (${total})` : ""}`}
           </span>
         </button>
         <div className="flex items-center gap-0.5">
@@ -378,6 +383,7 @@ export function TerminalSection() {
           })}
         </div>
       )}
+      {!collapsed && <RemoteTerminals />}
     </div>
   );
 }

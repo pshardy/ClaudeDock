@@ -40,6 +40,13 @@
 // hover it shows the same promote and close buttons as the terminal row, at the
 // right end of the title line.
 //
+// A session on another PC (`session.remote`) has that PC's name in its color on
+// the meta line and an edge in the same color. Under a heading that already
+// names the PC, only the edge remains. A click shows its terminal here, and a
+// session outside a dock terminal can't be opened. While the PC isn't reachable,
+// the row is dimmed and shows when it was last heard from. Its actions go to
+// that PC's dock, so none of them uses a window handle or a folder here.
+//
 // Right-click opens a native Windows menu, built in `crate::menu` — an HTML menu
 // can only paint inside the panel window, which is too narrow to hold one. Every
 // item acts in Rust except Rename, which needs the inline input below: Rust
@@ -59,6 +66,8 @@ import {
 import { useEffect, useState, type ComponentType } from "react";
 import { PaddedTime, StatusBadge } from "./StatusBadge";
 import { WhereLabel } from "./WhereLabel";
+import { PcEdge, PcLabel } from "./PcLabel";
+import { renameRemote } from "./RemoteTerminals";
 import { cn } from "@/lib/utils";
 import {
   duration,
@@ -67,6 +76,7 @@ import {
   sessionName,
   shortPath,
 } from "@/lib/format";
+import { useRemote } from "@/store/remote";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
@@ -109,9 +119,12 @@ export function SessionRow({
   now,
   relativeTo,
   reorder,
+  showPc = false,
 }: {
   session: Session;
   now: number;
+  /** Name the PC the session runs on, because no heading above says it. */
+  showPc?: boolean;
   /** The group's repo root, when the row renders under one. The meta line then
    *  shows only the part of the cwd below it — usually nothing, since most
    *  sessions start at the root — because the heading already names the repo.
@@ -122,20 +135,25 @@ export function SessionRow({
   reorder?: RowReorder;
 }) {
   const ended = session.ended_at != null;
+  const remote = session.remote;
+  const away = remote != null && !remote.reachable;
+  const thisPc = useRemote((s) => s.thisPc);
   // Dock-hosted sessions are "focusable" too — the backend routes the same
   // focus_window command to showing their terminal in the viewport.
-  const focusable = session.ide != null || session.dock_terminal_id != null;
+  const focusable =
+    session.ide != null || session.dock_terminal_id != null || remote?.terminalKey != null;
   // A recently-ended dock session: its terminal is gone, so clicking reopens a
   // fresh one in the same folder and resumes the conversation (see `reopen`)
   // rather than trying to focus a window that no longer exists.
-  const reopenable = ended && session.host === "Dock";
-  const clickable = focusable || reopenable;
+  const reopenable = ended && session.host === "Dock" && !away;
+  const clickable = reopenable || (focusable && !(remote && ended));
   const Icon = hostIcon(session.host);
   // Where this session sits, in as few characters as the context allows. Under
   // a heading that is the worktree's branch, if any, and the subfolder.
   const loc =
     relativeTo != null
-      ? rowLocation(session.cwd, session.worktree, relativeTo)
+      ? // The heading's folder is one of this PC.
+        rowLocation(session.cwd, session.worktree, remote ? (session.repo_root ?? session.cwd) : relativeTo)
       : { worktree: null, path: shortPath(session.cwd) };
   const where = loc.path;
   const stamp = session.updated_at ?? session.started_at ?? null;
@@ -147,11 +165,21 @@ export function SessionRow({
 
   // The dock terminal this session runs in, if it is still listed. Selected as
   // primitives so the row re-renders only when one of them changes.
-  const termId = session.dock_terminal_id;
-  const termAlive = useTerminals((s) =>
+  const termId = remote ? remote.terminalId : session.dock_terminal_id;
+  const localAlive = useTerminals((s) =>
     termId == null ? null : (s.terminals.find((t) => t.id === termId)?.alive ?? null),
   );
-  const termSelected = useTerminals((s) => termId != null && s.selected === termId);
+  const remoteAlive = useRemote((s) =>
+    remote?.terminalKey == null
+      ? null
+      : (s.pcs
+          .find((p) => p.id === remote.pc)
+          ?.terminals.find((t) => t.key === remote.terminalKey)?.alive ?? null),
+  );
+  const termAlive = remote ? remoteAlive : localAlive;
+  /** What the terminal is called in the selection. */
+  const termKey = remote ? remote.terminalKey : session.dock_terminal_id;
+  const termSelected = useTerminals((s) => termKey != null && s.selected === termKey);
   const managed = !ended && termId != null && termAlive != null;
   const selected = managed && termSelected;
   const termActions = useTerminalActions(
@@ -159,6 +187,7 @@ export function SessionRow({
     session.session_id,
     displayName,
     termAlive === true,
+    remote && { id: remote.pc, name: remote.mark.name },
   );
 
   // What the row says under the title, keyed to the state (see header comment).
@@ -197,6 +226,7 @@ export function SessionRow({
 
   const tooltip = [
     session.cwd,
+    remote ? `On ${remote.mark.name}${away ? ", which isn't reachable" : ""}` : null,
     session.worktree
       ? `Worktree ${session.worktree.branch ? `on ${session.worktree.branch}` : "with a detached HEAD"}`
       : null,
@@ -218,9 +248,11 @@ export function SessionRow({
       ? `Click to focus ${session.ide.title}`
       : reopenable
         ? "Click to reopen and resume this session"
-        : session.dock_terminal_id
+        : termKey
           ? "Click to show its dock terminal"
-          : null,
+          : remote && !ended
+            ? "Runs outside a dock terminal, so it can't be opened from here"
+            : null,
     reorder ? `Drag to reorder within ${reorder.groupLabel} (or Alt+↑/↓)` : null,
   ]
     .filter(Boolean)
@@ -234,6 +266,14 @@ export function SessionRow({
     // foreground, or a closed terminal) it returns a user-facing message we
     // surface as a transient banner.
     const { setFocusError } = useSessions.getState();
+    if (remote) {
+      void invoke("term_select", { id: remote.terminalKey })
+        .then(() => setFocusError(null))
+        .catch((err: unknown) => {
+          setFocusError(typeof err === "string" ? err : "Couldn't show that terminal.");
+        });
+      return;
+    }
     // A dock session selects its terminal, and the media viewer closes if that
     // is another terminal. Any other session leaves the selection as it is, so
     // the viewer has to be told to close. The click alone closes it, even if
@@ -255,10 +295,11 @@ export function SessionRow({
     // resumed session registers, the watcher drops this tombstone (its id is
     // live again) and a live row takes its place.
     const { setFocusError } = useSessions.getState();
-    void invoke("term_create", {
-      cwd: session.cwd,
-      resumeSessionId: session.session_id,
-    })
+    void (
+      remote
+        ? invoke("remote_open", { pc: remote.pc, cwd: session.cwd, resume: remote.id })
+        : invoke("term_create", { cwd: session.cwd, resumeSessionId: session.session_id })
+    )
       .then(() => setFocusError(null))
       .catch((err: unknown) => {
         setFocusError(
@@ -284,9 +325,13 @@ export function SessionRow({
     // This does not resolve until the menu closes — Windows runs a popup menu
     // in its own message loop. By then the chosen item has already acted, and
     // the row catches up on the next `sessions-update`.
-    void invoke("open_session_menu", { sessionId: session.session_id }).catch(
-      () => {},
-    );
+    // While a PC isn't reachable, none of its menu's actions could be done.
+    if (away) return;
+    void (
+      remote
+        ? invoke("remote_session_menu", { key: session.session_id })
+        : invoke("open_session_menu", { sessionId: session.session_id })
+    ).catch(() => {});
   };
 
   // "Rename" is the one menu item the backend can't finish on its own — it puts
@@ -304,6 +349,10 @@ export function SessionRow({
     setEditing(false);
     const name = draft.trim();
     if (!name || name === displayName) return;
+    if (remote) {
+      renameRemote(remote.pc, remote.id, remote.terminalId, name);
+      return;
+    }
     void invoke("set_session_name", {
       sessionId: session.session_id,
       name,
@@ -355,11 +404,13 @@ export function SessionRow({
           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         reorder && "touch-none select-none",
         // Muted and ended rows read as dialed-down at a glance.
-        (session.muted || ended) && "opacity-60",
+        (session.muted || ended || away) && "opacity-60",
         selected && "border-border bg-accent",
+        remote && "relative overflow-hidden",
         reorder?.dragging && "border-ring bg-accent opacity-80 shadow-lg",
       )}
     >
+      {remote && <PcEdge color={remote.mark.color} />}
       {/* The row is `items-center`, which would float a lone icon between the
           title and the lines under it. `self-start` pins this column to the top
           instead, and `pt-0.5` centres the 16px icon on the 20px title line, so
@@ -416,7 +467,7 @@ export function SessionRow({
               // the context menu's "Rename" is the conflict-free path.
               onDoubleClick={(e) => {
                 e.stopPropagation();
-                if (!ended) startRename();
+                if (!ended && !away) startRename();
               }}
               title={ended ? displayName : `${displayName} — double-click to rename`}
               className="truncate text-xs font-medium text-foreground"
@@ -424,7 +475,7 @@ export function SessionRow({
               {displayName}
             </span>
           )}
-          {managed && !editing && (
+          {managed && !editing && !away && (
             // The buttons are 20px tall and the title line is 16px. The -2px
             // margins let them overlap the row's padding, so showing them on
             // hover does not change the row's height. They also show while the
@@ -433,7 +484,7 @@ export function SessionRow({
             <div className="-my-0.5 ml-auto hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-visible:flex group-has-[:focus-visible]:flex">
               <TerminalActionButtons
                 alive={termAlive}
-                promote={termActions.promote}
+                promote={remote ? undefined : termActions.promote}
                 close={termActions.close}
               />
             </div>
@@ -447,9 +498,17 @@ export function SessionRow({
             at this box rather than painting across the status badge. Under a
             repo heading the path is the subfolder the session runs in, and
             empty for the common case of running at the root. */}
-        {(loc.worktree || where || metaModel || metaCtx != null || metaAgents != null) && (
+        {(showPc || away || loc.worktree || where || metaModel || metaCtx != null || metaAgents != null) && (
           <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
             {[
+              showPc && (
+                <PcLabel key="pc" mark={remote?.mark} name={thisPc} className="shrink-0" />
+              ),
+              away && remote.lastContact != null && (
+                <span key="contact" className="shrink-0">
+                  last contact {relativeTime(remote.lastContact, now)}
+                </span>
+              ),
               (loc.worktree || where) && (
                 <WhereLabel key="where" worktree={loc.worktree} path={where} />
               ),
@@ -513,6 +572,10 @@ export function SessionRow({
       {ended ? (
         <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
           ended <PaddedTime label={relativeTime(session.ended_at ?? now, now)} />
+        </span>
+      ) : away ? (
+        <span className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">
+          Not reachable
         </span>
       ) : (
         <StatusBadge activity={session.activity} detail={timeLabel} />

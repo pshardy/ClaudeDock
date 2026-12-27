@@ -22,10 +22,13 @@ import {
   Folder,
   GitBranch,
   GitFork,
+  MonitorSmartphone,
 } from "lucide-react";
+import { PcLabel } from "./PcLabel";
 import { cn } from "@/lib/utils";
 import { useGroups } from "@/store/groups";
 import type { GroupHeader } from "@/lib/grouping";
+import type { PcMark } from "@/lib/remoteSessions";
 
 /** Layout the heading keeps whether it is showing a name or an input box.
  *  The heading sticks at `top-0`, which is the inside edge of the scroll
@@ -41,6 +44,8 @@ const NESTED_CLASS = "static z-auto py-0.5";
 export function GroupHeading({
   group,
   count,
+  total,
+  pc = null,
   collapsed,
   onToggle,
   title,
@@ -54,8 +59,12 @@ export function GroupHeading({
   nested = false,
 }: {
   group: GroupHeader;
-  /** How many members the group has. */
+  /** How many members the group shows. */
   count: number;
+  /** How many it has, when a filter hides some of them. */
+  total?: number;
+  /** The other PC that all members run on, or "mixed" for several PCs. */
+  pc?: PcMark | "mixed" | null;
   collapsed: boolean;
   onToggle: () => void;
   /** Tooltip for the heading button. */
@@ -171,7 +180,16 @@ export function GroupHeading({
       {group.qualifier && (
         <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
       )}
-      <span className="shrink-0 tabular-nums">{count}</span>
+      <span className="shrink-0 tabular-nums">
+        {total != null && total !== count ? `${count} of ${total}` : count}
+      </span>
+      {pc === "mixed" ? (
+        <span title="Its sessions run on several PCs" className="shrink-0">
+          <MonitorSmartphone className="h-3 w-3" aria-label="Sessions on several PCs" />
+        </span>
+      ) : (
+        pc && <PcLabel mark={pc} className="text-[11px]" />
+      )}
       {allMuted && (
         <BellOff className="h-3 w-3 shrink-0" aria-label="Every session here is muted" />
       )}

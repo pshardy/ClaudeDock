@@ -32,7 +32,7 @@ import { useTerminalActions } from "@/lib/useTerminalActions";
 import type { Activity, Session, TermInfo } from "@/types";
 
 /** Mirror of the StatusBadge dot colors, dot-only — rows here are compact. */
-const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
+export const DOT: Record<Activity, { dot: string; pulse: boolean; label: string }> = {
   waiting: { dot: "bg-amber-400", pulse: true, label: "needs you" },
   busy: { dot: "bg-emerald-400", pulse: true, label: "working" },
   background: { dot: "bg-sky-400", pulse: true, label: "running a background task" },
@@ -202,7 +202,8 @@ export function TerminalRow({
 }
 
 /** The hover buttons of a dock terminal: promote it to a standalone window, and
- *  close it. A dead shell has nothing to promote, so it only gets the close
+ *  close it. A terminal on another PC has no `promote`, because the window would
+ *  open there. A dead shell has nothing to promote, so it only gets the close
  *  button, which then removes it from the list. `className` sets how the
  *  buttons hide while the row is not hovered. */
 export function TerminalActionButtons({
@@ -212,7 +213,7 @@ export function TerminalActionButtons({
   className,
 }: {
   alive: boolean;
-  promote: (e: React.MouseEvent) => void;
+  promote?: (e: React.MouseEvent) => void;
   close: (e: React.MouseEvent) => void;
   className?: string;
 }) {
@@ -220,7 +221,7 @@ export function TerminalActionButtons({
     "flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-background hover:text-foreground";
   return (
     <>
-      {alive && (
+      {alive && promote && (
         <button
           type="button"
           onClick={promote}

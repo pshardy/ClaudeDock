@@ -9,17 +9,26 @@
 // While a connection is down, the PC's last known terminals stay listed, and
 // the ones the user has open here stay attached in `viewers`. After the next
 // connection they are attached again, and the replay brings them up to date.
-// Typing fails in between, so no keystroke is kept and sent later.
+// Typing fails in between, so no keystroke is kept and sent later. The last
+// known sessions stay listed too. The windows show both as not reachable.
+//
+// `apply` adds, changes and removes links while the dock runs. A removed link's
+// thread ends by itself, and `stopped` tells it to.
 
-use super::proto::{self, Opened, Preamble, RemoteTerm, Report, Request, DEAD_AFTER, MAX_INPUT, PING_EVERY, PROTOCOL};
+use super::proto::{
+    self, Action, Opened, Outcome, Preamble, RemoteSession, RemoteTerm, Report, Request, DEAD_AFTER, MAX_INPUT,
+    PING_EVERY, PROTOCOL,
+};
 use super::{view_key, RemotePc};
 use crate::logging;
 use crate::ptyhost::proto::{self as frames, Frame};
 use crate::term::size::Grid;
 use crate::term::TermManager;
+use crate::watcher::Activity;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -33,6 +42,13 @@ const RETRY_AFTER: [Duration; 5] = [
     Duration::from_secs(15),
     Duration::from_secs(30),
 ];
+
+/// How long the user waits for the answer to an `Action`. Opening a terminal can
+/// start the PTY host there, which takes a few seconds.
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+
+/// How often the dock checks which remote terminal the user is looking at.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// The most of the command's error output that is kept.
 const MAX_ERROR: usize = 300;
@@ -50,6 +66,8 @@ pub enum Status {
 pub struct PcView {
     pub id: String,
     pub name: String,
+    /// The color that the user chose, if any.
+    pub color: Option<String>,
     pub status: Status,
     /// Why the last attempt failed, in the command's own words.
     pub error: Option<String>,
@@ -57,6 +75,10 @@ pub struct PcView {
     /// connection. Kept up to date only while the PC is not connected.
     pub last_contact: Option<i64>,
     pub terminals: Vec<TermView>,
+    pub sessions: Vec<SessionView>,
+    /// Whether `sessions` was received since the dock started. Without it, the
+    /// PC may have sessions that are not listed.
+    pub sessions_known: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -65,6 +87,30 @@ pub struct TermView {
     pub key: String,
     #[serde(flatten)]
     pub term: RemoteTerm,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionView {
+    /// Names the session in the windows here, in the form of a view key.
+    pub key: String,
+    /// The view key of the terminal it runs in.
+    pub terminal_key: Option<String>,
+    #[serde(flatten)]
+    pub session: RemoteSession,
+}
+
+/// What a menu or a notification needs to know about a session.
+pub struct SessionRef {
+    pub key: String,
+    pub pc: String,
+    pub pc_name: String,
+    pub id: String,
+    /// The view key of its terminal.
+    pub terminal: Option<String>,
+    pub host: String,
+    pub ended: bool,
+    pub muted: bool,
+    pub has_custom_name: bool,
 }
 
 /// A terminal of the other PC that is open here.
@@ -80,13 +126,30 @@ struct State {
     /// The name that the other dock reports.
     reported_name: Option<String>,
     terminals: Vec<RemoteTerm>,
+    sessions: Vec<RemoteSession>,
+    sessions_known: bool,
     viewers: HashMap<String, View>,
     /// Frames for the other dock, while connected.
     out: Option<mpsc::Sender<Vec<u8>>>,
+    /// Who waits for the answer to an `Action`, by its number.
+    asked: HashMap<u64, mpsc::Sender<Outcome>>,
+    /// What the other dock was told last in `Request::Looking`.
+    looking: (Option<String>, Option<String>),
+    /// Notifications about sessions that the list here lacked, because the
+    /// newest list was still on its way. They count once it has arrived.
+    early: Vec<(String, bool)>,
+    /// The running command.
+    child: Option<Arc<Mutex<Child>>>,
 }
 
 struct Link {
-    pc: RemotePc,
+    id: String,
+    command: Vec<String>,
+    /// The name and the color from the settings, which can change while the
+    /// connection stays.
+    label: Mutex<(String, Option<String>)>,
+    /// The PC was removed from the settings.
+    stopped: AtomicBool,
     state: Mutex<State>,
     /// Ends the pause before the next attempt.
     retry: (Mutex<bool>, Condvar),
@@ -100,55 +163,122 @@ fn not_reachable() -> String {
     "That PC isn't reachable right now.".to_string()
 }
 
-/// Managed state: the connections to all configured PCs.
+/// Managed state: the connections to all configured PCs, in the order of the
+/// settings.
+#[derive(Default)]
 pub struct RemoteManager {
-    links: Vec<Arc<Link>>,
+    links: Mutex<Vec<Arc<Link>>>,
+    /// Whether the thread runs that reports what the user looks at.
+    watches_looks: AtomicBool,
+}
+
+/// The activities of all sessions on connected PCs, for the tray icon. With
+/// `hide_sdk`, the ones that the panel hides are left out.
+pub fn activities<R: Runtime>(app: &AppHandle<R>, hide_sdk: bool) -> Vec<Activity> {
+    let Some(mgr) = app.try_state::<RemoteManager>() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for link in mgr.links() {
+        let st = lock(&link.state);
+        if st.status == Status::Connected {
+            out.extend(st.sessions.iter().filter(|s| s.ended_at.is_none() && !(hide_sdk && s.host == "SDK")).map(
+                |s| match s.activity.as_str() {
+                    "waiting" => Activity::Waiting,
+                    "busy" | "background" => Activity::Busy,
+                    _ => Activity::Idle,
+                },
+            ));
+        }
+    }
+    out
 }
 
 impl RemoteManager {
-    pub fn new(pcs: Vec<RemotePc>) -> Self {
-        let mut links: Vec<Arc<Link>> = Vec::new();
-        for pc in pcs {
-            if !pc.is_valid() || links.iter().any(|l| l.pc.id == pc.id) {
-                logging::log("REMOTE ignored an entry of remotePcs: its id or command is unusable");
-                continue;
+    /// Makes the connections fit the settings. A PC whose command did not
+    /// change keeps its connection.
+    pub fn apply<R: Runtime>(&self, app: &AppHandle<R>, pcs: Vec<RemotePc>) {
+        let mut removed = Vec::new();
+        {
+            let mut links = lock(&self.links);
+            let mut old = std::mem::take(&mut *links);
+            for pc in pcs {
+                if !pc.is_valid() || links.iter().any(|l| l.id == pc.id) {
+                    logging::log("REMOTE ignored an entry of remotePcs: its id or command is unusable");
+                    continue;
+                }
+                let label = (pc.name, pc.color);
+                if let Some(at) = old.iter().position(|l| l.id == pc.id && l.command == pc.command) {
+                    let link = old.remove(at);
+                    *lock(&link.label) = label;
+                    links.push(link);
+                } else {
+                    let link = Arc::new(Link::new(pc.id, pc.command, label));
+                    links.push(link.clone());
+                    let app = app.clone();
+                    std::thread::spawn(move || link.run(&app));
+                }
             }
-            links.push(Arc::new(Link {
-                pc,
-                state: Mutex::new(State {
-                    status: Status::Connecting,
-                    error: None,
-                    last_contact: None,
-                    reported_name: None,
-                    terminals: Vec::new(),
-                    viewers: HashMap::new(),
-                    out: None,
-                }),
-                retry: Default::default(),
-            }));
+            if !links.is_empty() && !self.watches_looks.swap(true, Ordering::Relaxed) {
+                let app = app.clone();
+                std::thread::spawn(move || report_looks(&app));
+            }
+            removed.append(&mut old);
         }
-        RemoteManager { links }
+        for link in removed {
+            // Ending the command can take a moment, and this may be the main
+            // thread.
+            let app = app.clone();
+            std::thread::spawn(move || link.stop(&app));
+        }
+        let _ = app.emit("remote-update", self.list());
     }
 
-    /// Starts one connection for each PC.
-    pub fn start<R: Runtime>(&self, app: &AppHandle<R>) {
-        for link in &self.links {
-            let (link, app) = (link.clone(), app.clone());
-            std::thread::spawn(move || link.run(&app));
-        }
+    fn links(&self) -> Vec<Arc<Link>> {
+        lock(&self.links).clone()
     }
 
     pub fn list(&self) -> Vec<PcView> {
-        self.links.iter().map(|l| l.view()).collect()
+        self.links().iter().map(|l| l.view()).collect()
     }
 
-    fn link(&self, pc: &str) -> Result<&Arc<Link>, String> {
-        self.links.iter().find(|l| l.pc.id == pc).ok_or_else(|| "That PC isn't set up.".to_string())
+    fn link(&self, pc: &str) -> Result<Arc<Link>, String> {
+        self.links().into_iter().find(|l| l.id == pc).ok_or_else(|| "That PC isn't set up.".to_string())
+    }
+
+    /// The session that `key` names, as in `SessionView::key`.
+    pub fn session(&self, key: &str) -> Option<SessionRef> {
+        self.links().iter().find_map(|l| l.session(|id| view_key(&l.id, id) == key))
+    }
+
+    /// Asks the other dock to do something and waits for its answer. Call it
+    /// from a thread that may block.
+    pub fn ask(&self, pc: &str, action: Action) -> Result<Outcome, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let link = self.link(pc)?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (tx, answer) = mpsc::channel();
+        {
+            let mut st = lock(&link.state);
+            st.send(&Request::Do { n, action })?;
+            st.asked.insert(n, tx);
+        }
+        let outcome = answer.recv_timeout(ANSWER_WITHIN);
+        lock(&link.state).asked.remove(&n);
+        match outcome {
+            Ok(Outcome { error: Some(e), .. }) => Err(e),
+            Ok(outcome) => Ok(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{} didn't answer.", link.name())),
+            // It may have been done, so this doesn't say that it failed.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(format!("The connection to {} ended before it answered.", link.name()))
+            }
+        }
     }
 
     /// Whether `key` names a terminal that another PC lists.
     pub fn contains(&self, key: &str) -> bool {
-        self.links.iter().any(|l| lock(&l.state).terminals.iter().any(|t| view_key(&l.pc.id, &t.id) == key))
+        self.links().iter().any(|l| lock(&l.state).terminals.iter().any(|t| view_key(&l.id, &t.id) == key))
     }
 
     /// Shows a terminal here: its output so far, then live output. The viewer
@@ -172,7 +302,8 @@ impl RemoteManager {
     }
 
     pub fn write(&self, pc: &str, id: &str, data: &str) -> Result<(), String> {
-        let st = lock(&self.link(pc)?.state);
+        let link = self.link(pc)?;
+        let st = lock(&link.state);
         for part in data.as_bytes().chunks(MAX_INPUT) {
             st.send_bytes(frames::encode(&Frame::Input { id: id.to_string(), data: part.to_vec() }))?;
         }
@@ -180,7 +311,8 @@ impl RemoteManager {
     }
 
     pub fn resize(&self, pc: &str, id: &str, grid: Grid) -> Result<(), String> {
-        let mut st = lock(&self.link(pc)?.state);
+        let link = self.link(pc)?;
+        let mut st = lock(&link.state);
         if let Some(v) = st.viewers.get_mut(id) {
             v.grid = grid;
         }
@@ -191,14 +323,14 @@ impl RemoteManager {
 
     /// The user works with this terminal here, so this dock decides its size.
     pub fn mark_used(&self, pc: &str, id: &str) -> Result<(), String> {
-        lock(&self.link(pc)?.state).send(&Request::Used { id: id.to_string() })
+        let link = self.link(pc)?;
+        let st = lock(&link.state);
+        st.send(&Request::Used { id: id.to_string() })
     }
 
     /// Tries to connect now instead of after the pause.
     pub fn reconnect(&self, pc: &str) -> Result<(), String> {
-        let link = self.link(pc)?;
-        *lock(&link.retry.0) = true;
-        link.retry.1.notify_all();
+        self.link(pc)?.wake();
         Ok(())
     }
 }
@@ -228,23 +360,144 @@ struct Ended {
     reason: String,
 }
 
+/// Tells each PC which of its terminals the user is looking at here, so that it
+/// treats the session as seen. Runs as long as the dock.
+fn report_looks<R: Runtime>(app: &AppHandle<R>) {
+    loop {
+        std::thread::sleep(LOOK_EVERY);
+        let (Some(mgr), Some(terms)) = (app.try_state::<RemoteManager>(), app.try_state::<TermManager>()) else {
+            continue;
+        };
+        let links = mgr.links();
+        if links.is_empty() {
+            continue;
+        }
+        let on_screen = terms.view_on_screen(app);
+        for link in links {
+            let mut st = lock(&link.state);
+            let shown = on_screen.as_ref().and_then(|(key, attended)| {
+                let term = st.terminals.iter().find(|t| view_key(&link.id, &t.id) == *key)?;
+                Some((term.id.clone(), *attended))
+            });
+            let looked_at = shown.as_ref().filter(|(_, attended)| *attended).map(|(id, _)| id.clone());
+            let now = (looked_at, shown.map(|(id, _)| id));
+            let report = Request::Looking { looked_at: now.0.clone(), shown: now.1.clone() };
+            if st.looking != now && st.send(&report).is_ok() {
+                st.looking = now;
+            }
+        }
+    }
+}
+
 impl Link {
-    fn view(&self) -> PcView {
-        let st = lock(&self.state);
-        let name = Some(self.pc.name.trim().to_string())
+    fn new(id: String, command: Vec<String>, label: (String, Option<String>)) -> Self {
+        Link {
+            id,
+            command,
+            label: Mutex::new(label),
+            stopped: AtomicBool::new(false),
+            state: Mutex::new(State {
+                status: Status::Connecting,
+                error: None,
+                last_contact: None,
+                reported_name: None,
+                terminals: Vec::new(),
+                sessions: Vec::new(),
+                sessions_known: false,
+                viewers: HashMap::new(),
+                out: None,
+                asked: HashMap::new(),
+                looking: (None, None),
+                early: Vec::new(),
+                child: None,
+            }),
+            retry: Default::default(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Ends the connection for good. Its terminals keep running there.
+    fn stop<R: Runtime>(&self, app: &AppHandle<R>) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let (child, terminals) = {
+            let mut st = lock(&self.state);
+            st.out = None;
+            st.viewers.clear();
+            st.sessions.clear();
+            (st.child.take(), std::mem::take(&mut st.terminals))
+        };
+        if let Some(child) = child {
+            end(&mut lock(&child));
+        }
+        self.wake();
+        if let Some(mgr) = app.try_state::<TermManager>() {
+            for t in terminals {
+                mgr.forget_view(app, &view_key(&self.id, &t.id));
+            }
+        }
+        logging::log(&format!("REMOTE pc={} removed", self.id));
+    }
+
+    /// Ends the pause before the next attempt.
+    fn wake(&self) {
+        *lock(&self.retry.0) = true;
+        self.retry.1.notify_all();
+    }
+
+    fn name(&self) -> String {
+        self.name_with(&lock(&self.state))
+    }
+
+    fn name_with(&self, st: &State) -> String {
+        Some(lock(&self.label).0.trim().to_string())
             .filter(|n| !n.is_empty())
             .or_else(|| st.reported_name.clone())
-            .unwrap_or_else(|| self.pc.id.clone());
+            .unwrap_or_else(|| self.id.clone())
+    }
+
+    /// The first session whose id fits `test`.
+    fn session(&self, test: impl Fn(&str) -> bool) -> Option<SessionRef> {
+        let st = lock(&self.state);
+        let s = st.sessions.iter().find(|s| test(&s.id))?;
+        Some(SessionRef {
+            key: view_key(&self.id, &s.id),
+            pc: self.id.clone(),
+            pc_name: self.name_with(&st),
+            id: s.id.clone(),
+            terminal: s.terminal.as_ref().map(|t| view_key(&self.id, t)),
+            host: s.host.clone(),
+            ended: s.ended_at.is_some(),
+            muted: s.muted,
+            has_custom_name: s.custom_name.as_deref().is_some_and(|n| !n.trim().is_empty()),
+        })
+    }
+
+    fn view(&self) -> PcView {
+        let st = lock(&self.state);
         PcView {
-            id: self.pc.id.clone(),
-            name,
+            id: self.id.clone(),
+            name: self.name_with(&st),
+            color: lock(&self.label).1.clone(),
+            sessions_known: st.sessions_known,
             status: st.status,
             error: st.error.clone(),
             last_contact: st.last_contact,
             terminals: st
                 .terminals
                 .iter()
-                .map(|t| TermView { key: view_key(&self.pc.id, &t.id), term: t.clone() })
+                .map(|t| TermView { key: view_key(&self.id, &t.id), term: t.clone() })
+                .collect(),
+            sessions: st
+                .sessions
+                .iter()
+                .map(|s| SessionView {
+                    key: view_key(&self.id, &s.id),
+                    terminal_key: s.terminal.as_ref().map(|t| view_key(&self.id, t)),
+                    session: s.clone(),
+                })
                 .collect(),
         }
     }
@@ -284,18 +537,24 @@ impl Link {
 
     fn run<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) {
         let mut failures = 0;
-        loop {
+        while !self.is_stopped() {
             let ended = self.connect(app);
+            if self.is_stopped() {
+                return;
+            }
             {
                 let mut st = lock(&self.state);
                 st.out = None;
+                st.child = None;
+                // Whoever still waits for an answer gets an error now.
+                st.asked.clear();
                 st.status = Status::Unreachable;
                 st.error = Some(ended.reason);
             }
             // The reason can hold text from the other PC, so it is shown, but
             // only the fact is logged.
             if ended.was_connected || failures == 0 {
-                logging::log(&format!("REMOTE pc={} not reachable, trying again", self.pc.id));
+                logging::log(&format!("REMOTE pc={} not reachable, trying again", self.id));
             }
             self.emit(app);
             failures = if ended.was_connected { 0 } else { failures + 1 };
@@ -311,9 +570,9 @@ impl Link {
     /// Runs one connection from start to end.
     fn connect<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> Ended {
         let failed = |reason: String| Ended { was_connected: false, reason };
-        let mut child = match start(&self.pc.command) {
+        let mut child = match start(&self.command) {
             Ok(c) => c,
-            Err(e) => return failed(format!("Couldn't start {}: {e}", self.pc.command[0])),
+            Err(e) => return failed(format!("Couldn't start {}: {e}", self.command[0])),
         };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -328,6 +587,11 @@ impl Link {
         std::thread::spawn(move || write_all(stdin, &rx));
         let heard = Arc::new(Mutex::new(Instant::now()));
         let child = Arc::new(Mutex::new(child));
+        lock(&self.state).child = Some(child.clone());
+        if self.is_stopped() {
+            // `stop` may have come before it could see this command.
+            end(&mut lock(&child));
+        }
         let over = self.watch(child.clone(), heard.clone(), tx.clone());
 
         let _ = tx.send(proto::encode(&Request::Hello { protocol: PROTOCOL, features: Vec::new() }));
@@ -405,6 +669,32 @@ impl Link {
                     Ok(Report::Replay { id }) => {
                         self.show(&id, InvokeResponseBody::Json("\"clear\"".to_string()));
                     }
+                    Ok(Report::Sessions { now, mut sessions }) => {
+                        let offset = chrono::Utc::now().timestamp_millis() - now;
+                        for s in &mut sessions {
+                            s.shift_times(offset);
+                        }
+                        let early = {
+                            let mut st = lock(&self.state);
+                            st.sessions = sessions;
+                            st.sessions_known = true;
+                            std::mem::take(&mut st.early)
+                        };
+                        self.emit(app);
+                        for (session, needs_you) in early {
+                            self.notify(app, &session, needs_you);
+                        }
+                    }
+                    Ok(Report::Did { n, outcome }) => {
+                        if let Some(waiting) = lock(&self.state).asked.remove(&n) {
+                            let _ = waiting.send(outcome);
+                        }
+                    }
+                    Ok(Report::Attention { session, needs_you }) => {
+                        if !self.notify(app, &session, needs_you) {
+                            lock(&self.state).early.push((session, needs_you));
+                        }
+                    }
                     Ok(Report::Hello { .. } | Report::Ping) | Err(_) => {}
                 },
                 Frame::Input { .. } => {}
@@ -413,17 +703,29 @@ impl Link {
         Ok(())
     }
 
+    /// Tells the user about a session. Returns false if it isn't listed.
+    fn notify<R: Runtime>(&self, app: &AppHandle<R>, session: &str, needs_you: bool) -> bool {
+        let Some(session) = self.session(|id| id == session) else {
+            return false;
+        };
+        crate::notify::dispatcher::on_remote(app, &session, needs_you);
+        let _ = lock(&self.state).send(&Request::Noticed { session: session.id });
+        true
+    }
+
     fn connected(&self, name: String, out: mpsc::Sender<Vec<u8>>) {
         let mut st = lock(&self.state);
         st.status = Status::Connected;
         st.error = None;
         st.reported_name = Some(name);
         st.out = Some(out);
+        st.looking = (None, None);
+        st.early.clear();
         for id in st.viewers.keys() {
             let elsewhere = st.terminals.iter().any(|t| t.id == *id && t.imposed_size.is_some());
             let _ = st.send_attach(id, if elsewhere { Opened::Again } else { Opened::AgainAsOwner });
         }
-        logging::log(&format!("REMOTE pc={} connected", self.pc.id));
+        logging::log(&format!("REMOTE pc={} connected", self.id));
     }
 
     fn show(&self, id: &str, body: InvokeResponseBody) {
@@ -450,15 +752,30 @@ impl Link {
         };
         if let Some(mgr) = app.try_state::<TermManager>() {
             for id in closed {
-                mgr.forget_view(app, &view_key(&self.pc.id, &id));
+                mgr.forget_view(app, &view_key(&self.id, &id));
             }
         }
         self.emit(app);
     }
 }
 
+/// Windows' own `ssh`, where `ssh` alone is asked for. Git for Windows brings
+/// another one, which can come first in the search path, and that one changes
+/// backslashes in the command for the other PC.
+fn program(name: &str) -> std::path::PathBuf {
+    if name.eq_ignore_ascii_case("ssh") {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let own = std::path::Path::new(&root).join(r"System32\OpenSSH\ssh.exe");
+            if own.is_file() {
+                return own;
+            }
+        }
+    }
+    name.into()
+}
+
 fn start(command: &[String]) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&command[0]);
+    let mut cmd = Command::new(program(&command[0]));
     cmd.args(&command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {

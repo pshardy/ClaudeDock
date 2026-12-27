@@ -38,6 +38,10 @@ pub struct RemotePc {
     pub name: String,
     /// The program that connects to the PC's dock, and its arguments.
     pub command: Vec<String>,
+    /// The color that marks the PC, one of the names in `src/lib/pcColor.ts`.
+    /// `None` means the color that belongs to its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 impl RemotePc {
@@ -48,6 +52,37 @@ impl RemotePc {
             && self.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             && self.command.first().is_some_and(|p| !p.trim().is_empty())
     }
+}
+
+/// Starts the program on the other PC that connects to its dock. The dock's
+/// installer puts it there. SSH may start `cmd` or PowerShell over there, so
+/// `cmd` is asked to fill in the folder. PowerShell drops quotes around a text
+/// without spaces, so the path itself can't be quoted, and it may have a space.
+/// `cd` takes such a path as it is.
+const BRIDGE: &str = r#"cmd /c "cd /d %LOCALAPPDATA%\ClaudeDock\bin && .\claude-dock-remote.exe""#;
+
+/// The command that reaches the dock on `host` over SSH. `host` is what the
+/// user gives `ssh`: a name from their SSH settings, an address, or
+/// `user@address`. `BatchMode` makes SSH fail instead of asking for a password
+/// that nobody could type.
+pub fn ssh_command(host: &str) -> Result<Vec<String>, String> {
+    let host = host.trim();
+    let allowed = |c: char| c.is_alphanumeric() || "-_.@:[]\\%".contains(c);
+    // A leading dash would be read as an option.
+    if host.is_empty() || host.starts_with('-') || !host.chars().all(allowed) {
+        return Err("Enter the PC's name or address as you'd give it to ssh, such as user@pc.".to_string());
+    }
+    let args = [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", host, BRIDGE,
+    ];
+    Ok(args.map(str::to_string).to_vec())
+}
+
+/// Applies changed settings to the running connections.
+pub fn settings_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>, settings: &crate::settings::Settings) {
+    use tauri::Manager;
+    server::allow(app, settings.remote_access);
+    app.state::<client::RemoteManager>().apply(app, settings.remote_pcs.clone());
 }
 
 /// Reads the setting `remotePcs`, and skips entries that don't have the right
@@ -81,7 +116,7 @@ mod tests {
     use super::*;
 
     fn pc(id: &str, command: &[&str]) -> RemotePc {
-        RemotePc { id: id.into(), name: String::new(), command: command.iter().map(|s| s.to_string()).collect() }
+        RemotePc { id: id.into(), name: String::new(), color: None, command: command.iter().map(|s| s.to_string()).collect() }
     }
 
     #[test]
@@ -103,6 +138,17 @@ mod tests {
         };
         assert_eq!(read(r#"[{"id":"a"},{"id":"b","command":["ssh"]},{"id":"c","command":"ssh"},7]"#), ["b"]);
         assert!(read(r#""ssh""#).is_empty());
+    }
+
+    #[test]
+    fn a_host_never_becomes_an_ssh_option() {
+        for host in ["desk", "me@desk.local", "me@10.0.0.2", r"DOMAIN\me@desk", " desk "] {
+            let command = ssh_command(host).unwrap();
+            assert_eq!(command[command.len() - 2], host.trim());
+        }
+        for host in ["", "  ", "-oProxyCommand=calc", "desk calc", "desk;calc", "a\"b"] {
+            assert!(ssh_command(host).is_err(), "{host:?}");
+        }
     }
 
     #[test]

@@ -54,13 +54,16 @@ pub struct RepoInfo {
     /// anything else it is the working tree that holds the folder.
     /// Backslash-normalized, the same shape a cwd carries.
     pub root: String,
+    /// The repository's name, by which the panel groups its checkouts on
+    /// several PCs. See `project_name`.
+    pub project: String,
     /// Set when the folder is inside a linked worktree.
     pub worktree: Option<Worktree>,
 }
 
 /// A linked worktree that a session or terminal runs in. Sent to the panel as
 /// `{ root, branch, parent }`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Worktree {
     /// The worktree's own top folder, backslash-normalized.
     pub root: String,
@@ -78,6 +81,8 @@ pub struct Worktree {
 struct Found {
     /// The group key, as in `RepoInfo::root`.
     root: String,
+    /// As in `RepoInfo::project`.
+    project: String,
     /// Set for a linked worktree.
     worktree: Option<FoundWorktree>,
 }
@@ -97,6 +102,7 @@ impl Found {
     fn info(&self) -> RepoInfo {
         RepoInfo {
             root: self.root.clone(),
+            project: self.project.clone(),
             worktree: self.worktree.as_ref().map(|w| Worktree {
                 root: w.root.clone(),
                 branch: read_branch(&w.git_dir),
@@ -169,12 +175,49 @@ fn find_root(dir: &str) -> Option<Found> {
             Some(linked) => {
                 let parent = parent_worktree(&tree, &linked.siblings);
                 Found {
+                    project: project_name(&linked.main),
                     root: linked.main,
                     worktree: Some(FoundWorktree { root: tree, git_dir: linked.git_dir, parent }),
                 }
             }
-            None => Found { root: tree, worktree: None },
+            None => Found { project: project_name(&tree), root: tree, worktree: None },
         });
+    }
+    None
+}
+
+/// The name of the repository whose main checkout is `root`. It is the last
+/// part of the address of the remote `origin`, without `.git`, because a clone
+/// can sit in a folder of any name. Without an `origin`, it is the folder's
+/// name. Only that last part leaves this function, so a password in the address
+/// is never passed on.
+fn project_name(root: &str) -> String {
+    // A bare repository, which only worktrees use, has its config at the top.
+    let config = [Path::new(root).join(".git").join("config"), Path::new(root).join("config")]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok());
+    config
+        .as_deref()
+        .and_then(origin_name)
+        .or_else(|| folder_name(root).map(str::to_string))
+        .unwrap_or_else(|| root.to_string())
+}
+
+fn origin_name(config: &str) -> Option<String> {
+    let mut in_origin = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_origin = line == r#"[remote "origin"]"#;
+        } else if let Some(("url", address)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+            if in_origin {
+                return address
+                    .trim_matches('"')
+                    .rsplit(['/', '\\', ':'])
+                    .map(|part| part.strip_suffix(".git").unwrap_or(part))
+                    .find(|part| !part.is_empty())
+                    .map(str::to_string);
+            }
+        }
     }
     None
 }
@@ -354,6 +397,30 @@ mod tests {
     }
 
     #[test]
+    fn a_project_is_named_after_its_origin() {
+        let of = |url: &str| {
+            origin_name(&format!("[core]\n\turl = no\n[remote \"up\"]\n\turl = x/no\n[remote \"origin\"]\n\turl = {url}\n"))
+        };
+        for url in [
+            "https://user:secret@host/team/app.git",
+            "git@host:app.git",
+            "git@host:team/app",
+            "D:/Dev/app/.git",
+            r"\\server\share\app\",
+        ] {
+            assert_eq!(of(url).as_deref(), Some("app"), "{url}");
+        }
+        assert_eq!(origin_name("[core]\n\tbare = false\n"), None);
+
+        let main = tempdir("project");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let name = |dir: &Path| root_of_path(&dir.to_string_lossy()).unwrap().project;
+        assert_eq!(name(&main), folder_name(&s(&main)).unwrap());
+        std::fs::write(main.join(".git").join("config"), "[remote \"origin\"]\nurl = x/app.git\n").unwrap();
+        assert_eq!(name(&main), "app");
+    }
+
+    #[test]
     fn a_sub_worktree_names_its_parent() {
         let (_, t) = claude_worktrees(
             "parent",
@@ -408,7 +475,7 @@ mod tests {
 
         let mut r = RepoResolver::new();
         let got = r.root_of(&deep.to_string_lossy()).unwrap();
-        assert_eq!(got, RepoInfo { root: s(&root), worktree: None });
+        assert_eq!((got.root, got.worktree), (s(&root), None));
     }
 
     #[test]
@@ -493,7 +560,7 @@ mod tests {
         std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/lib\n").unwrap();
 
         let got = root_of_path(&sub.to_string_lossy()).unwrap();
-        assert_eq!(got, RepoInfo { root: s(&sub), worktree: None });
+        assert_eq!((got.root, got.worktree), (s(&sub), None));
     }
 
     #[test]
@@ -502,7 +569,7 @@ mod tests {
         std::fs::write(root.join(".git"), "not a gitdir line").unwrap();
 
         let got = root_of_path(&root.to_string_lossy()).unwrap();
-        assert_eq!(got, RepoInfo { root: s(&root), worktree: None });
+        assert_eq!((got.root, got.worktree), (s(&root), None));
     }
 
     #[test]

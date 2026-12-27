@@ -59,6 +59,51 @@ pub enum Request {
     /// The user works with this terminal in the viewer now, so the viewer
     /// decides its size.
     Used { id: String },
+    /// What the user sees in the viewer, sent when it changes. A session in the
+    /// terminal `looked_at` raises no notification, as if the user sat at this
+    /// PC. The plans of the one in `shown` are asked in the terminal. That one is
+    /// on screen, and another window may be in front of it.
+    Looking { looked_at: Option<String>, shown: Option<String> },
+    /// The viewer took care of an `Attention`. Without this, the PC notifies
+    /// itself when the connection ends.
+    Noticed { session: String },
+    /// Something the user asks for. Answered by `Report::Did` with the same `n`.
+    Do { n: u64, action: Action },
+}
+
+/// What the user can do on another PC. Each one names its session or terminal
+/// by the id there, and an id that is gone never means another target. For a
+/// terminal it gives an error. For a session it does nothing, because the
+/// watcher, which owns the sessions, doesn't answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Action {
+    /// Open a terminal in a folder of that PC. With `resume`, it continues that
+    /// Claude session. Otherwise it starts what a new terminal starts there.
+    Open { cwd: String, resume: Option<String> },
+    Close { terminal: String },
+    /// Name a session and the terminal it runs in, which share one name. An
+    /// empty name goes back to the automatic one.
+    Rename { session: Option<String>, terminal: Option<String>, name: String },
+    Mute { sessions: Vec<String>, muted: bool },
+    /// Remove a session from "Recently ended".
+    Dismiss { session: String },
+    /// List the folders that Claude Code was used in.
+    Folders,
+}
+
+/// The answer to an `Action`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    /// Why it failed, in words for the user.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// The new terminal, for `Open`.
+    #[serde(default)]
+    pub terminal: Option<String>,
+    /// For `Folders`.
+    #[serde(default)]
+    pub folders: Vec<crate::projects::RecentProject>,
 }
 
 /// Why a viewer attaches a terminal, which says whether it decides the size.
@@ -91,6 +136,13 @@ pub enum Report {
     /// The next output frames of this terminal start from its replay ring, so
     /// the viewer clears what it has.
     Replay { id: String },
+    /// All sessions, sent at the start and after each change. `now` is this
+    /// PC's clock (epoch ms), because the clocks of two PCs can differ.
+    Sessions { now: i64, sessions: Vec<RemoteSession> },
+    Did { n: u64, outcome: Outcome },
+    /// A session needs the user, or finished while nobody was looking. It goes
+    /// to one dock, which notifies in place of this PC. Answered by `Noticed`.
+    Attention { session: String, needs_you: bool },
 }
 
 /// One terminal of another PC.
@@ -108,6 +160,110 @@ pub struct RemoteTerm {
     /// The rows and columns to show it at, while another viewer decides.
     #[serde(default)]
     pub imposed_size: Option<Grid>,
+}
+
+/// One Claude session of another PC. The fields mean the same as in
+/// `watcher::SessionSnapshot`. Window handles and process ids are left out,
+/// because they mean nothing on another PC. Folders are only for display.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSession {
+    pub id: String,
+    /// The terminal it runs in. Without one, it can be seen but not used.
+    #[serde(default)]
+    pub terminal: Option<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    #[serde(default)]
+    pub worktree: Option<crate::repo::Worktree>,
+    /// The repository's name, by which its sessions on several PCs are grouped.
+    #[serde(default)]
+    pub project: Option<String>,
+    pub host: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ai_title: Option<String>,
+    #[serde(default)]
+    pub custom_name: Option<String>,
+    /// `watcher::Activity` in lowercase. Text, so that a value from a newer
+    /// dock doesn't make the whole list unreadable.
+    pub activity: String,
+    #[serde(default)]
+    pub activity_since: Option<i64>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub current_task: Option<String>,
+    #[serde(default)]
+    pub waiting_message: Option<String>,
+    #[serde(default)]
+    pub last_reply: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub context_pct: Option<f64>,
+    #[serde(default)]
+    pub status_ts: Option<i64>,
+    #[serde(default)]
+    pub agents: u32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    #[serde(default)]
+    pub end_reason: Option<String>,
+}
+
+impl RemoteSession {
+    /// Moves every time by `offset` ms, from the other PC's clock to this one's.
+    pub fn shift_times(&mut self, offset: i64) {
+        for t in [
+            &mut self.activity_since,
+            &mut self.updated_at,
+            &mut self.started_at,
+            &mut self.status_ts,
+            &mut self.ended_at,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *t = t.saturating_add(offset);
+        }
+    }
+}
+
+impl From<&crate::watcher::SessionSnapshot> for RemoteSession {
+    fn from(s: &crate::watcher::SessionSnapshot) -> Self {
+        RemoteSession {
+            id: s.session_id.clone(),
+            terminal: s.dock_terminal_id.clone(),
+            cwd: s.cwd.clone(),
+            repo_root: s.repo_root.clone(),
+            worktree: s.worktree.clone(),
+            project: s.project.clone(),
+            host: s.host.clone(),
+            name: s.name.clone(),
+            ai_title: s.ai_title.clone(),
+            custom_name: s.custom_name.clone(),
+            activity: s.activity.as_str().to_string(),
+            activity_since: s.activity_since,
+            updated_at: s.updated_at,
+            started_at: s.started_at,
+            current_task: s.current_task.clone(),
+            waiting_message: s.waiting_message.clone(),
+            last_reply: s.last_reply.clone(),
+            model: s.model.clone(),
+            context_pct: s.context_pct,
+            status_ts: s.status_ts,
+            agents: s.agents,
+            muted: s.muted,
+            ended_at: s.ended_at,
+            end_reason: s.end_reason.clone(),
+        }
+    }
 }
 
 /// A message as a frame.
@@ -184,5 +340,15 @@ mod tests {
         assert!(matches!(serde_json::from_slice::<Report>(hello), Ok(Report::Hello { protocol: 1, .. })));
         let term = br#"{"id":"t","title":"a","cwd":"c","alive":true,"created_at":1,"later":[]}"#;
         assert_eq!(serde_json::from_slice::<RemoteTerm>(term).unwrap().imposed_size, None);
+        let session = br#"{"id":"s","cwd":"c","host":"Dock","activity":"dreaming","later":1}"#;
+        assert_eq!(serde_json::from_slice::<RemoteSession>(session).unwrap().activity, "dreaming");
+    }
+
+    #[test]
+    fn times_move_to_this_pcs_clock() {
+        let json = br#"{"id":"s","cwd":"c","host":"Dock","activity":"busy","activity_since":1000,"ended_at":5}"#;
+        let mut s: RemoteSession = serde_json::from_slice(json).unwrap();
+        s.shift_times(-10);
+        assert_eq!((s.activity_since, s.ended_at, s.updated_at), (Some(990), Some(-5), None));
     }
 }

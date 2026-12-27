@@ -19,10 +19,12 @@ import { SessionList } from "@/components/SessionList";
 import { ConfirmPopover } from "@/components/ConfirmPopover";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { NavButtons } from "@/components/NavButtons";
+import { PcStrip } from "@/components/PcStrip";
 import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useGroups } from "@/store/groups";
 import { useNav } from "@/store/nav";
+import { useRemoteSync } from "@/store/remote";
 import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
@@ -54,6 +56,7 @@ function App() {
   // same default as the backend's `Settings::default`.
   useSettingsSync();
   useMouseNav();
+  useRemoteSync();
   const pinMode = useSettings((s) => s.settings?.pinMode ?? "smart");
 
   useEffect(() => {
@@ -317,6 +320,7 @@ function App() {
       </header>
 
       <UsageStrip />
+      <PcStrip />
 
       {/* The user's section order, or the order on screen while a header drag
           runs. Terminals renders in one of two slots, so swapping the sections

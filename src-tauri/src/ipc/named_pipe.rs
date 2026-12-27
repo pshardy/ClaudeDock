@@ -203,7 +203,14 @@ async fn serve_plan_request<R: Runtime>(
     }
 
     let tool_use_id = req.info.tool_use_id.clone();
+    let session_id = req.info.session_id.clone();
     let mut rx = manager.register(app, req.info);
+    // The terminal may have come on screen on another PC since the check above.
+    // That takes down only the plans it finds registered. The receiver gets the
+    // passthrough, so the reply below still goes out in order.
+    if !plan::should_review(app, &session_id).is_yes() {
+        manager.dismiss(app, &tool_use_id);
+    }
 
     if let Err(e) = write_reply(
         pipe,

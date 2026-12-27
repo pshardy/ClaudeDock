@@ -1,5 +1,9 @@
 // Decide whether a session entering `Waiting` (it needs you) or `Unseen` (its
 // turn finished while you were away) should raise a native toast, and raise it.
+// While a dock on another PC is connected, that dock notifies instead, so an
+// event is told once (`remote::server::hand_over`). Its own settings then
+// decide, so the global gates here are skipped, and `on_remote` is what runs
+// over there.
 // Before the per-session gates come the global ones: notifications disabled in
 // Settings, a finished turn when Settings asks for "needs you" toasts only, and
 // this PC hosting a Steam Remote Play stream (a toast would show up on the
@@ -77,37 +81,16 @@ pub fn on_gone(session_id: &str) {
 pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     let sid = &snap.session_id;
 
-    let cfg = crate::settings::read(app);
-    // Gate -1: notifications turned off globally in Settings → never toast.
-    if !cfg.notifications_enabled {
-        logging::log(&format!(
-            "SUPPRESS notify session={sid} reason=notifications-disabled"
-        ));
-        return;
-    }
-    // Gate -1': Settings asks for toasts only when a session needs you, and this
-    // is a finished turn. Runs before the episode gate, so a question asked
-    // later in the same episode still toasts.
     let needs_you = snap.activity != Activity::Unseen;
-    if !needs_you && cfg.notify_on == crate::settings::NOTIFY_ON_NEEDS_YOU {
-        logging::log(&format!(
-            "SUPPRESS notify session={sid} reason=finished-turns-off"
-        ));
-        return;
-    }
-    // Gate -1a: a Steam Remote Play stream is active → the toast would appear on
-    // the TV or phone the user is streaming to. Checked per toast rather than
-    // polled, so toasts resume as soon as the stream ends. Runs before the
-    // episode gate, so a suppressed toast does not count as this turn's toast.
-    if cfg.silence_while_streaming && win::is_steam_streaming() {
-        logging::log(&format!("SUPPRESS notify session={sid} reason=steam-streaming"));
-        return;
-    }
-    // Gate -1b: the session is hidden from the panel (SDK/agent sessions, when
-    // that setting is on) → don't raise attention for a row the user can't see.
-    if cfg.hide_sdk_sessions && snap.host == "SDK" {
-        logging::log(&format!("SUPPRESS notify session={sid} reason=hidden-sdk"));
-        return;
+    let handed_over = crate::remote::server::is_watched(app);
+    // The global gates run before the episode gate, so a suppressed toast does
+    // not count as this turn's toast, and a question asked later in the same
+    // episode still toasts.
+    if !handed_over {
+        if let Some(reason) = globally_silent(app, needs_you, &snap.host) {
+            logging::log(&format!("SUPPRESS notify session={sid} reason={reason}"));
+            return;
+        }
     }
 
     // Gate 0: the user muted this session → never toast it.
@@ -153,7 +136,36 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
         }
     }
 
-    // Fire. Prefer the resolved IDE label; fall back to the entrypoint host.
+    if handed_over && crate::remote::server::hand_over(app, sid, needs_you) {
+        logging::log(&format!("NOTIFY session={sid} handed to a dock on another PC"));
+        return;
+    }
+    raise(app, snap, needs_you);
+}
+
+/// A dock on another PC was to tell the user about this session, and went away
+/// before it confirmed that. Nothing is told if the session moved on since then.
+pub fn on_missed<R: Runtime>(app: &AppHandle<R>, session_id: &str, needs_you: bool) {
+    let snap = app.try_state::<crate::state::SessionRegistry>().and_then(|reg| {
+        crate::state::read_registry(&reg).iter().find(|s| s.session_id == session_id).cloned()
+    });
+    let Some(snap) = snap.filter(|s| s.ended_at.is_none() && !s.muted) else {
+        return;
+    };
+    let still = if needs_you { Activity::Waiting } else { Activity::Unseen };
+    if snap.activity != still || crate::remote::server::hand_over(app, session_id, needs_you) {
+        return;
+    }
+    match globally_silent(app, needs_you, &snap.host) {
+        Some(reason) => logging::log(&format!("SUPPRESS notify session={session_id} reason={reason}")),
+        None => raise(app, &snap, needs_you),
+    }
+}
+
+/// Raises the toast for one of this PC's own sessions.
+fn raise<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot, needs_you: bool) {
+    let sid = &snap.session_id;
+    // Prefer the resolved IDE label; fall back to the entrypoint host.
     let host = snap
         .ide
         .as_ref()
@@ -194,6 +206,63 @@ pub fn on_waiting<R: Runtime>(app: &AppHandle<R>, snap: &SessionSnapshot) {
     match super::toast(app, sid, &title, &body) {
         Ok(()) => logging::log(&format!("NOTIFY session={sid} host={host} ({location})")),
         Err(e) => logging::log(&format!("NOTIFY failed session={sid}: {e}")),
+    }
+}
+
+/// Why this dock raises no toast at all right now for a session of `host`, or
+/// `None` when it may.
+fn globally_silent<R: Runtime>(app: &AppHandle<R>, needs_you: bool, host: &str) -> Option<&'static str> {
+    let cfg = crate::settings::read(app);
+    if !cfg.notifications_enabled {
+        return Some("notifications-disabled");
+    }
+    // Settings asks for toasts only when a session needs you, and this is a
+    // finished turn.
+    if !needs_you && cfg.notify_on == crate::settings::NOTIFY_ON_NEEDS_YOU {
+        return Some("finished-turns-off");
+    }
+    // The toast would appear on the TV or phone the user is streaming to.
+    // Checked per toast rather than polled, so toasts resume as soon as the
+    // stream ends.
+    if cfg.silence_while_streaming && win::is_steam_streaming() {
+        return Some("steam-streaming");
+    }
+    // The panel doesn't show the session, so there is no row to go to.
+    if cfg.hide_sdk_sessions && host == "SDK" {
+        return Some("hidden-sdk");
+    }
+    None
+}
+
+/// A session on another PC needs the user or finished. That PC's dock has
+/// already left out muted sessions and repeats.
+///
+/// The toast names the PC and the state only. Windows keeps toasts in its
+/// notification center, and nothing of a conversation on another PC is saved
+/// here.
+pub fn on_remote<R: Runtime>(app: &AppHandle<R>, session: &crate::remote::client::SessionRef, needs_you: bool) {
+    let key = &session.key;
+    if let Some(reason) = globally_silent(app, needs_you, &session.host) {
+        logging::log(&format!("SUPPRESS notify session={key} reason={reason}"));
+        return;
+    }
+    let attended = match (&session.terminal, app.try_state::<crate::term::TermManager>()) {
+        (Some(view), Some(mgr)) => mgr.is_attended(app, view),
+        _ => false,
+    };
+    if attended {
+        logging::log(&format!("SUPPRESS notify session={key} reason=terminal-foreground"));
+        return;
+    }
+    let pc = &session.pc_name;
+    let (title, body) = if needs_you {
+        (format!("Claude needs input on {pc}"), "Click to open the session.")
+    } else {
+        (format!("Claude finished on {pc}"), "Click to open the session.")
+    };
+    match super::toast_link(app, &format!("claudedock://remote/{key}"), &title, body) {
+        Ok(()) => logging::log(&format!("NOTIFY session={key}")),
+        Err(e) => logging::log(&format!("NOTIFY failed session={key}: {e}")),
     }
 }
 

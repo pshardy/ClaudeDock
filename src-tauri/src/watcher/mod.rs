@@ -62,6 +62,18 @@ pub enum Activity {
 pub(crate) const BLOCKING_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode"];
 
 impl Activity {
+    /// The name that the panel and docks on other PCs get, as in serde's form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Activity::Busy => "busy",
+            Activity::Idle => "idle",
+            Activity::Waiting => "waiting",
+            Activity::Unseen => "unseen",
+            Activity::Background => "background",
+            Activity::Unknown => "unknown",
+        }
+    }
+
     /// The activity a session file's `status` and `waitingFor` fields assert.
     /// - `shell` means the turn ended while a background shell still runs, so it
     ///   is `Idle` here. The poll loop then reads the transcript to decide
@@ -120,6 +132,10 @@ pub struct SessionSnapshot {
     /// panel then groups by the folder itself. Poll-derived and refreshed each
     /// cycle like `cwd`, so the actor doesn't re-stamp it. See `crate::repo`.
     pub repo_root: Option<String>,
+    /// The repository's name, or `None` outside a repository. The panel puts
+    /// this repository's sessions on other PCs under the same heading by it.
+    /// Refreshed each cycle with `repo_root`. See `crate::repo`.
+    pub project: Option<String>,
     /// The linked worktree `cwd` sits in, with its branch, or `None` outside a
     /// worktree. Refreshed each cycle with `repo_root`.
     pub worktree: Option<crate::repo::Worktree>,
@@ -288,6 +304,7 @@ fn to_snapshot(raw: RawSessionFile) -> SessionSnapshot {
         cwd: raw.cwd,
         // Filled in by the poll loop, which owns the resolver's cache.
         repo_root: None,
+        project: None,
         worktree: None,
         // Resolved by the actor at discovery (needs the PID + Win32); the poll
         // layer only knows the session file.
@@ -485,6 +502,7 @@ pub fn start<R: Runtime>(
                 snap.ai_title = inferencer.title(&snap.session_id, &snap.cwd);
                 let repo = repos.root_of(&snap.cwd);
                 snap.worktree = repo.as_ref().and_then(|r| r.worktree.clone());
+                snap.project = repo.as_ref().map(|r| r.project.clone());
                 snap.repo_root = repo.map(|r| r.root);
                 alive.push(snap);
             }
@@ -576,6 +594,7 @@ mod tests {
             session_id: session_id.into(),
             cwd: "C:\\x".into(),
             repo_root: None,
+            project: None,
             worktree: None,
             host: "CLI".into(),
             name: None,

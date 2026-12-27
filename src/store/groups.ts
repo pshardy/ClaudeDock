@@ -21,10 +21,13 @@
 // turns amber for them regardless.
 
 import { create } from "zustand";
+import { projectKey } from "@/lib/grouping";
+import { useSessionOrder } from "@/store/sessionOrder";
 
 const COLLAPSED_KEY = "claudedock.collapsedGroups";
 const TERM_COLLAPSED_KEY = "claudedock.collapsedTermGroups";
 const NAMES_KEY = "claudedock.groupNames";
+const PROJECTS_KEY = "claudedock.projectFolders";
 
 /** Group keys the user folded. A `Record` (not a `Set`) so it round-trips
  *  through JSON without a converter. */
@@ -43,8 +46,8 @@ function loadCollapsed(key: string): Collapsed {
   return out;
 }
 
-function loadNames(): Names {
-  const parsed = read(NAMES_KEY);
+function loadNames(key: string): Names {
+  const parsed = read(key);
   if (parsed == null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {};
   }
@@ -81,6 +84,9 @@ interface GroupState {
   /** Terminal groups the user folded, kept apart from `collapsed`. */
   termCollapsed: Collapsed;
   names: Names;
+  /** The folder on this PC of each project that also has sessions on another
+   *  PC, by its lowercased name. See `buildGroups` in `@/lib/grouping`. */
+  projects: Record<string, string>;
   /** Group key whose heading should open its inline rename box, or null. Same
    *  round trip the session rows use: the native menu can't put an input on the
    *  heading, so Rust emits `group-rename` and App parks the key here. */
@@ -92,6 +98,8 @@ interface GroupState {
   setAll: (keys: string[], collapsed: boolean) => void;
   /** Name a group, or clear the name with an empty string. */
   rename: (key: string, name: string) => void;
+  /** Remember where projects are on this PC. */
+  rememberProjects: (found: Record<string, string>) => void;
   requestRename: (key: string) => void;
   clearRename: () => void;
 }
@@ -99,7 +107,8 @@ interface GroupState {
 export const useGroups = create<GroupState>((set) => ({
   collapsed: loadCollapsed(COLLAPSED_KEY),
   termCollapsed: loadCollapsed(TERM_COLLAPSED_KEY),
-  names: loadNames(),
+  names: loadNames(NAMES_KEY),
+  projects: loadNames(PROJECTS_KEY),
   renameRequest: null,
   toggle: (key) =>
     set((s) => {
@@ -135,6 +144,29 @@ export const useGroups = create<GroupState>((set) => ({
       else delete next[key];
       write(NAMES_KEY, next);
       return { names: next };
+    }),
+  rememberProjects: (found) =>
+    set((s) => {
+      if (Object.entries(found).every(([k, v]) => s.projects[k] === v)) return s;
+      const projects = { ...s.projects, ...found };
+      const names = { ...s.names };
+      const collapsed = { ...s.collapsed };
+      for (const [project, path] of Object.entries(found)) {
+        if (s.projects[project] === path) continue;
+        // Until now the group had a key of its own. What the user did to it
+        // goes along to the folder's key.
+        const from = projectKey(project);
+        const to = path.toLowerCase();
+        if (names[from] && !names[to]) names[to] = names[from];
+        if (collapsed[from]) collapsed[to] = true;
+        delete names[from];
+        delete collapsed[from];
+        useSessionOrder.getState().moveGroupKey(from, to);
+      }
+      write(PROJECTS_KEY, projects);
+      write(NAMES_KEY, names);
+      write(COLLAPSED_KEY, Object.keys(collapsed));
+      return { projects, names, collapsed };
     }),
   requestRename: (key) => set({ renameRequest: key }),
   clearRename: () => set({ renameRequest: null }),

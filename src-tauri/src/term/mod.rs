@@ -999,7 +999,22 @@ impl TermManager {
     /// True when the user is looking at `terminal_id` right now — it's the
     /// selection AND the viewport is visible AND foreground. Toast suppression
     /// for dock-hosted sessions hangs off this.
+    ///
+    /// A user who looks at it on another PC counts too.
     pub fn is_attended<R: Runtime>(&self, app: &AppHandle<R>, terminal_id: &str) -> bool {
+        crate::remote::server::is_looked_at(app, terminal_id) || self.is_attended_here(app, terminal_id)
+    }
+
+    /// The key of the terminal on another PC that is on screen here, and whether
+    /// the user is looking at it, as in `is_attended`.
+    pub fn view_on_screen<R: Runtime>(&self, app: &AppHandle<R>) -> Option<(String, bool)> {
+        let selected = self.lock().selected.clone().filter(|k| crate::remote::is_view_key(k))?;
+        app.get_webview_window("terminal")?.is_visible().ok().filter(|v| *v)?;
+        let attended = self.is_attended_here(app, &selected);
+        Some((selected, attended))
+    }
+
+    fn is_attended_here<R: Runtime>(&self, app: &AppHandle<R>, terminal_id: &str) -> bool {
         let selected = self.lock().selected.clone();
         let Some(vp) = app.get_webview_window("terminal") else {
             return false;

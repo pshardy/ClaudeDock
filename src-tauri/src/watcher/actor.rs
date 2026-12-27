@@ -1550,6 +1550,7 @@ fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionR
         .filter_map(|s| s.ide.as_ref().map(|i| (i.hwnd, i.pid)))
         .collect();
     *registry.lock().unwrap_or_else(|p| p.into_inner()) = list;
+    crate::remote::server::sessions_changed(app);
     crate::nav::retain(app, |e| match e {
         crate::nav::NavEntry::Window { hwnd, pid } => windows.contains(&(*hwnd, *pid)),
         crate::nav::NavEntry::Terminal { .. } => true,
@@ -1565,7 +1566,9 @@ fn emit<R: Runtime>(app: &AppHandle<R>, st: &mut ActorState, registry: &SessionR
         st.sessions
             .values()
             .filter(|f| !(hide_sdk && f.snap.host == "SDK"))
-            .map(|f| &f.snap.activity),
+            .map(|f| &f.snap.activity)
+            // Sessions on other PCs count too, while those PCs are connected.
+            .chain(&crate::remote::client::activities(app, hide_sdk)),
     );
     if counts != st.tray_counts {
         st.tray_counts = counts;
@@ -2289,6 +2292,7 @@ mod tests {
                 session_id: "s".into(),
                 cwd: "C:\\x\\y".into(),
                 repo_root: None,
+                project: None,
                 worktree: None,
                 host: "CLI".into(),
                 name: None,
