@@ -85,7 +85,7 @@ Windows gives an administrator's SSH sign-in full administrator rights, without 
 
 ### Use it
 
-- Each PC has a line below the plan usage. Its filter button shows only the sessions on that PC, and a second click shows all of them again. Its + button opens a new terminal there, in a folder where Claude Code was used before.
+- Each PC has a line below the plan usage. A click on its name shows how busy the PC is (measured only while you can see it and use this PC), with one bar for each graphics card, and the jobs that run there. Its filter button shows only the sessions that run on that PC or have a job there, and a second click shows all of them again. Its + button opens a new terminal there, in a folder where Claude Code was used before.
 - A remote session has the PC's name and a colored edge, and its terminal has a line in the same color on top. The color comes from the PC's name, so it is always the same. You can pick another one in Settings.
 - Sessions of the same repository are grouped together, whichever PC they run on. The dock compares the repository name at the end of the address of the remote `origin`, or the folder's name if there is no `origin`. A heading names the PC when all its sessions run on one other PC, and shows an icon with two screens when they run on several.
 - You can rename, mute, close and resume remote sessions as usual. Sessions outside a dock terminal, for example in VS Code, are listed, but you can't open them from another PC.
@@ -93,9 +93,24 @@ Windows gives an administrator's SSH sign-in full administrator rights, without 
 - While your dock shows a terminal of the other PC, its plans are answered in the terminal and not in the plan window.
 - A terminal has one size. The PC where you last clicked or typed in it decides that size, and the other one shows it with empty borders.
 
+### Jobs
+
+If you use a tool that runs tests, builds or other long work in a queue, it can tell the dock about its jobs. It writes a small file on the PC where the jobs run, and the dock there passes it on. The dock doesn't start, stop or change jobs. [docs/job-files.md](docs/job-files.md) describes the file.
+
+- The details of a PC list the jobs that run or wait, who asked for each one, and the failed ones with the reason.
+- A session that asked for a job on another PC shows it on a line of its own.
+- You get one notification when jobs on another PC fail, and one when that PC stops answering before its jobs are finished. A muted session's failed job gives none.
+- A failed job stays for a day, or until you clear it. That only hides it in your dock.
+
+### When a PC can't be reached
+
 When a PC can't be reached, its sessions stay in the list, dimmed, with the time of the last contact. The dock keeps trying to connect, and **Reconnect** tries at once. The line of the PC shows the reason, for example an error from SSH.
 
-Image paste, the media strip, file links and the plan window don't work with remote terminals yet.
+You can paste an image into a remote session as usual. The dock sends it to the other PC and saves it there for a day, in `%LOCALAPPDATA%\ClaudeDock\pasted`.
+
+The media strip shows the images and videos of a remote session. They are loaded from the other PC when you look at them, and nothing is saved here. SVG drawings are left out, because they can hold code.
+
+The path of any other file isn't a link in a remote terminal, because the file is on the other PC. A plan is shown in the terminal itself, not in the plan window, and you answer it there.
 
 ## Changes to your Claude Code settings
 

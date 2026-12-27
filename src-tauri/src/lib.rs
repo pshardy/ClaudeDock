@@ -9,7 +9,9 @@ mod commands;
 mod devbuild;
 mod hooks;
 mod ipc;
+mod jobs;
 mod layout;
+mod load;
 mod logging;
 mod media;
 mod menu;
@@ -139,6 +141,15 @@ fn parse_remote_url(argv: &[String]) -> Option<String> {
     })
 }
 
+/// The PC whose details a clicked toast asks for, from a `claudedock://pc/<id>`
+/// argument.
+fn parse_pc_url(argv: &[String]) -> Option<String> {
+    argv.iter().find_map(|a| {
+        let id = a.trim().strip_prefix("claudedock://pc/")?;
+        Some(id.split(['?', '#', '/']).next().unwrap_or(id).to_string())
+    })
+}
+
 /// Shows the terminal of a session on another PC, after a click on its toast.
 /// The click may have started the dock, so this waits up to 10 seconds for the
 /// connection. A session outside a terminal only brings up the panel.
@@ -215,6 +226,11 @@ pub fn run() {
                 handle_remote_request(app, key);
                 return;
             }
+            if let Some(pc) = parse_pc_url(&argv) {
+                show_panel(app);
+                jobs::open_details(app, pc);
+                return;
+            }
             match parse_focus_url(&argv) {
                 Some(session_id) => handle_focus_request(app, session_id),
                 None => show_panel(app),
@@ -244,11 +260,16 @@ pub fn run() {
         // Phase 5: launch-on-login support. Off by default; toggled from the
         // tray. On Windows this is a per-user registry Run entry for this exe.
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        // Images of sessions on other PCs, for the media strip.
+        .register_asynchronous_uri_scheme_protocol(remote::media::SCHEME, |ctx, request, responder| {
+            remote::media::serve(ctx.app_handle(), ctx.webview_label(), request, responder);
+        })
         // Frontend → backend intents: focus a session's IDE window by id, and
         // pull the current session list to seed the panel on open.
         .invoke_handler(tauri::generate_handler![
             commands::clipboard::clipboard_has_image,
             commands::dev::dev_heartbeat,
+            commands::settings::user_away,
             commands::dismiss_ended::dismiss_ended,
             commands::file_link::file_link_open,
             commands::file_link::file_links_exist,
@@ -292,6 +313,11 @@ pub fn run() {
             commands::remote::remote_this_pc,
             commands::remote::remote_ssh_command,
             commands::remote::remote_folders,
+            commands::remote::pc_load,
+            commands::remote::remote_send_image,
+            jobs::job_clear,
+            jobs::job_list,
+            jobs::pc_to_open,
             commands::remote::remote_open,
             commands::remote::remote_close,
             commands::remote::remote_rename,
@@ -414,6 +440,7 @@ pub fn run() {
             let loaded_settings = settings::load(app.handle());
             #[cfg(windows)]
             win::topmost::set_mode(&loaded_settings.pin_mode);
+            win::idle::start(app.handle());
             app.manage(settings::SettingsStore::new(loaded_settings));
 
             // Back/forward history. Managed before the terminals, because
@@ -471,6 +498,9 @@ pub fn run() {
             app.manage(plan::PlanManager::new());
             // Phase 1b: ingest hook events (replay buffered + listen on the pipe).
             ipc::start(app.handle().clone(), watcher_tx);
+            // Before the connections, which ask it what the user cleared.
+            jobs::start(app.handle());
+            remote::image::start_pruning();
             // Nothing starts here until the user sets up another PC.
             remote::settings_changed(app.handle(), &settings::read(app.handle()));
             // Phase 1c: read-only check that the hooks are installed + current.
@@ -485,6 +515,9 @@ pub fn run() {
             }
             if let Some(key) = parse_remote_url(&argv) {
                 handle_remote_request(app.handle(), key);
+            }
+            if let Some(pc) = parse_pc_url(&argv) {
+                jobs::open_details(app.handle(), pc);
             }
 
             // Dev-only webview self-heal. Debug builds load the panel from the

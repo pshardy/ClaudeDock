@@ -17,11 +17,10 @@
 // in the panel that runs outside the dock (see `useMediaSync`).
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, ExternalLink, RotateCcw, X } from "lucide-react";
 import { useMedia, useTerminalMedia } from "@/store/media";
 import { useTerminals } from "@/store/terminals";
-import { isVideo, mediaTitle, openMedia } from "./mediaLabels";
+import { isRemoteMedia, isVideo, mediaSrc, mediaTitle, openMedia } from "./mediaLabels";
 
 /** Wheel distance, in px, that a gesture must cover before it steps. One mouse
  *  wheel notch is 33 to 100 px depending on the Windows "lines per notch"
@@ -413,15 +412,17 @@ export function MediaViewer() {
             Reset
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => openMedia(item)}
-          title="Open in the default app"
-          className="flex h-7 shrink-0 items-center gap-1 rounded px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <ExternalLink className="h-3.5 w-3.5" />
-          Open
-        </button>
+        {!isRemoteMedia(item) && (
+          <button
+            type="button"
+            onClick={() => openMedia(item)}
+            title="Open in the default app"
+            className="flex h-7 shrink-0 items-center gap-1 rounded px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            Open
+          </button>
+        )}
         <button type="button" className={navButton} onClick={closeViewer} aria-label="Close viewer">
           <X className="h-4 w-4" />
         </button>
@@ -459,7 +460,7 @@ export function MediaViewer() {
           <video
             key={item.id}
             ref={videoRef}
-            src={convertFileSrc(item.path)}
+            src={mediaSrc(item)}
             autoPlay
             controls
             loop
@@ -474,7 +475,7 @@ export function MediaViewer() {
         ) : (
           <img
             ref={imgRef}
-            src={convertFileSrc(item.path)}
+            src={mediaSrc(item)}
             alt={mediaTitle(item)}
             draggable={false}
             className={mediaClass}

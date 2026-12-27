@@ -9,13 +9,19 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { seedWithRetry } from "@/lib/seed";
-import type { RemotePcView } from "@/types";
+import type { Job, RemotePcView } from "@/types";
+import { invoke } from "@tauri-apps/api/core";
 
 /** Stands for this PC in `filter`. It is no valid id of another PC. */
 export const THIS_PC = "";
 
 interface RemoteState {
   pcs: RemotePcView[];
+  /** This PC's jobs. */
+  jobs: Job[];
+  /** The PCs whose details are open. They close when the panel reloads, because
+   *  open details keep that PC measuring. */
+  open: Record<string, boolean>;
   ready: boolean;
   /** This PC's name. */
   thisPc: string;
@@ -25,10 +31,13 @@ interface RemoteState {
   /** Filters by a PC, or turns the filter off when it is already on for it. */
   toggleFilter: (id: string) => void;
   clearFilter: () => void;
+  setOpen: (id: string, open: boolean) => void;
 }
 
 export const useRemote = create<RemoteState>((set) => ({
   pcs: [],
+  jobs: [],
+  open: {},
   ready: false,
   thisPc: "This PC",
   filter: null,
@@ -44,7 +53,23 @@ export const useRemote = create<RemoteState>((set) => ({
     })),
   toggleFilter: (id) => set((s) => ({ filter: s.filter === id ? null : id })),
   clearFilter: () => set({ filter: null }),
+  setOpen: (id, open) => set((s) => ({ open: { ...s.open, [id]: open } })),
 }));
+
+/** Opens a PC's details when the user clicked a notification about it. Only for
+ *  the panel: the first window that asks for the PC takes it. */
+export function useOpenAskedPc() {
+  useEffect(() => {
+    const open = () =>
+      void invoke<string | null>("pc_to_open")
+        .then((pc) => pc && useRemote.getState().setOpen(pc, true))
+        .catch(() => {});
+    const pending = listen("pc-open", open);
+    // The click may have started the dock, before this window was ready.
+    open();
+    return () => void pending.then((unlisten) => unlisten());
+  }, []);
+}
 
 /** Keeps the store up to date. Call it once in each window that uses it. */
 export function useRemoteSync() {
@@ -57,10 +82,13 @@ export function useRemoteSync() {
     const stopName = seedWithRetry<string>("remote_this_pc", (thisPc) =>
       useRemote.setState({ thisPc }),
     );
+    const pendingJobs = listen<Job[]>("jobs-update", (e) => useRemote.setState({ jobs: e.payload }));
+    const stopJobs = seedWithRetry<Job[]>("job_list", (jobs) => useRemote.setState({ jobs }));
     return () => {
       stopSeed();
       stopName();
-      void pending.then((unlisten) => unlisten());
+      stopJobs();
+      for (const p of [pending, pendingJobs]) void p.then((unlisten) => unlisten());
     };
   }, []);
 }

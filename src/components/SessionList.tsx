@@ -55,6 +55,7 @@ import { GroupHeading } from "./GroupHeading";
 import { SessionRow, type RowReorder } from "./SessionRow";
 import { useGroups } from "@/store/groups";
 import { THIS_PC, useRemote } from "@/store/remote";
+import { jobLines } from "@/lib/jobs";
 import { isPending, pcOfGroup, remoteSessions } from "@/lib/remoteSessions";
 import { cn } from "@/lib/utils";
 import { moveSection, startSectionDrag, useSections } from "@/store/sections";
@@ -98,7 +99,12 @@ export function SessionList() {
     () => (pcs.length > 0 ? [...localSessions, ...remoteSessions(pcs)] : localSessions),
     [localSessions, pcs],
   );
-  const onFilteredPc = (s: Session) => filter === null || (s.remote?.pc ?? THIS_PC) === filter;
+  const ownJobs = useRemote((s) => s.jobs);
+  // A session with a job on the PC belongs to it as well.
+  const onFilteredPc = (s: Session) =>
+    filter === null ||
+    (s.remote?.pc ?? THIS_PC) === filter ||
+    (s.ended_at == null && jobLines(s, pcs, ownJobs).some((l) => (l.pc?.id ?? THIS_PC) === filter));
   const filterName =
     filter === null ? null : filter === THIS_PC ? thisPc : pcs.find((p) => p.id === filter)?.name;
   const sessionsReady = useSessions((s) => s.ready);

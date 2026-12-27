@@ -1,19 +1,22 @@
 // One line for each PC, below the plan usage: its name, how many sessions run on
-// it, and a button that filters the session list by it. This PC comes first.
+// it, its jobs, and a button that filters the session list by it. A click on the
+// name shows the jobs and how busy the PC is. This PC comes first.
 // Another PC also gets a [+] button for a new terminal there, and a "Reconnect"
 // button while it isn't reachable. The strip is absent while no other PC is set
 // up in Settings.
 
 import { invoke } from "@tauri-apps/api/core";
-import { Filter, Monitor } from "lucide-react";
+import { ChevronDown, ChevronRight, Filter, Monitor } from "lucide-react";
+import { PcDetails } from "./PcDetails";
 import { NewRemoteTerminal } from "./NewRemoteTerminal";
 import { cn } from "@/lib/utils";
 import { relativeTime } from "@/lib/format";
+import { isFailed, isUnfinished } from "@/lib/jobs";
 import { markOf, type PcMark } from "@/lib/remoteSessions";
 import { THIS_PC, useRemote } from "@/store/remote";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
-import type { RemotePcView } from "@/types";
+import type { Job, RemotePcView } from "@/types";
 
 export function PcStrip() {
   const pcs = useRemote((s) => s.pcs);
@@ -24,14 +27,15 @@ export function PcStrip() {
     return { live: live.length, waiting: live.filter((s) => s.activity === "waiting").length };
   };
   const local = useSessions((s) => s.sessions);
+  const jobs = useRemote((s) => s.jobs);
 
   if (pcs.length === 0) return null;
   return (
     // Many PCs scroll in here instead of pushing the sessions away.
     <div className="max-h-[40vh] shrink-0 overflow-y-auto border-b border-border">
-      <PcLine id={THIS_PC} name={thisPc} {...counts(local)} />
+      <PcLine id={THIS_PC} name={thisPc} jobs={jobs} {...counts(local)} />
       {pcs.map((pc) => (
-        <PcLine key={pc.id} id={pc.id} name={pc.name} mark={markOf(pc)} pc={pc} {...counts(pc.sessions)} />
+        <PcLine key={pc.id} id={pc.id} name={pc.name} mark={markOf(pc)} pc={pc} jobs={pc.jobs} {...counts(pc.sessions)} />
       ))}
     </div>
   );
@@ -42,6 +46,7 @@ function PcLine({
   name,
   mark,
   pc,
+  jobs,
   live,
   waiting,
 }: {
@@ -50,34 +55,57 @@ function PcLine({
   /** Left out for this PC, with `pc`. */
   mark?: PcMark;
   pc?: RemotePcView;
+  jobs: Job[];
   live: number;
   waiting: number;
 }) {
   const filtering = useRemote((s) => s.filter === id);
   const toggleFilter = useRemote((s) => s.toggleFilter);
+  const open = useRemote((s) => s.open[id] === true);
+  const setOpen = useRemote((s) => s.setOpen);
+  const running = jobs.filter((j) => j.state === "running").length;
+  const waitingJobs = jobs.filter(isUnfinished).length - running;
+  const failed = jobs.filter(isFailed).length;
+  const Chevron = open ? ChevronDown : ChevronRight;
   const away = pc != null && pc.status !== "connected";
   const lost = pc?.status === "unreachable";
 
   return (
-    <div className="border-t border-border py-1 pl-4 pr-2 text-xs first:border-t-0">
+    <div className="border-t border-border py-1 pl-2 pr-2 text-xs first:border-t-0">
       <div className="flex min-h-5 items-center gap-1.5">
-        <span
-          className={cn("flex min-w-0 items-center gap-1.5", away && "opacity-60")}
+        <button
+          type="button"
+          onClick={() => setOpen(id, !open)}
+          aria-expanded={open}
+          className={cn(
+            "flex min-w-0 items-center gap-1.5 rounded text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            away && "opacity-60",
+          )}
           style={mark && { color: mark.color }}
-          title={pc && away && pc.last_contact != null ? `Last contact ${relativeTime(pc.last_contact, Date.now())}` : undefined}
+          title={pc && away && pc.last_contact != null ? `Last contact ${relativeTime(pc.last_contact, Date.now())}` : `${open ? "Hide" : "Show"} the jobs on ${name} and how busy it is`}
         >
+          <Chevron className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
           <Monitor className={cn("h-3.5 w-3.5 shrink-0", !mark && "text-muted-foreground")} aria-hidden />
           <span className="truncate font-medium">{name}</span>
           {!pc && <span className="shrink-0 text-muted-foreground">(This PC)</span>}
-        </span>
+        </button>
         <span className="min-w-0 truncate text-muted-foreground">
           {lost
             ? "not reachable"
             : away
               ? "connecting…"
-              : `${live} session${live === 1 ? "" : "s"}`}
+              : [
+                  `${live} session${live === 1 ? "" : "s"}`,
+                  running > 0 && `${running} job${running === 1 ? "" : "s"}`,
+                  waitingJobs > 0 && `${waitingJobs} in line`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-0.5">
+          {failed > 0 && (
+            <span className="mr-1 whitespace-nowrap font-medium text-red-400">{failed} failed</span>
+          )}
           {!away && waiting > 0 && (
             <span className="mr-1 font-medium text-amber-300">
               {waiting} need{waiting === 1 ? "s" : ""} you
@@ -117,6 +145,7 @@ function PcLine({
           {pc.error}
         </p>
       )}
+      {open && <PcDetails pc={id} jobs={jobs} away={away} />}
     </div>
   );
 }

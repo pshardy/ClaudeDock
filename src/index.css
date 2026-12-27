@@ -8,6 +8,12 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Nobody uses this PC right now (`lib/useAway`), so nothing moves. An animation
+   makes the graphics card draw the window for every frame of the screen. */
+.user-away * {
+    animation: none !important;
+}
+
 @theme inline {
     --font-heading: var(--font-sans);
     --font-sans: 'Geist Variable', sans-serif;

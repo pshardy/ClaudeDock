@@ -15,6 +15,8 @@ export interface Wire {
   /** Streams the output so far, then live output, into `term`. */
   attach: (term: Terminal, grid: Grid) => Promise<void>;
   write: (data: string) => Promise<void>;
+  /** Pastes the image in the clipboard. */
+  pasteImage: (term: Terminal) => Promise<void>;
   /** Reports how many rows and columns the pane has room for. */
   resize: (grid: Grid) => Promise<void>;
   /** The user works in this pane, so it decides the terminal's size. */
@@ -34,6 +36,11 @@ export function localWire(id: string): Wire {
       return invoke("term_attach", { id, channel });
     },
     write: (data) => invoke("term_write", { id, data }),
+    // Alt+V, Claude Code's own image-paste chord on Windows. Claude reads the
+    // clipboard itself, by starting PowerShell, so no image bytes ever cross the
+    // PTY. Not via term.paste, which would wrap the escape sequence in
+    // bracketed-paste markers.
+    pasteImage: () => invoke("term_write", { id, data: "\x1bv" }),
     resize: (grid) => invoke("term_resize", { id, ...grid }),
     takeSize: () => invoke("term_take_size", { id }),
     // The backend forgets a terminal's viewers when the terminal closes.
@@ -57,6 +64,9 @@ export function remoteWire(pc: string, id: string): Wire {
       return invoke("remote_attach", { pc, id, ...grid, channel });
     },
     write: (data) => invoke("remote_write", { pc, id, data }),
+    // Claude there would read the clipboard of its own PC. The dock there saves
+    // the image, and Claude attaches an image whose path is pasted.
+    pasteImage: async (term) => term.paste(await invoke<string>("remote_send_image", { pc })),
     resize: (grid) => invoke("remote_resize", { pc, id, ...grid }),
     takeSize: () => invoke("remote_take_size", { pc, id }),
     detach: () => void invoke("remote_detach", { pc, id }).catch(() => {}),

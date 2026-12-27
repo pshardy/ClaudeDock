@@ -10,6 +10,7 @@ use super::proto::{
 };
 use super::queue::{Next, OutQueue};
 use crate::logging;
+use crate::media::MediaItem;
 use crate::ptyhost::fanout::{Viewer, ViewerId};
 use crate::ptyhost::proto::Frame;
 use crate::state::SessionRegistry;
@@ -53,6 +54,8 @@ struct Peer {
     last_used: AtomicI64,
     /// The notifications that it has not confirmed yet: session, needs-you.
     unconfirmed: Mutex<Vec<(String, bool)>>,
+    /// An image that is on its way from there.
+    image: Mutex<super::image::Incoming>,
     /// Ends the connection, also while a write to it is stuck.
     cut: tokio::sync::Notify,
     /// The sessions as sent last, so an unchanged list is not sent again.
@@ -212,6 +215,35 @@ fn send_sessions<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// Sends new images of a terminal's session to the docks that have it open.
+/// `media` calls it.
+pub fn media_changed<R: Runtime>(app: &AppHandle<R>, terminal: &str, session: &str, items: &[MediaItem], reset: bool) {
+    if let Some(server) = app.try_state::<RemoteServer>() {
+        for peer in server.peers().iter().filter(|p| p.watching().contains(terminal)) {
+            send_media(peer, terminal, session, items, reset);
+        }
+    }
+}
+
+fn send_media(peer: &Peer, terminal: &str, session: &str, items: &[MediaItem], reset: bool) {
+    // The newest ones, if there are too many.
+    let items = &items[items.len().saturating_sub(super::media::MAX_ITEMS)..];
+    // The other PC asks for a file by the item's public id, so it needs no path.
+    let items = items.iter().map(|i| MediaItem { id: super::media::public_id(&i.id), path: String::new(), ..i.clone() }).collect();
+    peer.queue.message(&Report::Media { terminal: terminal.to_string(), session_id: session.to_string(), items, reset });
+}
+
+/// Sends this PC's jobs to every connected dock. `jobs` calls it after each
+/// change.
+pub fn jobs_changed<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(server) = app.try_state::<RemoteServer>() {
+        // Held over the whole loop, for the same reason as in `terminals_changed`.
+        for peer in server.peers().iter() {
+            peer.queue.jobs(&Report::Jobs { now: chrono::Utc::now().timestamp_millis(), jobs: crate::jobs::own(app) });
+        }
+    }
+}
+
 /// Sends every connected dock the present list of terminals. Does nothing
 /// while no other dock is connected. `TermManager` calls it after each change,
 /// without holding its lock.
@@ -293,6 +325,7 @@ async fn serve<R: Runtime>(app: AppHandle<R>, pipe: NamedPipeServer) {
         // The dock that connected last counts as used last, until one is used.
         last_used: AtomicI64::new(chrono::Utc::now().timestamp_millis()),
         unconfirmed: Mutex::default(),
+        image: Mutex::default(),
         cut: tokio::sync::Notify::new(),
         sent: Mutex::default(),
     });
@@ -315,6 +348,7 @@ async fn serve<R: Runtime>(app: AppHandle<R>, pipe: NamedPipeServer) {
     }
     terminals_changed(&app);
     send_sessions(&app);
+    jobs_changed(&app);
     tokio::select! {
         () = peer.cut.notified() => {}
         () = read_requests(&app, &peer, &mut rd) => {}
@@ -376,6 +410,15 @@ fn carry_out<R: Runtime>(app: &AppHandle<R>, peer: &Arc<Peer>, request: Request)
                 Opened::Again => Ok(()),
             };
             attach(&mgr, peer, &id);
+            // Over both steps, so that an image that `media_changed` sends in
+            // between can't be followed by an older list.
+            let server = app.state::<RemoteServer>();
+            let _peers = server.peers();
+            if let Some(media) = app.try_state::<crate::media::MediaState>().map(|m| m.get(&id)) {
+                if let Some(session) = &media.session_id {
+                    send_media(peer, &id, session, &media.items, true);
+                }
+            }
         }
         Request::Looking { looked_at, shown } => {
             if looked_at.is_some() {
@@ -391,8 +434,15 @@ fn carry_out<R: Runtime>(app: &AppHandle<R>, peer: &Arc<Peer>, request: Request)
             // Opening and closing a terminal wait for the PTY host.
             let (app, peer) = (app.clone(), peer.clone());
             tauri::async_runtime::spawn_blocking(move || {
-                let outcome = act(&app, action).unwrap_or_else(|e| Outcome { error: Some(e), ..Default::default() });
-                peer.queue.message(&Report::Did { n, outcome });
+                let is_part = matches!(action, Action::Media { .. });
+                let outcome = act(&app, &peer, action).unwrap_or_else(|e| Outcome { error: Some(e), ..Default::default() });
+                let did = Report::Did { n, outcome };
+                if !is_part {
+                    peer.queue.message(&did);
+                } else if !peer.queue.part(&did) {
+                    let error = Some("Too many images were asked for at once.".to_string());
+                    peer.queue.message(&Report::Did { n, outcome: Outcome { error, ..Default::default() } });
+                }
             });
         }
         Request::Detach { id } => {
@@ -412,7 +462,7 @@ fn carry_out<R: Runtime>(app: &AppHandle<R>, peer: &Arc<Peer>, request: Request)
 }
 
 /// Does what the user of another PC asks for. The error is shown to them.
-fn act<R: Runtime>(app: &AppHandle<R>, action: Action) -> Result<Outcome, String> {
+fn act<R: Runtime>(app: &AppHandle<R>, peer: &Peer, action: Action) -> Result<Outcome, String> {
     let mgr = app.state::<TermManager>();
     let pids = app.state::<ShellPids>();
     let tell = |msg: WatcherMsg| {
@@ -445,6 +495,14 @@ fn act<R: Runtime>(app: &AppHandle<R>, action: Action) -> Result<Outcome, String
         Action::Mute { sessions, muted } => tell(WatcherMsg::SetMuted { session_ids: sessions, muted })?,
         Action::Dismiss { session } => tell(WatcherMsg::DismissEnded { session_id: Some(session) })?,
         Action::Folders => outcome.folders = crate::projects::recent(app),
+        Action::Load => outcome.load = Some(crate::load::read()),
+        Action::Image { first, part, last } => {
+            let image = peer.image.lock().unwrap_or_else(|p| p.into_inner()).take(first, &part, last)?;
+            outcome.path = image.map(|png| super::image::save(&png)).transpose()?;
+        }
+        Action::Media { terminal, item, offset } => {
+            outcome.media = Some(super::media::read_part(app, &terminal, &item, offset)?);
+        }
         Action::Control { request } => outcome.reply = Some(crate::ipc::control::answer_other_pc(app, request)),
     }
     Ok(outcome)

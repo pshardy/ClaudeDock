@@ -2,6 +2,7 @@
 // terminal window shows them. `term_select` selects one by its key. See
 // `crate::remote`.
 
+use crate::load::Load;
 use crate::projects::RecentProject;
 use crate::remote::client::{PcView, RemoteManager};
 use crate::remote::proto::{Action, Outcome};
@@ -85,6 +86,37 @@ async fn ask(app: AppHandle, pc: String, action: Action) -> Result<Outcome, Stri
 #[tauri::command]
 pub async fn remote_folders(app: AppHandle, pc: String) -> Result<Vec<RecentProject>, String> {
     Ok(ask(app, pc, Action::Folders).await?.folders)
+}
+
+/// How busy a PC is. An empty `pc` means this one. None while nobody can see the
+/// panel, because the measuring would disturb that PC for nothing. The page can't
+/// tell by itself: a hidden window still counts as visible there.
+#[tauri::command]
+pub async fn pc_load(app: AppHandle, pc: String) -> Result<Option<Load>, String> {
+    let seen = app.get_webview_window("main").is_some_and(|w| {
+        w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false)
+    });
+    if !seen || crate::win::idle::is_away() {
+        return Ok(None);
+    }
+    if pc.is_empty() {
+        return tauri::async_runtime::spawn_blocking(crate::load::read).await.map(Some).map_err(|e| e.to_string());
+    }
+    ask(app, pc, Action::Load).await?.load.map(Some).ok_or_else(|| "The dock there sent no numbers.".to_string())
+}
+
+/// Sends the image in this PC's clipboard to that PC, and returns the path of
+/// the file there. The caller pastes the path into the terminal.
+#[tauri::command]
+pub async fn remote_send_image(app: AppHandle, pc: String) -> Result<String, String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    tauri::async_runtime::spawn_blocking(move || {
+        let image = app.clipboard().read_image().map_err(|e| format!("Couldn't read the image from the clipboard: {e}"))?;
+        let png = crate::remote::image::to_png(image.rgba(), image.width(), image.height())?;
+        app.state::<RemoteManager>().send_image(&pc, &png)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Opens a terminal in a folder of that PC and shows it here. With `resume`, it

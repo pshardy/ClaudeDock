@@ -47,6 +47,8 @@
 // the row is dimmed and shows when it was last heard from. Its actions go to
 // that PC's dock, so none of them uses a window handle or a folder here.
 //
+// A job that the session has on another PC gets a line of its own with an arrow.
+//
 // Right-click opens a native Windows menu, built in `crate::menu` — an HTML menu
 // can only paint inside the panel window, which is too narrow to hold one. Every
 // item acts in Rust except Rename, which needs the inline input below: Rust
@@ -56,6 +58,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import {
   AppWindow,
+  ArrowRight,
   BellOff,
   Code,
   ExternalLink,
@@ -76,6 +79,8 @@ import {
   sessionName,
   shortPath,
 } from "@/lib/format";
+import { jobLines, jobStatus } from "@/lib/jobs";
+import { markOf } from "@/lib/remoteSessions";
 import { useRemote } from "@/store/remote";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
@@ -138,6 +143,9 @@ export function SessionRow({
   const remote = session.remote;
   const away = remote != null && !remote.reachable;
   const thisPc = useRemote((s) => s.thisPc);
+  const pcs = useRemote((s) => s.pcs);
+  const ownJobs = useRemote((s) => s.jobs);
+  const jobs = ended ? [] : jobLines(session, pcs, ownJobs);
   // Dock-hosted sessions are "focusable" too — the backend routes the same
   // focus_window command to showing their terminal in the viewport.
   const focusable =
@@ -560,6 +568,20 @@ export function SessionRow({
             {detail}
           </div>
         )}
+        {jobs.map(({ pc, jobs: [first, ...more] }) => (
+          <div
+            key={pc?.id ?? ""}
+            title={[first, ...more].map((j) => `${j.name}: ${jobStatus(j, now)}`).join("\n")}
+            className="mt-0.5 flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+          >
+            <ArrowRight className="h-3 w-3 shrink-0" aria-hidden />
+            <span className="truncate">
+              {more.length > 0 ? `${more.length + 1} jobs` : "Job"} on{" "}
+              <span style={pc ? { color: markOf(pc).color } : undefined}>{pc?.name ?? thisPc}</span> ·{" "}
+              {pc && pc.status !== "connected" ? "not reachable" : jobStatus(first, now)}
+            </span>
+          </div>
+        ))}
       </div>
       {session.muted && !ended && (
         <span

@@ -77,7 +77,7 @@ export function namedItem(items: MediaItem[], shown: string, cwd: string): Media
 /** The newest Read item whose path matches `shown`. A named image file counts
  *  too, because the strip skips a Read of a file it already shows from a
  *  mention. */
-function readItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
+export function readItem(items: MediaItem[], shown: string, cwd: string): MediaItem | undefined {
   for (let i = items.length - 1; i >= 0; i--) {
     const s = items[i].source;
     if ((s.kind === "read" || s.kind === "file") && readPathMatches(shown, s.filePath, cwd)) {

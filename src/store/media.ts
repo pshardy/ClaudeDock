@@ -27,6 +27,10 @@ import type { MediaItem, TermMedia, TermMediaEvent } from "@/types";
  *  does not count as new, because its timestamp is when the user sent it. */
 const NEW_MAX_AGE_MS = 60_000;
 
+/** The most items of one terminal. The backend keeps the same number for a
+ *  terminal on another PC (`remote::media::MAX_ITEMS`). */
+const MAX_ITEMS = 2000;
+
 interface MediaState {
   /** Each terminal's current session and its images, oldest first. */
   byTerminal: Record<string, TermMedia>;
@@ -56,7 +60,7 @@ interface MediaState {
 function merge(existing: MediaItem[], items: MediaItem[]): MediaItem[] {
   const seen = new Set(existing.map((i) => i.id));
   const added = items.filter((i) => !seen.has(i.id));
-  return added.length ? [...existing, ...added] : existing;
+  return added.length ? [...existing, ...added].slice(-MAX_ITEMS) : existing;
 }
 
 export const useMedia = create<MediaState>((set) => ({

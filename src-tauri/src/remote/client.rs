@@ -20,7 +20,9 @@ use super::proto::{
     PING_EVERY, PROTOCOL,
 };
 use super::{view_key, RemotePc};
+use crate::jobs::Job;
 use crate::logging;
+use crate::media::{MediaEvent, MediaItem, TermMedia};
 use crate::ptyhost::proto::{self as frames, Frame};
 use crate::term::size::Grid;
 use crate::term::TermManager;
@@ -89,6 +91,8 @@ pub struct PcView {
     /// Whether `sessions` was received since the dock started. Without it, the
     /// PC may have sessions that are not listed.
     pub sessions_known: bool,
+    /// Without the failures that the user cleared here.
+    pub jobs: Vec<Job>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -140,6 +144,9 @@ struct State {
     terminals: Vec<RemoteTerm>,
     sessions: Vec<RemoteSession>,
     sessions_known: bool,
+    jobs: Vec<Job>,
+    /// The images of each terminal that is open here.
+    media: HashMap<String, TermMedia>,
     viewers: HashMap<String, View>,
     /// Frames for the other dock, while connected.
     out: Option<mpsc::SyncSender<Vec<u8>>>,
@@ -165,6 +172,9 @@ struct Link {
     /// The PC was removed from the settings.
     stopped: AtomicBool,
     state: Mutex<State>,
+    /// Held while an image is sent there. The dock there puts the parts of one
+    /// image together at a time.
+    upload: Mutex<()>,
     /// Ends the pause before the next attempt.
     retry: (Mutex<bool>, Condvar),
 }
@@ -287,9 +297,39 @@ impl RemoteManager {
         self.links().into_iter().find(|l| l.id == pc).ok_or_else(|| NOT_SET_UP.to_string())
     }
 
+    /// The images of a terminal that is open here.
+    pub fn media(&self, pc: &str, terminal: &str) -> Option<TermMedia> {
+        lock(&self.link(pc).ok()?.state).media.get(terminal).cloned()
+    }
+
+    /// The jobs of a PC, as in `PcView::jobs`.
+    pub fn jobs(&self, pc: &str) -> Vec<Job> {
+        self.link(pc).map(|l| lock(&l.state).jobs.clone()).unwrap_or_default()
+    }
+
+    /// The user cleared failures of `pc`, so they leave the list.
+    pub fn jobs_cleared<R: Runtime>(&self, app: &AppHandle<R>, pc: &str) {
+        if let Ok(link) = self.link(pc) {
+            crate::jobs::hide_cleared(app, pc, &mut lock(&link.state).jobs);
+            link.emit(app);
+        }
+    }
+
     /// The session that `key` names, as in `SessionView::key`.
     pub fn session(&self, key: &str) -> Option<SessionRef> {
         self.links().iter().find_map(|l| l.session(|id| view_key(&l.id, id) == key))
+    }
+
+    /// Sends a PNG to a PC and returns the path of the file there. Each part waits
+    /// for the answer to the one before, so typing and output go on between them.
+    pub fn send_image(&self, pc: &str, png: &[u8]) -> Result<String, String> {
+        let link = self.link(pc)?;
+        let _uploading = lock(&link.upload);
+        let mut path = None;
+        for (i, (part, last)) in super::image::parts(png)?.into_iter().enumerate() {
+            path = self.ask(pc, Action::Image { first: i == 0, part, last }).map_err(|e| e.to_string())?.path;
+        }
+        path.ok_or_else(|| "The dock there didn't save the image.".to_string())
     }
 
     /// Asks the other dock to do something and waits for its answer. Call it
@@ -301,8 +341,8 @@ impl RemoteManager {
         let (tx, answer) = mpsc::channel();
         {
             let mut st = lock(&link.state);
-            let needs_control = matches!(action, Action::Control { .. });
-            if st.out.is_some() && needs_control && !st.features.iter().any(|f| f == proto::FEATURE_CONTROL) {
+            let lacks = action.needs().is_some_and(|need| !st.features.iter().any(|f| f == need));
+            if st.out.is_some() && lacks {
                 return Err(AskError::Unsupported("Claude Dock on that PC is too old for this. Update it.".to_string()));
             }
             st.send(&Request::Do { n, action }).map_err(|_| AskError::Unreachable)?;
@@ -354,6 +394,7 @@ impl RemoteManager {
     pub fn detach(&self, pc: &str, id: &str) -> Result<(), String> {
         let link = self.link(pc)?;
         let mut st = lock(&link.state);
+        st.media.remove(id);
         if st.viewers.remove(id).is_some() {
             let _ = st.send(&Request::Detach { id: id.to_string() });
         }
@@ -455,6 +496,7 @@ impl Link {
             command,
             label: Mutex::new(label),
             stopped: AtomicBool::new(false),
+            upload: Mutex::new(()),
             state: Mutex::new(State {
                 status: Status::Connecting,
                 error: None,
@@ -464,6 +506,8 @@ impl Link {
                 terminals: Vec::new(),
                 sessions: Vec::new(),
                 sessions_known: false,
+                jobs: Vec::new(),
+                media: HashMap::new(),
                 viewers: HashMap::new(),
                 out: None,
                 asked: HashMap::new(),
@@ -543,6 +587,7 @@ impl Link {
             name: self.name_with(&st),
             color: lock(&self.label).1.clone(),
             sessions_known: st.sessions_known,
+            jobs: st.jobs.clone(),
             status: st.status,
             error: st.error.clone(),
             last_contact: st.last_contact,
@@ -754,6 +799,23 @@ impl Link {
                             self.notify(app, &session, needs_you);
                         }
                     }
+                    Ok(Report::Media { terminal, session_id, items, reset }) => {
+                        self.add_media(app, &terminal, &session_id, items, reset);
+                    }
+                    Ok(Report::Jobs { now, mut jobs }) => {
+                        let offset = chrono::Utc::now().timestamp_millis() - now;
+                        jobs.truncate(proto::MAX_JOBS);
+                        jobs.retain_mut(|j| j.accept());
+                        jobs.iter_mut().for_each(|j| j.shift_times(offset));
+                        {
+                            // Both under the lock, so that a job that the user
+                            // clears right now can't come back.
+                            let mut st = lock(&self.state);
+                            crate::jobs::hide_cleared(app, &self.id, &mut jobs);
+                            st.jobs = jobs;
+                        }
+                        self.emit(app);
+                    }
                     Ok(Report::Did { n, mut outcome }) => {
                         outcome.accept();
                         if let Some(waiting) = lock(&self.state).asked.remove(&n) {
@@ -774,6 +836,27 @@ impl Link {
             }
         }
         Ok(())
+    }
+
+    /// Notes new images of a terminal and tells the window that shows it.
+    fn add_media<R: Runtime>(&self, app: &AppHandle<R>, terminal: &str, session: &str, items: Vec<MediaItem>, reset: bool) {
+        let items = super::media::accept(&self.id, terminal, items);
+        {
+            let mut st = lock(&self.state);
+            if !st.viewers.contains_key(terminal) || !proto::is_id(session) {
+                return;
+            }
+            let known = st.media.entry(terminal.to_string()).or_default();
+            if reset || known.session_id.as_deref() != Some(session) {
+                *known = TermMedia { session_id: Some(session.to_string()), items: Vec::new() };
+            }
+            known.items.extend(items.iter().cloned());
+            // The newest ones. The window does the same.
+            let extra = known.items.len().saturating_sub(super::media::MAX_ITEMS);
+            known.items.drain(..extra);
+        }
+        let key = view_key(&self.id, terminal);
+        let _ = app.emit_to("terminal", "term-media", MediaEvent { terminal_id: &key, session_id: session, items: &items, reset });
     }
 
     /// Tells the user about a session. Returns false if it isn't listed.
@@ -823,6 +906,7 @@ impl Link {
                 .map(|old| old.id.clone())
                 .collect();
             st.viewers.retain(|id, _| terminals.iter().any(|t| t.id == *id));
+            st.media.retain(|id, _| terminals.iter().any(|t| t.id == *id));
             st.terminals = terminals;
             closed
         };

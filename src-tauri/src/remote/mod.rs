@@ -17,10 +17,14 @@
 // named by the PC's id from the settings here and the terminal's id there (see
 // `view_key`), so another PC can never name a local terminal.
 //
-// Nothing that another PC sends is saved here: no output, title or folder
-// reaches the log or a file.
+// Nothing that a session on another PC shows is saved here: no output, title,
+// folder or image reaches the log or a file. `jobs` saves the ids of failed
+// jobs, and an image that the user pastes from another PC is a file for a day
+// (see `image`).
 
 pub mod client;
+pub mod image;
+pub mod media;
 pub mod proto;
 pub mod queue;
 pub mod server;

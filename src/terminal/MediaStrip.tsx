@@ -17,14 +17,13 @@
 // `hoveredThumb` tells the pane which terminal line to highlight.
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronUp, ExternalLink, FolderOpen, Maximize2, Play } from "lucide-react";
 import { ContextMenu } from "radix-ui";
 import { useMedia, useTerminalMedia, useUnseenMedia } from "@/store/media";
 import { updateSettings, useSettings } from "@/store/settings";
-import type { AppSettings } from "@/types";
+import type { AppSettings, MediaItem } from "@/types";
 import { groupLabel, groupMedia, groupTitle } from "./mediaGroups";
-import { isVideo, mediaLabel, mediaTitle, openMedia } from "./mediaLabels";
+import { isRemoteMedia, isVideo, mediaLabel, mediaSrc, mediaTitle, openMedia } from "./mediaLabels";
 
 const MENU_ITEM =
   "flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-xs text-foreground outline-none transition-colors data-[highlighted]:bg-accent";
@@ -37,6 +36,33 @@ const FOLLOW_SLACK = 24;
  *  fade. Another new item restarts the wait, so the rings of images that keep
  *  arriving fade together after the last one. */
 const NEW_RING_MS = 4000;
+
+/** A video's thumbnail: its first frame. One on another PC loads only once it
+ *  comes into view, because it comes over the network. */
+function VideoThumb({ item, onLoadedMetadata }: { item: MediaItem; onLoadedMetadata: () => void }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const [load, setLoad] = useState(!isRemoteMedia(item));
+  useEffect(() => {
+    if (load || !ref.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) setLoad(true);
+    });
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [load]);
+  return (
+    <video
+      ref={ref}
+      src={load ? mediaSrc(item) : undefined}
+      muted
+      loop
+      playsInline
+      preload="metadata"
+      onLoadedMetadata={onLoadedMetadata}
+      className="h-full w-auto min-w-10 max-w-28 object-cover"
+    />
+  );
+}
 
 export function MediaStrip({
   terminalId,
@@ -205,20 +231,11 @@ export function MediaStrip({
                           }`}
                         >
                           {isVideo(item) ? (
-                            // The first frame is the thumbnail. It plays, muted,
-                            // only while the pointer is on it.
-                            <video
-                              src={convertFileSrc(item.path)}
-                              muted
-                              loop
-                              playsInline
-                              preload="metadata"
-                              onLoadedMetadata={follow}
-                              className="h-full w-auto min-w-10 max-w-28 object-cover"
-                            />
+                            // It plays, muted, only while the pointer is on it.
+                            <VideoThumb item={item} onLoadedMetadata={follow} />
                           ) : (
                             <img
-                              src={convertFileSrc(item.path)}
+                              src={mediaSrc(item)}
                               alt={mediaTitle(item)}
                               loading="lazy"
                               draggable={false}
@@ -238,14 +255,18 @@ export function MediaStrip({
                       </ContextMenu.Trigger>
                       <ContextMenu.Portal>
                         <ContextMenu.Content className="z-50 min-w-[12rem] rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md">
-                          <ContextMenu.Item className={MENU_ITEM} onSelect={() => openMedia(item)}>
-                            <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
-                            Open with default app
-                          </ContextMenu.Item>
-                          <ContextMenu.Item className={MENU_ITEM} onSelect={() => openMedia(item, true)}>
-                            <FolderOpen className="h-3.5 w-3.5 text-muted-foreground" />
-                            Show in folder
-                          </ContextMenu.Item>
+                          {!isRemoteMedia(item) && (
+                            <>
+                              <ContextMenu.Item className={MENU_ITEM} onSelect={() => openMedia(item)}>
+                                <ExternalLink className="h-3.5 w-3.5 text-muted-foreground" />
+                                Open with default app
+                              </ContextMenu.Item>
+                              <ContextMenu.Item className={MENU_ITEM} onSelect={() => openMedia(item, true)}>
+                                <FolderOpen className="h-3.5 w-3.5 text-muted-foreground" />
+                                Show in folder
+                              </ContextMenu.Item>
+                            </>
+                          )}
                           <ContextMenu.Item className={MENU_ITEM} onSelect={() => openViewer(terminalId, index)}>
                             <Maximize2 className="h-3.5 w-3.5 text-muted-foreground" />
                             View

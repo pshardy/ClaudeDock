@@ -11,6 +11,8 @@
 // something that was added later, it checks that the other side lists it. A
 // change that an older dock would misread needs a new `PROTOCOL`.
 
+use crate::jobs::Job;
+use crate::media::MediaItem;
 use crate::ptyhost::proto::{self, Frame};
 use crate::term::size::Grid;
 use serde::{Deserialize, Serialize};
@@ -21,9 +23,18 @@ pub const PROTOCOL: u32 = 1;
 /// The dock carries out `Action::Control`.
 pub const FEATURE_CONTROL: &str = "control";
 
+/// The dock carries out `Action::Load`.
+pub const FEATURE_LOAD: &str = "load";
+
+/// The dock carries out `Action::Image`.
+pub const FEATURE_IMAGE: &str = "image";
+
+/// The dock sends `Report::Media` and carries out `Action::Media`.
+pub const FEATURE_MEDIA: &str = "media";
+
 /// What this dock lists in its `Hello`.
 pub fn features() -> Vec<String> {
-    vec![FEATURE_CONTROL.to_string()]
+    [FEATURE_CONTROL, FEATURE_LOAD, FEATURE_IMAGE, FEATURE_MEDIA].map(str::to_string).to_vec()
 }
 
 /// The first bytes of the connection. src/bin/claude-dock-remote.rs repeats it.
@@ -48,6 +59,8 @@ pub const MAX_REPORT: usize = 4 * 1024 * 1024;
 pub const MAX_TERMINALS: usize = 300;
 pub const MAX_SESSIONS: usize = 1000;
 pub const MAX_FOLDERS: usize = 500;
+pub const MAX_JOBS: usize = 500;
+const MAX_CARDS: usize = 16;
 
 /// The largest size, as rows and columns, at which a terminal is shown for
 /// another viewer. The window reserves memory for every cell.
@@ -164,6 +177,29 @@ pub enum Action {
     /// A request of the control API (`ipc::control`), from a program on the
     /// viewer's PC. Needs `FEATURE_CONTROL`.
     Control { request: serde_json::Value },
+    /// Read how busy the PC is. Needs `FEATURE_LOAD`.
+    Load,
+    /// One part of a PNG in base64, for the clipboard's image (see `image`).
+    /// After the last one, the answer has the path of the saved file. Needs
+    /// `FEATURE_IMAGE`.
+    Image { first: bool, part: String, last: bool },
+    /// Read a part of a file that `Report::Media` listed, from byte `offset`.
+    /// Needs `FEATURE_MEDIA`.
+    Media { terminal: String, item: String, offset: u64 },
+}
+
+impl Action {
+    /// What the other dock must list in its `Hello` for this action. An older
+    /// dock would ignore the action, and the answer would never come.
+    pub fn needs(&self) -> Option<&'static str> {
+        match self {
+            Action::Control { .. } => Some(FEATURE_CONTROL),
+            Action::Load => Some(FEATURE_LOAD),
+            Action::Image { .. } => Some(FEATURE_IMAGE),
+            Action::Media { .. } => Some(FEATURE_MEDIA),
+            _ => None,
+        }
+    }
 }
 
 /// The answer to an `Action`.
@@ -181,6 +217,15 @@ pub struct Outcome {
     /// For `Control`: the reply of the control API, which can be an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<serde_json::Value>,
+    /// For `Load`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<crate::load::Load>,
+    /// For the last `Image`: the file's path on that PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// For `Media`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<super::media::Part>,
 }
 
 /// Why a viewer attaches a terminal, which says whether it decides the size.
@@ -216,6 +261,14 @@ pub enum Report {
     /// All sessions, sent at the start and after each change. `now` is this
     /// PC's clock (epoch ms), because the clocks of two PCs can differ.
     Sessions { now: i64, sessions: Vec<RemoteSession> },
+    /// This PC's jobs, sent at the start and after each change. `now` is the
+    /// same as in `Sessions`.
+    Jobs { now: i64, jobs: Vec<Job> },
+    /// New images and videos of the session in a terminal that the viewer has
+    /// open. With `reset`, they replace the ones before, because the terminal has
+    /// just been attached, or has another session now. The paths are empty, and
+    /// the ids are `media::public_id`.
+    Media { terminal: String, session_id: String, items: Vec<MediaItem>, reset: bool },
     Did { n: u64, outcome: Outcome },
     /// A session needs the user, or finished while nobody was looking. It goes
     /// to one dock, which notifies in place of this PC. Answered by `Noticed`.
@@ -350,10 +403,22 @@ impl RemoteSession {
     }
 }
 
+impl Job {
+    /// The same as `RemoteTerm::accept`.
+    pub fn accept(&mut self) -> bool {
+        clean_all([&mut self.name]);
+        self.state = clean(&self.state, 40);
+        clean_all([&mut self.by, &mut self.card, &mut self.reason].into_iter().flatten());
+        self.session_id = self.session_id.take().filter(|s| is_id(s));
+        self.id.split_once('/').is_some_and(|(file, id)| is_id(file) && is_id(id))
+    }
+}
+
 impl Outcome {
     /// Makes an answer from another PC safe to show.
     pub fn accept(&mut self) {
         clean_all(&mut self.error);
+        clean_all(&mut self.path);
         self.terminal = self.terminal.take().filter(|t| is_id(t));
         self.folders.truncate(MAX_FOLDERS);
         for f in &mut self.folders {
@@ -361,6 +426,15 @@ impl Outcome {
         }
         if let Some(reply) = &mut self.reply {
             clean_json(reply);
+        }
+        if let Some(load) = &mut self.load {
+            let percent = |v: &mut Option<f64>| *v = v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+            percent(&mut load.cpu);
+            load.cards.truncate(MAX_CARDS);
+            for card in &mut load.cards {
+                card.name = clean(&card.name, 100);
+                percent(&mut card.load);
+            }
         }
     }
 }

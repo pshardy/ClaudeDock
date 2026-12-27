@@ -298,7 +298,7 @@ export default function TerminalApp() {
           onStepMessage={(direction) => paneRef.current?.stepMessage(direction)}
         />
       )}
-      {local && <MediaStrip terminalId={local.id} mode={mediaStrip} />}
+      {current && <MediaStrip terminalId={current.id} mode={mediaStrip} />}
       {current && <MediaViewer />}
       <MediaPreview />
     </main>

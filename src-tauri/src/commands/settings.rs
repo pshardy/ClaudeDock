@@ -56,3 +56,10 @@ pub fn save_default_layout(app: AppHandle, apply_to_all: bool) -> Result<Setting
 pub fn reset_layout(app: AppHandle) -> Result<(), String> {
     crate::layout::reset(&app)
 }
+
+/// Whether nobody has used this PC for a while (see `win::idle`). `user-away`
+/// tells of each change.
+#[tauri::command]
+pub fn user_away() -> bool {
+    crate::win::idle::is_away()
+}

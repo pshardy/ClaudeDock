@@ -118,6 +118,19 @@ export interface TermInfo {
   imposed_size?: [number, number];
 }
 
+/** How busy a PC is. Mirrors `load::Load`. A value that can't be read is null. */
+export interface PcLoad {
+  /** Percent over all cores. */
+  cpu: number | null;
+  memory: MemoryUse | null;
+  cards: { name: string; load: number | null; memory: MemoryUse | null }[];
+}
+
+export interface MemoryUse {
+  used_mb: number;
+  total_mb: number;
+}
+
 /** Whole-state payload both webviews mirror. Mirrors `term::TerminalsPayload`. */
 export interface TerminalsPayload {
   terminals: TermInfo[];
@@ -195,6 +208,28 @@ export interface RemotePcView {
   sessions: RemoteSessionView[];
   /** Whether `sessions` was received since the dock started. */
   sessions_known: boolean;
+  /** Its jobs, without the failures that the user cleared here. */
+  jobs: Job[];
+}
+
+/** A job that a tool runs on a PC. Mirrors `jobs::Job`. Times are epoch ms. */
+export interface Job {
+  id: string;
+  name: string;
+  /** running, waiting, failed, interrupted, or another word from the tool. */
+  state: string;
+  added: number | null;
+  started: number | null;
+  ended: number | null;
+  /** Who asked for it. */
+  by: string | null;
+  /** The Claude session that asked for it, which can run on any PC. */
+  session_id: string | null;
+  /** The name of the graphics card it uses. */
+  card: string | null;
+  /** It measures time, so other work there would disturb it. */
+  timing: boolean;
+  reason: string | null;
 }
 
 /** One place in the back/forward history: a dock terminal, or the external

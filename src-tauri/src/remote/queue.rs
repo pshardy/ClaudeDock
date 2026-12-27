@@ -7,10 +7,11 @@
 // new replay of that terminal. The viewer then shows the present state, and
 // memory stays bounded.
 //
-// The list of terminals and the list of sessions each replace an older one that
-// still waits, because only the newest one matters.
+// The lists of terminals, sessions and jobs each replace an older one that still
+// waits, because only the newest one matters.
 // They and other messages go before output, and terminals take turns, so one
-// that prints a lot does not delay the others.
+// that prints a lot does not delay the others. Parts of images and videos take
+// one turn together, as if they were another terminal.
 
 use super::proto::{encode, Report};
 use crate::ptyhost::proto::{self, Frame};
@@ -21,6 +22,13 @@ use tokio::sync::Notify;
 /// The most output that waits for one terminal. It leaves room for a whole
 /// replay ring (`ring::RING_CAP`) and as much live output after it.
 const LIMIT: usize = 8 * 1024 * 1024;
+
+/// The most parts of images and videos that wait. A dock asks for the next one
+/// only after an answer, so more than this is not a dock's normal use.
+const MAX_PARTS: usize = 8;
+
+/// Stands for the parts in `Inner::turns`. No terminal has an empty id.
+const PARTS_TURN: &str = "";
 
 /// The largest piece of output sent as one frame.
 const CHUNK: usize = 64 * 1024;
@@ -39,6 +47,8 @@ struct Inner {
     messages: VecDeque<Vec<u8>>,
     terminals: Option<Vec<u8>>,
     sessions: Option<Vec<u8>>,
+    jobs: Option<Vec<u8>>,
+    parts: VecDeque<Vec<u8>>,
     output: HashMap<String, Pending>,
     /// Terminals with something to send, in the order of their turns.
     turns: VecDeque<String>,
@@ -99,6 +109,27 @@ impl OutQueue {
         self.change(|q| q.sessions = Some(bytes));
     }
 
+    /// Queues the list of jobs, in place of one that still waits.
+    pub fn jobs(&self, msg: &Report) {
+        let bytes = encode(msg);
+        self.change(|q| q.jobs = Some(bytes));
+    }
+
+    /// Queues an answer with a part of an image or a video. Returns false if too
+    /// many wait already.
+    pub fn part(&self, msg: &Report) -> bool {
+        let bytes = encode(msg);
+        let mut taken = false;
+        self.change(|q| {
+            taken = q.parts.len() < MAX_PARTS;
+            if taken {
+                q.parts.push_back(bytes);
+                q.give_turn(PARTS_TURN);
+            }
+        });
+        taken
+    }
+
     /// Starts a terminal's output anew.
     pub fn replay(&self, id: &str, ring: Vec<u8>) -> bool {
         self.change(|q| {
@@ -154,10 +185,18 @@ impl OutQueue {
 }
 
 fn take(q: &mut Inner) -> Option<Next> {
-    if let Some(bytes) = q.messages.pop_front().or_else(|| q.terminals.take()).or_else(|| q.sessions.take()) {
+    let lists = [&mut q.terminals, &mut q.sessions, &mut q.jobs];
+    if let Some(bytes) = q.messages.pop_front().or_else(|| lists.into_iter().find_map(Option::take)) {
         return Some(Next::Send(bytes));
     }
     let id = q.turns.pop_front()?;
+    if id == PARTS_TURN {
+        let bytes = q.parts.pop_front()?;
+        if !q.parts.is_empty() {
+            q.turns.push_back(id);
+        }
+        return Some(Next::Send(bytes));
+    }
     let p = q.output.get_mut(&id)?;
     if p.lost {
         return Some(Next::Resync(id));
@@ -255,6 +294,19 @@ mod tests {
             drain(&q),
             ["replay a", &format!("a:{CHUNK} bytes"), "replay b", "b:hi", "a:30 bytes"]
         );
+    }
+
+    #[test]
+    fn parts_of_images_let_output_through() {
+        let q = OutQueue::default();
+        for _ in 0..MAX_PARTS {
+            assert!(q.part(&Report::Ping));
+        }
+        assert!(!q.part(&Report::Ping));
+        q.replay("a", vec![b'.'; CHUNK + 30]);
+        let sent = drain(&q);
+        assert_eq!(sent[..5], ["ping", "replay a", &format!("a:{CHUNK} bytes"), "ping", "a:30 bytes"]);
+        assert_eq!(sent.len(), MAX_PARTS + 3);
     }
 
     #[test]

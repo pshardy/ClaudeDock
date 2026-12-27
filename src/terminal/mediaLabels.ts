@@ -1,7 +1,7 @@
 // Short and long labels for a transcript image, shared by the strip and the
 // viewer.
 
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { basename } from "@/lib/format";
 import type { MediaItem } from "@/types";
 
@@ -47,6 +47,17 @@ export function mediaTitle(item: MediaItem): string {
     case "file":
       return `Image: ${s.filePath}`;
   }
+}
+
+/** Whether the item is on another PC. Its `path` is then an address that the
+ *  backend serves (`remote::media`), and there is no file here to open. */
+export function isRemoteMedia(item: MediaItem): boolean {
+  return item.path.startsWith("http://remote-media.localhost/");
+}
+
+/** What an `img` or a `video` loads. */
+export function mediaSrc(item: MediaItem): string {
+  return isRemoteMedia(item) ? item.path : convertFileSrc(item.path);
 }
 
 /** Opens `item` in its Windows default program, or with `reveal`, selects it

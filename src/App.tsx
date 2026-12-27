@@ -24,7 +24,8 @@ import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useGroups } from "@/store/groups";
 import { useNav } from "@/store/nav";
-import { useRemoteSync } from "@/store/remote";
+import { useAway } from "@/lib/useAway";
+import { useOpenAskedPc, useRemoteSync } from "@/store/remote";
 import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
@@ -57,6 +58,8 @@ function App() {
   useSettingsSync();
   useMouseNav();
   useRemoteSync();
+  useOpenAskedPc();
+  useAway();
   const pinMode = useSettings((s) => s.settings?.pinMode ?? "smart");
 
   useEffect(() => {

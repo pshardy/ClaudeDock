@@ -43,12 +43,12 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Where an image in the transcript came from. The frontend uses it to label
 /// the thumbnail and to match it with text in the terminal.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum MediaSource {
     /// Pasted by the user. `n` is the number the TUI shows as `[Image #N]`, or
@@ -66,7 +66,7 @@ pub enum MediaSource {
 }
 
 /// One image from a session transcript, already written to the cache.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaItem {
     /// `<record uuid>-<k>`, where k counts the images in that record. Stable

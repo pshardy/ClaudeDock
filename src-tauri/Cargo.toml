@@ -50,6 +50,8 @@ chrono = "0.4"
 # Media strip: decodes the base64 image blocks in session transcripts into
 # cached files the terminal window can load. Tauri already depends on 0.22.
 base64 = "0.22"
+# Images that are pasted into a terminal of another PC (remote/image.rs).
+png = "0.18"
 # Named-pipe hook IPC server (Phase 1b). `net` enables the Windows named-pipe
 # types; `io-util` provides BufReader/read_line. Feature-unifies with Tauri's
 # own tokio so `tauri::async_runtime::spawn` runs these futures.
@@ -108,5 +110,10 @@ windows = { version = "0.61", features = [
     # Takeover (upgrade.rs): GetFileInformationByHandle reads an exe's file
     # identity, which survives the rename an upgrade does to the running exe.
     "Win32_Storage_FileSystem",
+    # Load of the processor, memory and graphics cards (load.rs).
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
 ] }
 

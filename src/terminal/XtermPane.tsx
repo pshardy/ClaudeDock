@@ -26,6 +26,7 @@
 
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { emitTo } from "@tauri-apps/api/event";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
@@ -33,9 +34,10 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import type { IDecoration, IMarker } from "@xterm/xterm";
+import type { MediaItem } from "@/types";
 import { useMedia } from "@/store/media";
 import { filePathLinks } from "./fileLinks";
-import { findMediaLine, mediaLinks, namedItem } from "./mediaLinks";
+import { findMediaLine, mediaLinks, namedItem, readItem } from "./mediaLinks";
 import { previewEnter, previewLeave } from "./MediaPreview";
 import { stepUserMessage, type MessageRows } from "./userMessages";
 import type { Grid, Wire } from "./wire";
@@ -109,19 +111,26 @@ const SCROLLBACK_ROWS = 20000;
  *  wraps it — a multi-line paste arrives as one editable prompt rather than
  *  being submitted line-by-line.
  *
- *  An image is delivered as Alt+V (ESC v), Claude Code's own image-paste chord
- *  on Windows. Claude reads the Windows clipboard itself (it shells out to
- *  PowerShell), so no image bytes ever cross the PTY and we only have to send
- *  the keystroke. Written straight to the PTY rather than via term.paste, which
- *  would wrap the escape sequence in bracketed-paste markers. */
+ *  An image goes to Claude Code in the way that the terminal's PC needs (see
+ *  `Wire.pasteImage`). */
 function pasteFromClipboard(term: Terminal, wire: Wire) {
+  const pasteText = async () => {
+    const text = await readText().catch(() => "");
+    if (text) term.paste(text);
+    return !!text;
+  };
   void invoke<boolean>("clipboard_has_image")
-    .then((hasImage) => {
-      // Claude on another PC would read the clipboard there.
-      if (hasImage && !wire.remote) return wire.write("\x1bv");
-      return readText().then((text) => {
-        if (text) term.paste(text);
-      });
+    .then(async (hasImage) => {
+      if (!hasImage) return void (await pasteText());
+      try {
+        await wire.pasteImage(term);
+      } catch (err) {
+        // An image for another PC can fail on the way. Some programs copy both
+        // an image and a text, such as cells of a table, and then the text is
+        // better than nothing. The panel has the place for messages.
+        if (!wire.remote || (await pasteText())) return;
+        await emitTo("main", "nav-error", String(err));
+      }
     })
     .catch(() => {});
 }
@@ -259,7 +268,7 @@ export function XtermPane({
     if (!handlesRef.current) {
       // First time this terminal is shown: build the emulator and wire the PTY.
       // A path in another PC's terminal belongs to that PC, so only web links
-      // open here, and no path is looked up.
+      // open here, and no path is looked up on this PC.
       const open = (event: MouseEvent, uri: string) => {
         if (!wire.remote || /^https?:\/\//i.test(uri)) openLink(event, uri, info.cwd);
       };
@@ -283,46 +292,50 @@ export function XtermPane({
       const fit = new FitAddon();
       term.loadAddon(fit);
       term.loadAddon(new WebLinksAddon(open));
-      if (!wire.remote) {
-        // Before filePathLinks: xterm prefers the earlier provider's link, so
-        // `Read(shot.png)` opens the viewer rather than the file.
-        term.registerLinkProvider(
-          mediaLinks(
-            term,
-            () => useMedia.getState().byTerminal[info.id]?.items ?? [],
-            info.cwd,
-            {
-              hover: (item) => useMedia.getState().setHoveredFromText(item.id),
-              leave: () => useMedia.getState().setHoveredFromText(null),
-              open: (item) => {
-                const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
-                const index = items.findIndex((i) => i.id === item.id);
-                if (index >= 0) useMedia.getState().openViewer(info.id, index);
+      const items = () => useMedia.getState().byTerminal[info.id]?.items ?? [];
+      const highlight = (item?: MediaItem) => useMedia.getState().setHoveredFromText(item?.id ?? null);
+      const view = (item?: MediaItem) => {
+        const index = items().findIndex((i) => i.id === item?.id);
+        if (index >= 0) useMedia.getState().openViewer(info.id, index);
+      };
+      // Before filePathLinks: xterm prefers the earlier provider's link, so
+      // `Read(shot.png)` opens the viewer rather than the file.
+      term.registerLinkProvider(
+        mediaLinks(term, items, info.cwd, { hover: highlight, leave: () => highlight(), open: view }),
+      );
+      const named = (text: string) =>
+        namedItem(items(), text, info.cwd) ??
+        (wire.remote ? readItem(items(), text, info.cwd) : undefined);
+      term.registerLinkProvider(
+        wire.remote
+          ? // A file on another PC can't be opened here. The name of an image or
+            // a video that the strip has opens the viewer.
+            filePathLinks(
+              term,
+              (candidates) => Promise.resolve(candidates.map((c) => named(c) !== undefined)),
+              (event, text) => {
+                if (event.ctrlKey) view(named(text));
               },
-            },
-          ),
-        );
-        term.registerLinkProvider(
-          filePathLinks(
-            term,
-            (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
-            (event, text) => openLink(event, text, info.cwd),
-            {
-              enter: (event, text) => {
-                previewEnter(event, text, info.cwd);
-                // A video or image path also highlights its thumbnail in the strip.
-                const items = useMedia.getState().byTerminal[info.id]?.items ?? [];
-                const named = namedItem(items, text, info.cwd);
-                if (named) useMedia.getState().setHoveredFromText(named.id);
+              { enter: (_event, text) => highlight(named(text)), leave: () => highlight() },
+            )
+          : filePathLinks(
+              term,
+              (candidates) => invoke<boolean[]>("file_links_exist", { cwd: info.cwd, candidates }),
+              (event, text) => openLink(event, text, info.cwd),
+              {
+                enter: (event, text) => {
+                  previewEnter(event, text, info.cwd);
+                  // A video or image path also highlights its thumbnail in the strip.
+                  const item = named(text);
+                  if (item) highlight(item);
+                },
+                leave: () => {
+                  previewLeave();
+                  highlight();
+                },
               },
-              leave: () => {
-                previewLeave();
-                useMedia.getState().setHoveredFromText(null);
-              },
-            },
-          ),
-        );
-      }
+            ),
+      );
       term.open(host);
       try {
         term.loadAddon(new WebglAddon());
@@ -346,10 +359,11 @@ export function XtermPane({
         };
 
         // Paste — Ctrl+V / Ctrl+Shift+V / Shift+Insert. Text or an image; the
-        // helper decides which. Alt+V is deliberately NOT caught here: xterm
+        // helper decides which. Alt+V is not caught in a local terminal: xterm
         // already forwards it as ESC v, and that is Claude Code's own
-        // image-paste chord, so it works whether or not we intervene.
+        // image-paste chord. On another PC, it would paste the clipboard there.
         if (
+          (wire.remote && e.altKey && !e.ctrlKey && k === "v") ||
           (e.ctrlKey && !e.altKey && k === "v") ||
           (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Insert")
         ) {

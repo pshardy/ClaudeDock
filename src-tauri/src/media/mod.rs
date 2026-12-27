@@ -90,11 +90,11 @@ impl MediaState {
 /// `items` is that session's complete list so far.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MediaEvent<'a> {
-    terminal_id: &'a str,
-    session_id: &'a str,
-    items: &'a [MediaItem],
-    reset: bool,
+pub struct MediaEvent<'a> {
+    pub terminal_id: &'a str,
+    pub session_id: &'a str,
+    pub items: &'a [MediaItem],
+    pub reset: bool,
 }
 
 /// One terminal's binding to the session running in it.
@@ -321,6 +321,7 @@ fn set_items<R: Runtime>(
     if let Err(e) = app.emit_to("terminal", "term-media", event) {
         logging::log(&format!("media: emit failed: {e}"));
     }
+    crate::remote::server::media_changed(app, terminal_id, session_id, &added, reset);
 }
 
 /// Deletes cached session folders not modified for `CACHE_MAX_AGE`.
