@@ -1,18 +1,17 @@
 // Whether somebody uses this PC right now.
 //
-// The panel shows a pulsing dot beside each working session. An animation makes
-// the graphics card draw the window for every frame of the screen, which can
-// take more than 10% of an ordinary card. On a PC where nobody has used the
-// mouse or the keyboard for a while, nobody sees it, so the panel stops it.
-// That matters on a PC that is used from another one, where the card may be busy
-// with a measurement.
+// The panel shows a pulsing dot beside each working session, which costs a little
+// of the graphics card. On a PC where nobody has used the mouse or the keyboard
+// for a while, nobody sees it, so the panel stops it. That matters on a PC that
+// is used from another one, where the card may be busy with a measurement.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Runtime};
 
-/// How long without input until the user counts as away.
-const AWAY_AFTER: Duration = Duration::from_secs(60);
+/// How long without input until the user counts as away. Somebody may watch the
+/// panel for a few minutes without touching anything.
+const AWAY_AFTER: Duration = Duration::from_secs(5 * 60);
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 static AWAY: AtomicBool = AtomicBool::new(false);

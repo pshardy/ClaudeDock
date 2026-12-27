@@ -8,8 +8,26 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* Nobody uses this PC right now (`lib/useAway`), so nothing moves. An animation
-   makes the graphics card draw the window for every frame of the screen. */
+/* The ring that spreads from the dot of a working session. It moves in 10 steps
+   and not with every frame of the screen, because each new frame makes the
+   graphics card draw. A smooth ring took about 8 times as much of the card.
+   Use steps() for any other animation that runs for a long time, too. */
+@keyframes pulse-ring {
+  from {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  75%,
+  to {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+.pulse-ring {
+  animation: pulse-ring 1.5s steps(10) infinite;
+}
+
+/* Nobody uses this PC right now (`lib/useAway`), so nothing moves. */
 .user-away * {
     animation: none !important;
 }

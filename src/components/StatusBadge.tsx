@@ -3,6 +3,7 @@
 // better than "busy", and "Unknown" is the honest label for IDE-hosted sessions
 // we can see but have no activity signal for yet.
 
+import { PulseRing } from "@/components/PulseRing";
 import { cn } from "@/lib/utils";
 import type { Activity } from "@/types";
 
@@ -51,14 +52,7 @@ export function StatusBadge({
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap" title={s.hint}>
       <span className="relative flex h-2 w-2">
-        {s.pulse && (
-          <span
-            className={cn(
-              "absolute inline-flex h-full w-full animate-ping rounded-full opacity-75",
-              s.dot,
-            )}
-          />
-        )}
+        {s.pulse && <PulseRing className={s.dot} />}
         <span className={cn("relative inline-flex h-2 w-2 rounded-full", s.dot)} />
       </span>
       <span className={cn("text-xs font-medium", s.text)}>{s.label}</span>

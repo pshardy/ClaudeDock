@@ -24,6 +24,7 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { SquareArrowOutUpRight, SquareTerminal, X } from "lucide-react";
+import { PulseRing } from "@/components/PulseRing";
 import { cn } from "@/lib/utils";
 import { rowLocation, sessionName } from "@/lib/format";
 import { WhereLabel } from "./WhereLabel";
@@ -178,14 +179,7 @@ export function TerminalRow({
           title={`Claude session ${DOT[activity].label}`}
           className="relative flex h-2 w-2 shrink-0"
         >
-          {DOT[activity].pulse && (
-            <span
-              className={cn(
-                "absolute inline-flex h-full w-full animate-ping rounded-full opacity-75",
-                DOT[activity].dot,
-              )}
-            />
-          )}
+          {DOT[activity].pulse && <PulseRing className={DOT[activity].dot} />}
           <span
             className={cn("relative inline-flex h-2 w-2 rounded-full", DOT[activity].dot)}
           />
