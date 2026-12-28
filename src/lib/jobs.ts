@@ -19,6 +19,26 @@ export function jobStatus(job: Job, now: number): string {
   return job.state;
 }
 
+/** How many jobs `jobsTooltip` names. */
+const TOOLTIP_JOBS = 5;
+
+const cut = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+/** One line for each job with its name and status, and the reason under a failed
+ *  one that has one. Running jobs come first, then the ones that failed last.
+ *  After 5 jobs, a last line says how many more there are. Long texts are cut,
+ *  because Windows shows only about the first 1000 characters of a tooltip. */
+export function jobsTooltip(jobs: Job[], now: number): string {
+  const running = (j: Job) => Number(j.state === "running");
+  const failedAt = (j: Job) => (isFailed(j) ? (j.ended ?? 0) : 0);
+  const lines = [...jobs]
+    .sort((a, b) => running(b) - running(a) || failedAt(b) - failedAt(a))
+    .slice(0, TOOLTIP_JOBS)
+    .map((j) => `${cut(j.name, 60)}: ${jobStatus(j, now)}${isFailed(j) && j.reason ? `\n    ${cut(j.reason, 90)}` : ""}`);
+  if (jobs.length > TOOLTIP_JOBS) lines.push(`and ${jobs.length - TOOLTIP_JOBS} more`);
+  return lines.join("\n");
+}
+
 /** The unfinished jobs that a session has on one PC other than its own. */
 export interface JobLine {
   pc: RemotePcView | null;

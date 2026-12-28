@@ -5,13 +5,14 @@
 // button while it isn't reachable. The strip is absent while no other PC is set
 // up in Settings.
 
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Filter, Monitor } from "lucide-react";
 import { PcDetails } from "./PcDetails";
 import { NewRemoteTerminal } from "./NewRemoteTerminal";
 import { cn } from "@/lib/utils";
 import { relativeTime } from "@/lib/format";
-import { isFailed, isUnfinished } from "@/lib/jobs";
+import { isFailed, isUnfinished, jobsTooltip } from "@/lib/jobs";
 import { markOf, type PcMark } from "@/lib/remoteSessions";
 import { THIS_PC, useRemote } from "@/store/remote";
 import { useSessions } from "@/store/sessions";
@@ -28,6 +29,16 @@ export function PcStrip() {
   };
   const local = useSessions((s) => s.sessions);
   const jobs = useRemote((s) => s.jobs);
+
+  // Draws the lines again now and then, because they show how long ago a job
+  // started or failed.
+  const [, setTick] = useState(0);
+  const timed = pcs.length > 0 && (jobs.length > 0 || pcs.some((pc) => pc.jobs.length > 0));
+  useEffect(() => {
+    if (!timed) return;
+    const timer = window.setInterval(() => setTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(timer);
+  }, [timed]);
 
   if (pcs.length === 0) return null;
   return (
@@ -64,8 +75,9 @@ function PcLine({
   const open = useRemote((s) => s.open[id] === true);
   const setOpen = useRemote((s) => s.setOpen);
   const running = jobs.filter((j) => j.state === "running").length;
-  const waitingJobs = jobs.filter(isUnfinished).length - running;
-  const failed = jobs.filter(isFailed).length;
+  const unfinished = jobs.filter(isUnfinished);
+  const waitingJobs = unfinished.length - running;
+  const failed = jobs.filter(isFailed);
   const Chevron = open ? ChevronDown : ChevronRight;
   const away = pc != null && pc.status !== "connected";
   const lost = pc?.status === "unreachable";
@@ -89,7 +101,10 @@ function PcLine({
           <span className="truncate font-medium">{name}</span>
           {!pc && <span className="shrink-0 text-muted-foreground">(This PC)</span>}
         </button>
-        <span className="min-w-0 truncate text-muted-foreground">
+        <span
+          className="min-w-0 truncate text-muted-foreground"
+          title={!away && unfinished.length > 0 ? jobsTooltip(unfinished, Date.now()) : undefined}
+        >
           {lost
             ? "not reachable"
             : away
@@ -103,8 +118,17 @@ function PcLine({
                   .join(" · ")}
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-0.5">
-          {failed > 0 && (
-            <span className="mr-1 whitespace-nowrap font-medium text-red-400">{failed} failed</span>
+          {failed.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setOpen(id, !open)}
+              aria-expanded={open}
+              aria-label={`${failed.length} failed on ${name}`}
+              title={`${jobsTooltip(failed, Date.now())}\n\n${open ? "Clear a failed job with the x in the list below." : "Click to show the jobs, where you can clear a failed one."} Otherwise it goes away 24 hours after it failed${away ? ", once this PC is connected again" : ""}.`}
+              className="mr-1 whitespace-nowrap rounded font-medium text-red-400 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {failed.length} failed
+            </button>
           )}
           {!away && waiting > 0 && (
             <span className="mr-1 font-medium text-amber-300">

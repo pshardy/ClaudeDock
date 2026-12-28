@@ -100,7 +100,7 @@ If you use a tool that runs tests, builds or other long work in a queue, it can 
 - The details of a PC list the jobs that run or wait, who asked for each one, and the failed ones with the reason.
 - A session that asked for a job on another PC shows it on a line of its own.
 - You get one notification when jobs on another PC fail, and one when that PC stops answering before its jobs are finished. A muted session's failed job gives none.
-- A failed job stays for a day, or until you clear it. That only hides it in your dock.
+- Point at "1 failed" to see which job failed and why, and click it to open the list. A failed job stays for a day, or until you clear it. That only hides it in your dock.
 
 ### When a PC can't be reached
 
