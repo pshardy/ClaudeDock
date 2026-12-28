@@ -2,7 +2,7 @@
 
 Claude Dock is a small Windows panel that shows every Claude Code session on your machine and what each one is doing. It can also run Claude in terminals that open beside the panel.
 
-![Claude Dock: on the left, the sessions of two PCs and the jobs on one of them; on the right, an open terminal with the images and the video that its session made](docs/images/ClaudeDockImage.png)
+![Claude Dock: on the left, the sessions of two PCs; on the right, an open terminal with the images and the video that its session made](docs/images/ClaudeDockImage.png)
 
 ## What it does
 
@@ -120,6 +120,8 @@ Remote sessions mostly work like local ones. You can rename, mute, close and res
 ### Jobs
 
 Some tools run tests, builds or other long work in a queue. Such a tool can tell the dock about its jobs by writing a small file on the PC where they run, and the dock there passes the news on to yours. The dock only shows jobs. It never starts, stops or changes them. The file is described in [docs/job-files.md](docs/job-files.md).
+
+<img src="docs/images/ClaudeDockPcDetails.png" alt="The details of a PC: how busy its graphics card, processor and memory are, and below them one failed job with its reason, one running job and one waiting job" width="364">
 
 - A PC's details list the jobs that are running or waiting and who asked for them. Failed jobs are listed too, with the reason.
 - If a session asked for a job on another PC, you'll see the job on a line below that session.
