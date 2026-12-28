@@ -82,6 +82,9 @@ pub struct Settings {
     /// A context fill of 90% or more shows either way, because that is when the
     /// session is close to compaction.
     pub show_session_model: bool,
+    /// The states whose name a session row shows beside its dot, from
+    /// `NAMED_STATES`. Default: only `waiting`.
+    pub named_states: Vec<String>,
     /// The default position and size of the panel and the terminal viewport,
     /// saved by "Save" under Settings > Default layout and restored by
     /// "Restore". `None` until the user saves one. A terminal
@@ -113,6 +116,9 @@ pub const SESSION_ORDER_AUTO: &str = "auto";
 /// group goes at the end, and nothing moves on its own.
 pub const SESSION_ORDER_MANUAL: &str = "manual";
 
+/// The states that a session row can name (`Settings::named_states`). They are
+/// the names of `watcher::Activity` as the windows get them.
+pub const NAMED_STATES: [&str; 5] = ["waiting", "busy", "background", "unseen", "idle"];
 /// Geist Mono, which matches the panel's font. The default.
 pub const TERMINAL_FONT_GEIST: &str = "geist-mono";
 pub const TERMINAL_FONT_JETBRAINS: &str = "jetbrains-mono";
@@ -143,7 +149,7 @@ pub const MEDIA_GROUP_MINUTES_MAX: u32 = 60;
 /// prompt) and when a turn finishes while you are away. The default.
 pub const NOTIFY_ON_ALL: &str = "all";
 /// Toast only when a session needs you. A turn that finishes while you are away
-/// still shows as a brighter "Idle" in the panel, but raises no toast.
+/// still shows as "Finished" in the panel, but raises no toast.
 pub const NOTIFY_ON_NEEDS_YOU: &str = "needs-you";
 
 /// Only dock-managed terminals show their plan here. The default.
@@ -173,6 +179,7 @@ impl Default for Settings {
             media_group_minutes: 5,
             session_order: SESSION_ORDER_AUTO.to_string(),
             show_session_model: false,
+            named_states: vec!["waiting".to_string()],
             default_layout: None,
             remote_access: false,
             start_hidden: false,
@@ -182,6 +189,13 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Drops unknown and repeated states, which can come from the same places as
+    /// an unknown font. The rest get the order of `NAMED_STATES`.
+    fn check_named_states(&mut self) {
+        let known = NAMED_STATES.iter().map(|s| s.to_string());
+        self.named_states = known.filter(|s| self.named_states.contains(s)).collect();
+    }
+
     /// Replaces an unknown font, spacing or colors with the default, because
     /// the terminal window would not know how to draw it. The value can come
     /// from a window, or from a settings file that was edited by hand or
@@ -235,6 +249,7 @@ pub struct SettingsPatch {
     pub media_group_minutes: Option<u32>,
     pub session_order: Option<String>,
     pub show_session_model: Option<bool>,
+    pub named_states: Option<Vec<String>>,
     pub remote_access: Option<bool>,
     pub start_hidden: Option<bool>,
     pub remote_pcs: Option<Vec<crate::remote::RemotePc>>,
@@ -266,6 +281,7 @@ pub fn load<R: Runtime>(app: &AppHandle<R>) -> Settings {
         .and_then(|c| serde_json::from_str::<Settings>(&c).ok())
         .unwrap_or_default();
     settings.check_terminal_look();
+    settings.check_named_states();
     settings.autostart = app.autolaunch().is_enabled().unwrap_or(false);
     settings
 }
@@ -352,6 +368,7 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
         next.terminal_limit_width = v;
     }
     next.check_terminal_look();
+    next.check_named_states();
     if let Some(v) = patch.auto_run_claude {
         next.auto_run_claude = v;
     }
@@ -389,6 +406,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.show_session_model {
         next.show_session_model = v;
+    }
+    if let Some(v) = patch.named_states {
+        next.named_states = v;
     }
     if let Some(v) = patch.start_hidden {
         next.start_hidden = v;
@@ -498,6 +518,18 @@ mod tests {
         assert_eq!(json["terminalSpacing"], "normal");
         assert_eq!(json["terminalColors"], "clear");
         assert_eq!(json["terminalLimitWidth"], false);
+        assert_eq!(json["namedStates"], serde_json::json!(["waiting"]));
+    }
+
+    #[test]
+    fn unknown_and_repeated_named_states_are_dropped() {
+        let mut s: Settings =
+            serde_json::from_str(r#"{"namedStates":["idle","unknown","busy","idle"]}"#).unwrap();
+        s.check_named_states();
+        assert_eq!(s.named_states, ["busy", "idle"]);
+        s.named_states.clear();
+        s.check_named_states();
+        assert!(s.named_states.is_empty(), "every name can be hidden");
     }
 
     #[test]

@@ -38,6 +38,8 @@ The dot beside a session shows what it's doing:
 | Gray | Idle |
 | Red | A dock terminal with no Claude session in it, for example because Claude didn't start |
 
+Beside the dot, the dock writes out only "Needs you". You can turn the names of the other states on in Settings, under **Status names**.
+
 Clicking a session brings its IDE window or dock terminal to the front. The dock also recognizes Cursor, Windsurf, IntelliJ IDEA, WebStorm, PyCharm, CLion, GoLand, PhpStorm and RubyMine, so clicking should work there too, but those are untested. Sessions in any other program are listed, but clicking them does nothing. That includes Windows Terminal, because it doesn't say which window or tab runs which program.
 
 The arrows beside the dock's title go back and forward through the sessions you visited. The back and forward buttons of a mouse do the same while the pointer is over the dock or its terminal window. A session leaves this history when it closes.

@@ -35,8 +35,8 @@ pub enum Activity {
     /// it is the only state that turns the tray lens amber.
     Waiting,
     /// The turn finished while you weren't looking, and you haven't looked at
-    /// the session since. It needs nothing from you, so the panel reads it as a
-    /// brighter "Idle". The actor's done-latch sets it (see `update_latch`), and
+    /// the session since. It needs nothing from you, so the panel reads it as
+    /// "Finished". The actor's done-latch sets it (see `update_latch`), and
     /// it becomes `Idle` once you attend the session or `Busy` when new work
     /// starts. Entering it raises a "finished" toast, unless Settings asks for
     /// toasts only when a session needs you.

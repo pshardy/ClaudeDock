@@ -10,7 +10,7 @@
 // row reads "still working, you can type" rather than "done" — and it never toasts.
 // "waiting" = the session needs you: a question, a plan or a permission prompt.
 // "unseen" = the turn finished while you weren't looking and you haven't looked
-// since. It needs nothing from you, so it reads as a brighter "Idle".
+// since. It needs nothing from you, so it reads as "Finished".
 export type Activity = "busy" | "idle" | "unseen" | "waiting" | "unknown" | "background";
 
 /** The IDE window hosting a session, resolved once at discovery (Phase 1d).
@@ -348,6 +348,9 @@ export interface Session {
   };
 }
 
+/** A state that a session row can name. The backend's `NAMED_STATES`. */
+export type NamedState = Exclude<Activity, "unknown">;
+
 /** App settings — mirrors the Rust `Settings` struct (camelCase on the wire).
  *  The backend owns the canonical copy; every window reads it via `get_settings`
  *  and stays in sync through the `settings-update` event. */
@@ -399,6 +402,8 @@ export interface AppSettings {
   /** Show the model and the context fill on each session row. A context fill
    *  of 90% or more shows even when this is off. */
   showSessionModel: boolean;
+  /** The states whose name a session row shows beside its dot. */
+  namedStates: NamedState[];
   /** The saved default position and size of the panel and the terminal
    *  viewport, or null until one is saved. Written only by the
    *  `save_default_layout` command, never through `set_settings`. */

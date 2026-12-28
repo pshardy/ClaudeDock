@@ -9,12 +9,16 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ConfirmPopover } from "@/components/ConfirmPopover";
+import { STATES } from "@/components/RowParts";
 import { PIN_MODES } from "@/lib/pinModes";
 import { anchorOf, askConfirm } from "@/store/confirm";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { useRemoteSync } from "@/store/remote";
 import { OtherPcs } from "./OtherPcs";
-import type { AppSettings, DefaultLayout, PixelRect } from "@/types";
+import { cn } from "@/lib/utils";
+import type { AppSettings, DefaultLayout, NamedState, PixelRect } from "@/types";
+
+const NAMED_STATES: NamedState[] = ["waiting", "busy", "background", "unseen", "idle"];
 
 const FONT_MIN = 9;
 const FONT_MAX = 28;
@@ -182,6 +186,41 @@ function Segmented<T extends string>({
           {o.label}
         </button>
       ))}
+    </div>
+  );
+}
+
+/** One button for each state, which shows or hides its name on the session
+ *  rows. Each has the state's dot, so they also explain the colors. */
+function StateNames({ shown }: { shown: NamedState[] }) {
+  return (
+    <div role="group" aria-label="Status names" className="flex flex-wrap gap-1">
+      {NAMED_STATES.map((state) => {
+        const { label, dot, text, hint } = STATES[state];
+        const on = shown.includes(state);
+        return (
+          <button
+            key={state}
+            type="button"
+            aria-pressed={on}
+            title={`${hint}\nClick to ${on ? "hide" : "show"} the name`}
+            onClick={() =>
+              void updateSettings({
+                namedStates: on ? shown.filter((s) => s !== state) : [...shown, state],
+              })
+            }
+            className={cn(
+              "flex flex-auto items-center justify-center gap-1.5 whitespace-nowrap rounded-md border px-1 py-1 text-xs outline-none transition-[color,background-color,border-color,opacity] focus-visible:ring-2 focus-visible:ring-ring",
+              on
+                ? cn("border-foreground/40 bg-accent font-medium", text)
+                : "border-border text-muted-foreground opacity-60 hover:opacity-100",
+            )}
+          >
+            <span className={cn("h-2 w-2 rounded-full", dot)} />
+            {label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -430,6 +469,12 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ showSessionModel: v })}
             />
           </Row>
+          <StackedRow
+            title="Status names"
+            description="The names to show on sessions. The colored dot always shows."
+          >
+            <StateNames shown={s.namedStates} />
+          </StackedRow>
           <StackedRow title="Order" hint={SESSION_ORDER_HINTS[s.sessionOrder]}>
             <Segmented
               label="Session order"

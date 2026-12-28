@@ -24,8 +24,9 @@
 //     when the "Show model and context" setting is on, except that a context
 //     fill of 90% or more always shows. The meta line is left out when nothing
 //     remains on it.
-// The state is the dot at the left. Only "Needs you" is also written out, and
-// such a row has an amber background. The name of an idle session is dimmer than
+// The state is the dot at the left. The "Status names" setting decides which
+// states are also written out, by default only "Needs you". A row that needs you
+// has an amber background. The name of an idle session is dimmer than
 // the others. The icon of the program that the session runs in follows the
 // name, except for a dock terminal, where most sessions run.
 // "Recently ended" tombstones render dimmed with "ended Xm" in place of the
@@ -238,6 +239,10 @@ export function SessionRow({
     : away
       ? { color: "bg-slate-700", pulse: false, hint: `${remote.mark.name} isn't reachable` }
       : { color: state.dot, pulse: state.pulse, hint: state.hint };
+  // As a boolean, so the row re-renders only when it changes.
+  const named = useSettings((s) =>
+    (s.settings?.namedStates ?? ["waiting"]).some((x) => x === session.activity),
+  );
   const needsYou = !ended && !away && session.activity === "waiting";
 
   const tooltip = [
@@ -423,7 +428,7 @@ export function SessionRow({
           movable: reorder != null,
           dragging: reorder?.dragging ?? false,
         }),
-        needsYou && !selected && "bg-amber-400/10",
+        needsYou && "bg-amber-400/10",
       )}
     >
       {remote && <PcEdge color={remote.mark.color} />}
@@ -491,7 +496,7 @@ export function SessionRow({
                   <BellOff className="h-3 w-3" aria-label="Notifications muted" />
                 </span>
               )}
-              {needsYou && <span className="font-medium text-amber-300">{state.label}</span>}
+              {named && !ended && !away && <span className={cn("font-medium", state.text)}>{state.label}</span>}
               {ended ? (
                 <span className="tabular-nums">ended {relativeTime(session.ended_at ?? now, now)}</span>
               ) : away ? (

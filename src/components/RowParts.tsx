@@ -8,34 +8,38 @@ import type { Activity } from "@/types";
 
 interface State {
   label: string;
+  /** The color of the label. */
+  text: string;
   dot: string;
   /** Animates the dot of a state that is changing or needs attention. */
   pulse: boolean;
-  /** Tooltip of the dot. The rows show no word for most states. */
+  /** Tooltip of the dot. By default, a row names only "Needs you". */
   hint: string;
 }
 
 /** How each `Activity` is shown. */
 export const STATES: Record<Activity, State> = {
   // A question, a permission prompt or a plan to approve.
-  waiting: { label: "Needs you", dot: "bg-amber-400", pulse: true, hint: "Needs you" },
-  busy: { label: "Working", dot: "bg-emerald-400", pulse: true, hint: "Working" },
+  waiting: { label: "Needs you", text: "text-amber-300", dot: "bg-amber-400", pulse: true, hint: "Needs you" },
+  busy: { label: "Working", text: "text-emerald-300", dot: "bg-emerald-400", pulse: true, hint: "Working" },
   background: {
     label: "Background",
+    text: "text-sky-300",
     dot: "bg-sky-400",
     pulse: true,
     hint: "Running a background task. You can already type.",
   },
-  // Idle, drawn brighter until you look at the session. It needs nothing from
-  // you, so it doesn't pulse.
+  // Idle, but you have not looked at the session since it finished. It needs
+  // nothing from you, so it doesn't pulse.
   unseen: {
-    label: "Idle",
+    label: "Finished",
+    text: "text-foreground",
     dot: "bg-foreground",
     pulse: false,
     hint: "Finished while you were away. It dims once you look at the session.",
   },
-  idle: { label: "Idle", dot: "bg-slate-500", pulse: false, hint: "Idle" },
-  unknown: { label: "Unknown", dot: "bg-slate-700", pulse: false, hint: "State unknown" },
+  idle: { label: "Idle", text: "text-muted-foreground", dot: "bg-slate-500", pulse: false, hint: "Idle" },
+  unknown: { label: "Unknown", text: "text-muted-foreground", dot: "bg-slate-700", pulse: false, hint: "State unknown" },
 };
 
 /** The dot at the left of a row, level with the row's first line. `hint` is its
