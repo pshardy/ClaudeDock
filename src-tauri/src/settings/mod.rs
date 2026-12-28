@@ -48,6 +48,9 @@ pub struct Settings {
     pub terminal_spacing: String,
     /// The terminal's colors and cursor. See `TERMINAL_COLORS_*` below.
     pub terminal_colors: String,
+    /// Keep the lines of a terminal to 120 characters, and center them in a
+    /// wider window. Default off.
+    pub terminal_limit_width: bool,
     /// Auto-run `claude` in newly created dock terminals.
     pub auto_run_claude: bool,
     /// Which sessions may hand their plan to the plan window, as a default that
@@ -162,6 +165,7 @@ impl Default for Settings {
             terminal_font: TERMINAL_FONT_GEIST.to_string(),
             terminal_spacing: TERMINAL_SPACING_NORMAL.to_string(),
             terminal_colors: TERMINAL_COLORS_CLEAR.to_string(),
+            terminal_limit_width: false,
             auto_run_claude: true,
             plan_review_scope: PLAN_REVIEW_DOCK.to_string(),
             autostart: false,
@@ -223,6 +227,7 @@ pub struct SettingsPatch {
     pub terminal_font: Option<String>,
     pub terminal_spacing: Option<String>,
     pub terminal_colors: Option<String>,
+    pub terminal_limit_width: Option<bool>,
     pub auto_run_claude: Option<bool>,
     pub plan_review_scope: Option<String>,
     pub autostart: Option<bool>,
@@ -342,6 +347,9 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     }
     if let Some(v) = patch.terminal_colors {
         next.terminal_colors = v;
+    }
+    if let Some(v) = patch.terminal_limit_width {
+        next.terminal_limit_width = v;
     }
     next.check_terminal_look();
     if let Some(v) = patch.auto_run_claude {
@@ -489,6 +497,7 @@ mod tests {
         assert_eq!(json["terminalFont"], "geist-mono");
         assert_eq!(json["terminalSpacing"], "normal");
         assert_eq!(json["terminalColors"], "clear");
+        assert_eq!(json["terminalLimitWidth"], false);
     }
 
     #[test]

@@ -584,6 +584,16 @@ export default function SettingsApp() {
               onChange={(v) => void updateSettings({ terminalColors: v })}
             />
           </StackedRow>
+          <Row
+            title="Limit line length"
+            description="Centers the text at 120 characters. Tables and diffs get less room."
+          >
+            <Toggle
+              label="Limit line length"
+              checked={s.terminalLimitWidth}
+              onChange={(v) => void updateSettings({ terminalLimitWidth: v })}
+            />
+          </Row>
           <StackedRow
             title="Media strip"
             description="Images from this terminal's Claude session, under the terminal."

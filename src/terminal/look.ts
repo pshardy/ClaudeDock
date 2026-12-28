@@ -21,7 +21,12 @@ export interface TerminalLook {
   >;
   /** Classes with the space between the window's edge and the text. */
   padding: string;
+  /** The most columns that a terminal gets, or null for as many as fit. */
+  maxCols: number | null;
 }
+
+/** The columns of a terminal while the setting "Limit line length" is on. */
+const LIMITED_COLS = 120;
 
 /** `lineHeight` multiplies the height that the font itself asks for. Cascadia
  *  Mono asks for less than the other two, so it needs a larger factor to get
@@ -152,6 +157,7 @@ export function useTerminalLook(): TerminalLook | null {
 
   const spacing = settings?.terminalSpacing ?? "normal";
   const colors = settings?.terminalColors ?? "clear";
+  const limitWidth = settings?.terminalLimitWidth ?? false;
   return useMemo(() => {
     if (!font) return null;
     const { family, lineHeight } = FONTS[font];
@@ -162,6 +168,7 @@ export function useTerminalLook(): TerminalLook | null {
         ...COLORS[colors],
       },
       padding: PADDING[spacing],
+      maxCols: limitWidth ? LIMITED_COLS : null,
     };
-  }, [font, spacing, colors]);
+  }, [font, spacing, colors, limitWidth]);
 }

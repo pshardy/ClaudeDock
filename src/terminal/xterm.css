@@ -1,0 +1,28 @@
+/* The dock's changes to xterm's own styles. */
+
+/* A thin, rounded scrollbar. The transparent border keeps the slider as wide as
+   xterm made it, so it stays easy to grab. !important is needed because xterm
+   adds its colors in a style element with the same selector. */
+.xterm .xterm-scrollable-element > .scrollbar > .slider {
+  box-sizing: border-box;
+  border: 4px solid transparent;
+  border-radius: 7px;
+  background-clip: padding-box !important;
+}
+
+.xterm .xterm-scrollable-element > .scrollbar > .slider:hover,
+.xterm .xterm-scrollable-element > .scrollbar > .slider.active {
+  border-width: 3px;
+}
+
+/* "Limit line length" in the settings, in a window with room for more columns.
+   Only the text moves to the middle: the scrollbar stays at the window's edge,
+   and the mouse wheel works everywhere. */
+.terminal-centered .xterm-scrollable-element {
+  /* The width of the scrollbar, so it never covers the last column. */
+  padding-right: 14px;
+}
+
+.terminal-centered .xterm-screen {
+  margin-inline: auto;
+}

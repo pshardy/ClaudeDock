@@ -359,6 +359,9 @@ export interface AppSettings {
   /** The terminal's colors and cursor. "console" looks like a Windows
    *  Terminal with its default colors. */
   terminalColors: "clear" | "console";
+  /** Keep the lines of a terminal to 120 characters, and center them in a
+   *  wider window. */
+  terminalLimitWidth: boolean;
   /** Auto-run `claude` in newly created dock terminals. */
   autoRunClaude: boolean;
   /** Which sessions may hand their plan to the plan window, by default.

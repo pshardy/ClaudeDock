@@ -10,6 +10,7 @@ import ReactDOM from "react-dom/client";
 import TerminalApp from "./TerminalApp";
 import "../index.css";
 import "@xterm/xterm/css/xterm.css";
+import "./xterm.css";
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <TerminalApp />,

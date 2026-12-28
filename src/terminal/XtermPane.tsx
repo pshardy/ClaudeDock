@@ -55,6 +55,14 @@ const MESSAGE_FLASH_MS = 1200;
 
 const RESIZE_DEBOUNCE_MS = 50;
 
+/** How long a notch of the mouse wheel takes to scroll. xterm still scrolls by
+ *  whole rows, but it passes through the rows between instead of jumping. */
+const SMOOTH_SCROLL_MS = 100;
+
+/** The wheel jumps, without the smooth scroll, for this long after the output
+ *  added a row. See `smoothWheel`. */
+const OUTPUT_QUIET_MS = 500;
+
 /** The terminal a pane shows, from this PC or another one. */
 export interface PaneTerminal {
   /** Unique among all panes. */
@@ -155,6 +163,39 @@ interface Handles {
   sizeToPane: () => void;
 }
 
+/** Makes the mouse wheel scroll smoothly while no new rows arrive.
+ *
+ *  xterm's `smoothScrollDuration` applies to every kind of scrolling, so it is
+ *  set only while xterm handles a wheel event. The message buttons, the
+ *  keyboard and a selection that is dragged past the edge read the scroll
+ *  position right after they change it, and need it to change at once.
+ *
+ *  A new row can cancel a smooth scroll, or arrive below the row where it ends
+ *  and leave the terminal just above the bottom. A full scrollback moves with
+ *  every new row and its length no longer shows that, so there the wheel always
+ *  jumps. */
+function smoothWheel(term: Terminal, host: HTMLElement) {
+  let rows = term.buffer.active.baseY;
+  let lastNewRow = 0;
+  term.onWriteParsed(() => {
+    const now = term.buffer.active.baseY;
+    if (now !== rows) lastNewRow = performance.now();
+    rows = now;
+  });
+  host.addEventListener(
+    "wheel",
+    () => {
+      if (rows >= SCROLLBACK_ROWS || performance.now() - lastNewRow < OUTPUT_QUIET_MS) return;
+      term.options.smoothScrollDuration = SMOOTH_SCROLL_MS;
+      // A scroll that has started keeps its duration.
+      window.setTimeout(() => {
+        term.options.smoothScrollDuration = 0;
+      }, 0);
+    },
+    { capture: true, passive: true },
+  );
+}
+
 /** Highlights `rows` for MESSAGE_FLASH_MS. Returns a function that removes the
  *  highlight early, which is safe to call more than once.
  *
@@ -224,6 +265,8 @@ export function XtermPane({
   const imposed = info.imposed_size;
   const imposedRef = useRef(imposed);
   imposedRef.current = imposed;
+  const maxColsRef = useRef(look.maxCols);
+  maxColsRef.current = look.maxCols;
   /** The message that stepMessage last went to, and its highlight. */
   const stepRef = useRef<{ marker: IMarker; removeFlash: () => void } | null>(null);
   const clearStep = () => {
@@ -308,6 +351,7 @@ export function XtermPane({
             ),
       );
       term.open(host);
+      smoothWheel(term, host);
       try {
         term.loadAddon(new WebglAddon());
       } catch {
@@ -411,14 +455,24 @@ export function XtermPane({
         }
         let own: Grid | undefined;
         try {
+          const fitting = fit.proposeDimensions();
+          const maxCols = maxColsRef.current;
+          const limited =
+            fitting && maxCols && fitting.cols > maxCols ? { ...fitting, cols: maxCols } : null;
+          // Not a React class, because only the fit knows whether the limit
+          // applies. In a narrower window, the text stays where it is.
+          term.element?.classList.toggle("terminal-centered", limited !== null);
           if (imposed) {
-            own = fit.proposeDimensions();
+            own = limited ?? fitting;
             term.resize(imposed[1], imposed[0]);
             // If the grid is higher than the pane, show its bottom, because
             // Claude's input is there. The row heights are known after a frame.
             requestAnimationFrame(() => {
               el.scrollTop = el.scrollHeight;
             });
+          } else if (limited) {
+            own = limited;
+            term.resize(own.cols, own.rows);
           } else {
             fit.fit();
             own = { rows: term.rows, cols: term.cols };
@@ -438,7 +492,12 @@ export function XtermPane({
     // Changes of the size and the look arrive as props. A hidden pane picks
     // them up on its next show, because this effect only runs while selected.
     // xterm ignores an option that already has the same value.
-    Object.assign(handles.term.options, look.options, { fontSize });
+    Object.assign(handles.term.options, look.options, {
+      fontSize,
+      // xterm measures an Alt+click from the edge of the pane instead of the
+      // text, so it would move the cursor to the wrong column of centered text.
+      altClickMovesCursor: !look.maxCols,
+    });
     const scheduleFit = () => {
       window.clearTimeout(debounceRef.current);
       debounceRef.current = window.setTimeout(
