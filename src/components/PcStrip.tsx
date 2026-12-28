@@ -1,7 +1,10 @@
 // The PC line, below the plan usage: one label for each PC, this one first, and
 // the [+] button. The labels wrap onto more lines when they don't fit. A label
-// has the PC's name, how many sessions run on it, its running jobs, and what
-// needs attention there. A click on the name shows only the sessions on that PC.
+// has the PC's name, how many sessions run on it, and what needs attention
+// there. Where a tool reports jobs, it also has an icon with the number of
+// running ones. The icon stays when no job runs and then shows 0, so a job that
+// starts or ends moves nothing. A click on the name shows only the sessions on
+// that PC.
 // The arrow in the label opens that PC's details below the line: its jobs and
 // how busy it is. Those of one PC show at a time, so they don't repeat its name:
 // the open label is filled like the box with the details. With no other PC set up
@@ -9,7 +12,7 @@
 
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Cog } from "lucide-react";
 import { NewTerminal } from "./NewTerminal";
 import { PcDetails } from "./PcDetails";
 import { cn } from "@/lib/utils";
@@ -29,6 +32,8 @@ interface Entry {
   pc?: RemotePcView;
   color?: string;
   jobs: Job[];
+  /** A tool reports jobs there, maybe none right now. */
+  hasJobTool: boolean;
   live: number;
 }
 
@@ -37,6 +42,7 @@ export function PcStrip() {
   const thisPc = useRemote((s) => s.thisPc);
   const local = useSessions((s) => s.sessions);
   const jobs = useRemote((s) => s.jobs);
+  const hasJobTool = useRemote((s) => s.hasJobTool);
   const open = useRemote((s) => s.open);
   const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
   /** What a drag that is running will do. */
@@ -55,13 +61,14 @@ export function PcStrip() {
   const live = (list: { host: string; ended_at: number | null }[]) =>
     list.filter((s) => s.ended_at == null && !(hideSdk && s.host === "SDK")).length;
   const entries: Entry[] = [
-    { id: THIS_PC, name: thisPc, jobs, live: live(local) },
+    { id: THIS_PC, name: thisPc, jobs, hasJobTool, live: live(local) },
     ...pcs.map((pc) => ({
       id: pc.id,
       name: pc.name,
       pc,
       color: markOf(pc).color,
       jobs: pc.jobs,
+      hasJobTool: pc.has_job_tool,
       live: live(pc.sessions),
     })),
   ];
@@ -96,7 +103,7 @@ export function PcStrip() {
 }
 
 function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
-  const { id, name, pc, color, jobs, live } = entry;
+  const { id, name, pc, color, jobs, hasJobTool, live } = entry;
   const filtering = useRemote((s) => s.filter === id);
   /** The list shows only the sessions of another PC than this one. */
   const filteredOut = useRemote((s) => s.filter !== null && s.filter !== id);
@@ -106,7 +113,7 @@ function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
   const toggleOpen = () => setOpen(open ? null : id);
   const unfinished = jobs.filter(isUnfinished);
   const running = jobs.filter((j) => j.state === "running").length;
-  const inLine = unfinished.length - running;
+  const waiting = unfinished.length - running;
   const failed = jobs.filter(isFailed);
   const away = pc != null && pc.status !== "connected";
   const lost = pc?.status === "unreachable";
@@ -118,6 +125,7 @@ function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
     away
       ? `${lost ? "Not reachable" : "Connecting"}${pc.last_contact != null ? `, last contact ${relativeTime(pc.last_contact, Date.now())}` : ""}`
       : `${live} session${live === 1 ? "" : "s"}`,
+    !away && hasJobTool && `${running} job${running === 1 ? "" : "s"} running, ${waiting} waiting`,
     !away && unfinished.length > 0 && jobsTooltip(unfinished, Date.now()),
     alone
       ? details
@@ -167,14 +175,20 @@ function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
             ? "not reachable"
             : away
               ? "connecting…"
-              : [
-                  live,
-                  running > 0 && `${running} job${running === 1 ? "" : "s"}`,
-                  inLine > 0 && `${inLine} in line`,
-                ]
-                  .filter((x) => x !== false)
-                  .join(" · ")}
+              : live}
         </span>
+        {hasJobTool && !away && (
+          <span
+            className={cn(
+              "flex shrink-0 items-center gap-0.5 tabular-nums",
+              running > 0 ? "text-foreground" : "text-muted-foreground opacity-50",
+            )}
+          >
+            <Cog aria-hidden className="h-3 w-3" />
+            {running}
+            <span className="sr-only">{running === 1 ? "job running" : "jobs running"}</span>
+          </span>
+        )}
       </button>
       {failed.length > 0 && (
         <button

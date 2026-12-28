@@ -214,6 +214,16 @@ export interface RemotePcView {
   sessions_known: boolean;
   /** Its jobs, without the failures that the user cleared here. */
   jobs: Job[];
+  /** Whether a tool there has a job file, also while it has no jobs. For an
+   *  older dock, whether it has sent a job since this dock started. */
+  has_job_tool: boolean;
+}
+
+/** The jobs of this PC. Mirrors `jobs::Own`. */
+export interface OwnJobs {
+  /** Without the failures that the user cleared. */
+  jobs: Job[];
+  has_tool: boolean;
 }
 
 /** A job that a tool runs on a PC. Mirrors `jobs::Job`. Times are epoch ms. */

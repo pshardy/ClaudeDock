@@ -239,7 +239,9 @@ pub fn jobs_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(server) = app.try_state::<RemoteServer>() {
         // Held over the whole loop, for the same reason as in `terminals_changed`.
         for peer in server.peers().iter() {
-            peer.queue.jobs(&Report::Jobs { now: chrono::Utc::now().timestamp_millis(), jobs: crate::jobs::own(app) });
+            let own = crate::jobs::own(app);
+            let now = chrono::Utc::now().timestamp_millis();
+            peer.queue.jobs(&Report::Jobs { now, jobs: own.jobs, has_tool: Some(own.has_tool) });
         }
     }
 }

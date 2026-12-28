@@ -9,7 +9,7 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { seedWithRetry } from "@/lib/seed";
-import type { Job, RemotePcView } from "@/types";
+import type { Job, OwnJobs, RemotePcView } from "@/types";
 import { invoke } from "@tauri-apps/api/core";
 
 /** Stands for this PC in `filter`. It is no valid id of another PC. */
@@ -19,6 +19,8 @@ interface RemoteState {
   pcs: RemotePcView[];
   /** This PC's jobs. */
   jobs: Job[];
+  /** Whether a tool has a job file on this PC, also while it has no jobs. */
+  hasJobTool: boolean;
   /** The PC whose details are open, or null. They close when the panel reloads,
    *  because open details keep that PC measuring. */
   open: string | null;
@@ -37,6 +39,7 @@ interface RemoteState {
 export const useRemote = create<RemoteState>((set) => ({
   pcs: [],
   jobs: [],
+  hasJobTool: false,
   open: null,
   ready: false,
   thisPc: "This PC",
@@ -76,6 +79,8 @@ export function useOpenAskedPc() {
 export function useRemoteSync() {
   useEffect(() => {
     const { setPcs } = useRemote.getState();
+    const setOwn = (own: OwnJobs) =>
+      useRemote.setState({ jobs: own.jobs, hasJobTool: own.has_tool });
     const pending = listen<RemotePcView[]>("remote-update", (e) => setPcs(e.payload));
     const stopSeed = seedWithRetry<RemotePcView[]>("remote_list", (pcs) => {
       if (!useRemote.getState().ready) setPcs(pcs);
@@ -83,8 +88,8 @@ export function useRemoteSync() {
     const stopName = seedWithRetry<string>("remote_this_pc", (thisPc) =>
       useRemote.setState({ thisPc }),
     );
-    const pendingJobs = listen<Job[]>("jobs-update", (e) => useRemote.setState({ jobs: e.payload }));
-    const stopJobs = seedWithRetry<Job[]>("job_list", (jobs) => useRemote.setState({ jobs }));
+    const pendingJobs = listen<OwnJobs>("jobs-update", (e) => setOwn(e.payload));
+    const stopJobs = seedWithRetry<OwnJobs>("job_list", setOwn);
     return () => {
       stopSeed();
       stopName();

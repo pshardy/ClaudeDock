@@ -10,6 +10,8 @@ This page is the complete description of the file. The dock only reads it. It ne
 
 Write the whole file under another name that doesn't end in `.json`, and then rename it over the old one, so that the dock never reads half a file. The dock looks at the folder every 2.5 seconds. Write the file whenever a job changes. It doesn't have to be written while nothing changes. A file that can't be used for about 10 seconds counts as empty.
 
+While the file exists, the panel shows the number of running jobs on that PC's button, also when it is 0. Keep the file, with an empty `jobs` list, while there is nothing to do. Otherwise the button changes its width each time your queue starts or ends. Delete the file when the tool is removed.
+
 If your tool runs as administrator, don't let it write here with those rights. Every program of the user can change this folder, for example into a link to a protected folder, where the tool would then create its file. Write the file from a process with the user's normal rights, or check that neither `ClaudeDock` nor `jobs` is a link (a reparse point) before you write.
 
 ## What is in it

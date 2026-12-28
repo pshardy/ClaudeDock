@@ -68,10 +68,19 @@ impl Job {
     }
 }
 
+/// The jobs of this PC.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Own {
+    pub jobs: Vec<Job>,
+    /// Whether a tool has a job file here, also while it has no jobs. The panel
+    /// then always keeps room for the number of jobs.
+    pub has_tool: bool,
+}
+
 /// Managed state.
 pub struct Jobs {
-    /// This PC's own jobs, as the files have them.
-    own: Mutex<Vec<Job>>,
+    /// As the files have them, with the failures that the user cleared.
+    own: Mutex<Own>,
     memory: Mutex<Memory>,
 }
 
@@ -104,7 +113,8 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
         loop {
             let now = chrono::Utc::now().timestamp_millis();
             if let Some(dir) = folder() {
-                set_own(&app, reader.read(&dir, now));
+                let jobs = reader.read(&dir, now);
+                set_own(&app, Own { jobs, has_tool: reader.has_files() });
             }
             notify(&app, &mut alerts, now);
             save(&app, now);
@@ -128,7 +138,7 @@ fn save<R: Runtime>(app: &AppHandle<R>, now: i64) {
     }
 }
 
-fn set_own<R: Runtime>(app: &AppHandle<R>, found: Vec<Job>) {
+fn set_own<R: Runtime>(app: &AppHandle<R>, found: Own) {
     let jobs = app.state::<Jobs>();
     {
         let mut own = lock(&jobs.own);
@@ -137,7 +147,7 @@ fn set_own<R: Runtime>(app: &AppHandle<R>, found: Vec<Job>) {
         }
         *own = found;
         let mut memory = lock(&jobs.memory);
-        own.iter().filter(|j| !j.is_failed()).for_each(|j| memory.forget("", &j.id));
+        own.jobs.iter().filter(|j| !j.is_failed()).for_each(|j| memory.forget("", &j.id));
     }
     let _ = app.emit("jobs-update", own_shown(app));
     crate::remote::server::jobs_changed(app);
@@ -145,15 +155,15 @@ fn set_own<R: Runtime>(app: &AppHandle<R>, found: Vec<Job>) {
 
 /// This PC's jobs, for a dock on another PC. That dock has its own memory of
 /// what its user cleared.
-pub fn own<R: Runtime>(app: &AppHandle<R>) -> Vec<Job> {
+pub fn own<R: Runtime>(app: &AppHandle<R>) -> Own {
     app.try_state::<Jobs>().map(|j| lock(&j.own).clone()).unwrap_or_default()
 }
 
 /// This PC's jobs without the failures that the user cleared.
-fn own_shown<R: Runtime>(app: &AppHandle<R>) -> Vec<Job> {
-    let mut jobs = own(app);
-    hide_cleared(app, "", &mut jobs);
-    jobs
+fn own_shown<R: Runtime>(app: &AppHandle<R>) -> Own {
+    let mut own = own(app);
+    hide_cleared(app, "", &mut own.jobs);
+    own
 }
 
 /// Drops the failures of `pc` that the user cleared here.
@@ -212,7 +222,7 @@ pub fn pc_to_open() -> Option<String> {
 
 /// This PC's jobs, as `jobs-update` sends them.
 #[tauri::command]
-pub fn job_list(app: AppHandle) -> Vec<Job> {
+pub fn job_list(app: AppHandle) -> Own {
     own_shown(&app)
 }
 
@@ -221,7 +231,7 @@ pub fn job_list(app: AppHandle) -> Vec<Job> {
 #[tauri::command(async)]
 pub fn job_clear(app: AppHandle, pc: String, ids: Vec<String>) {
     let now = chrono::Utc::now().timestamp_millis();
-    let jobs = if pc.is_empty() { own(&app) } else { app.state::<RemoteManager>().jobs(&pc) };
+    let jobs = if pc.is_empty() { own(&app).jobs } else { app.state::<RemoteManager>().jobs(&pc) };
     {
         let state = app.state::<Jobs>();
         let mut memory = lock(&state.memory);

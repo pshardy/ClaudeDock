@@ -91,6 +91,12 @@ impl Reader {
         jobs.truncate(MAX_JOBS);
         jobs
     }
+
+    /// Whether the last `read` found a file of a tool, also one without jobs or
+    /// one that couldn't be used for a while.
+    pub fn has_files(&self) -> bool {
+        !self.known.is_empty()
+    }
 }
 
 fn parse(file: &str, bytes: &[u8]) -> Option<Contents> {
@@ -270,8 +276,10 @@ mod tests {
             r.read(&dir, 0);
         }
         assert_eq!(r.read(&dir, 0).len(), 0);
+        assert!(r.has_files());
         std::fs::remove_file(&path).unwrap();
         assert_eq!(r.read(&dir, 0).len(), 0);
+        assert!(!r.has_files());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -101,7 +101,7 @@ From then on, `ssh desk` only starts the connection program and doesn't give you
 
 Your PCs are listed below the plan usage:
 
-- Click a PC's name to show only the sessions that run on it or have a job there. Click it again to show everything.
+- Click a PC's name to show only the sessions that run on it or have a job there. Click it again to show everything. The number after the name is how many sessions run there. On a PC with a [job queue](#jobs), the number beside the gear is how many jobs are running.
 - Click the arrow beside the name to see that PC's jobs and how busy it is, with a bar for each graphics card. The dock measures this only while you have it open and are using this PC.
 - Click the + button and choose a PC to open a terminal there, in a folder where you've used Claude Code before.
 

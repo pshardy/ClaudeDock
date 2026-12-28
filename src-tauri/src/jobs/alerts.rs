@@ -145,6 +145,7 @@ mod tests {
 
     fn pc(status: Status, jobs: &[(&str, &str)]) -> PcView {
         PcView {
+            has_job_tool: true,
             id: "desk".into(),
             name: "Desk".into(),
             color: None,

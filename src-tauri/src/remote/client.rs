@@ -93,6 +93,10 @@ pub struct PcView {
     pub sessions_known: bool,
     /// Without the failures that the user cleared here.
     pub jobs: Vec<Job>,
+    /// Whether a tool there has a job file, also while it has no jobs. For an
+    /// older dock, which doesn't say, whether it has sent a job since this dock
+    /// started.
+    pub has_job_tool: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -145,6 +149,7 @@ struct State {
     sessions: Vec<RemoteSession>,
     sessions_known: bool,
     jobs: Vec<Job>,
+    has_job_tool: bool,
     /// The images of each terminal that is open here.
     media: HashMap<String, TermMedia>,
     viewers: HashMap<String, View>,
@@ -507,6 +512,7 @@ impl Link {
                 sessions: Vec::new(),
                 sessions_known: false,
                 jobs: Vec::new(),
+                has_job_tool: false,
                 media: HashMap::new(),
                 viewers: HashMap::new(),
                 out: None,
@@ -588,6 +594,7 @@ impl Link {
             color: lock(&self.label).1.clone(),
             sessions_known: st.sessions_known,
             jobs: st.jobs.clone(),
+            has_job_tool: st.has_job_tool,
             status: st.status,
             error: st.error.clone(),
             last_contact: st.last_contact,
@@ -802,7 +809,7 @@ impl Link {
                     Ok(Report::Media { terminal, session_id, items, reset }) => {
                         self.add_media(app, &terminal, &session_id, items, reset);
                     }
-                    Ok(Report::Jobs { now, mut jobs }) => {
+                    Ok(Report::Jobs { now, mut jobs, has_tool }) => {
                         let offset = chrono::Utc::now().timestamp_millis() - now;
                         jobs.truncate(proto::MAX_JOBS);
                         jobs.retain_mut(|j| j.accept());
@@ -811,6 +818,7 @@ impl Link {
                             // Both under the lock, so that a job that the user
                             // clears right now can't come back.
                             let mut st = lock(&self.state);
+                            st.has_job_tool = has_tool.unwrap_or(st.has_job_tool || !jobs.is_empty());
                             crate::jobs::hide_cleared(app, &self.id, &mut jobs);
                             st.jobs = jobs;
                         }

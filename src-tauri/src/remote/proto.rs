@@ -262,8 +262,14 @@ pub enum Report {
     /// PC's clock (epoch ms), because the clocks of two PCs can differ.
     Sessions { now: i64, sessions: Vec<RemoteSession> },
     /// This PC's jobs, sent at the start and after each change. `now` is the
-    /// same as in `Sessions`.
-    Jobs { now: i64, jobs: Vec<Job> },
+    /// same as in `Sessions`. `has_tool` is `jobs::Own::has_tool`, or `None` from
+    /// an older dock.
+    Jobs {
+        now: i64,
+        jobs: Vec<Job>,
+        #[serde(default)]
+        has_tool: Option<bool>,
+    },
     /// New images and videos of the session in a terminal that the viewer has
     /// open. With `reset`, they replace the ones before, because the terminal has
     /// just been attached, or has another session now. The paths are empty, and
@@ -546,6 +552,16 @@ mod tests {
             assert_eq!(found_at(&all), Some(noise.len() + end), "{noise:?}");
         }
         assert_eq!(found_at(b"nothing here\n"), None);
+    }
+
+    #[test]
+    fn an_older_dock_does_not_say_whether_it_has_a_job_file() {
+        let has_tool = |json: &str| match serde_json::from_str(json).unwrap() {
+            Report::Jobs { has_tool, .. } => has_tool,
+            _ => panic!("not a list of jobs"),
+        };
+        assert_eq!(has_tool(r#"{"op":"jobs","now":1,"jobs":[]}"#), None);
+        assert_eq!(has_tool(r#"{"op":"jobs","now":1,"jobs":[],"has_tool":false}"#), Some(false));
     }
 
     #[test]
