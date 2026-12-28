@@ -352,6 +352,13 @@ export interface AppSettings {
   pinMode: "always" | "smart" | "off";
   /** Embedded-terminal font size (px). */
   terminalFontSize: number;
+  /** Embedded-terminal font. "cascadia" is Cascadia Mono from Windows. */
+  terminalFont: "geist-mono" | "jetbrains-mono" | "cascadia";
+  /** The space between the rows of a terminal and around its text. */
+  terminalSpacing: "compact" | "normal" | "relaxed";
+  /** The terminal's colors and cursor. "console" looks like a Windows
+   *  Terminal with its default colors. */
+  terminalColors: "clear" | "console";
   /** Auto-run `claude` in newly created dock terminals. */
   autoRunClaude: boolean;
   /** Which sessions may hand their plan to the plan window, by default.

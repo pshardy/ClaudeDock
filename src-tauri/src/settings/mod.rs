@@ -41,6 +41,13 @@ pub struct Settings {
     pub pin_mode: String,
     /// Embedded-terminal font size (px), shared by all panes.
     pub terminal_font_size: u32,
+    /// Embedded-terminal font. See `TERMINAL_FONT_*` below.
+    pub terminal_font: String,
+    /// The space between the rows of a terminal and around its text. See
+    /// `TERMINAL_SPACING_*` below.
+    pub terminal_spacing: String,
+    /// The terminal's colors and cursor. See `TERMINAL_COLORS_*` below.
+    pub terminal_colors: String,
     /// Auto-run `claude` in newly created dock terminals.
     pub auto_run_claude: bool,
     /// Which sessions may hand their plan to the plan window, as a default that
@@ -103,6 +110,22 @@ pub const SESSION_ORDER_AUTO: &str = "auto";
 /// group goes at the end, and nothing moves on its own.
 pub const SESSION_ORDER_MANUAL: &str = "manual";
 
+/// Geist Mono, which matches the panel's font. The default.
+pub const TERMINAL_FONT_GEIST: &str = "geist-mono";
+pub const TERMINAL_FONT_JETBRAINS: &str = "jetbrains-mono";
+/// Cascadia Mono, which ships with Windows 11. The dock doesn't bundle it.
+pub const TERMINAL_FONT_CASCADIA: &str = "cascadia";
+
+pub const TERMINAL_SPACING_COMPACT: &str = "compact";
+/// The default.
+pub const TERMINAL_SPACING_NORMAL: &str = "normal";
+pub const TERMINAL_SPACING_RELAXED: &str = "relaxed";
+
+/// Colors that are all easy to read on the dark background. The default.
+pub const TERMINAL_COLORS_CLEAR: &str = "clear";
+/// The default colors of Windows Terminal, with a block cursor.
+pub const TERMINAL_COLORS_CONSOLE: &str = "console";
+
 /// The strip shows thumbnails. The default.
 pub const MEDIA_STRIP_EXPANDED: &str = "expanded";
 /// The strip is a thin bar with the image count, so the grid gets its rows back.
@@ -136,6 +159,9 @@ impl Default for Settings {
             silence_while_streaming: true,
             pin_mode: "smart".to_string(),
             terminal_font_size: 14,
+            terminal_font: TERMINAL_FONT_GEIST.to_string(),
+            terminal_spacing: TERMINAL_SPACING_NORMAL.to_string(),
+            terminal_colors: TERMINAL_COLORS_CLEAR.to_string(),
             auto_run_claude: true,
             plan_review_scope: PLAN_REVIEW_DOCK.to_string(),
             autostart: false,
@@ -148,6 +174,35 @@ impl Default for Settings {
             start_hidden: false,
             remote_pcs: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Replaces an unknown font, spacing or colors with the default, because
+    /// the terminal window would not know how to draw it. The value can come
+    /// from a window, or from a settings file that was edited by hand or
+    /// written by a newer dock.
+    fn check_terminal_look(&mut self) {
+        let fix = |value: &mut String, known: &[&str], default: &str| {
+            if !known.contains(&value.as_str()) {
+                *value = default.to_string();
+            }
+        };
+        fix(
+            &mut self.terminal_font,
+            &[TERMINAL_FONT_GEIST, TERMINAL_FONT_JETBRAINS, TERMINAL_FONT_CASCADIA],
+            TERMINAL_FONT_GEIST,
+        );
+        fix(
+            &mut self.terminal_spacing,
+            &[TERMINAL_SPACING_COMPACT, TERMINAL_SPACING_NORMAL, TERMINAL_SPACING_RELAXED],
+            TERMINAL_SPACING_NORMAL,
+        );
+        fix(
+            &mut self.terminal_colors,
+            &[TERMINAL_COLORS_CLEAR, TERMINAL_COLORS_CONSOLE],
+            TERMINAL_COLORS_CLEAR,
+        );
     }
 }
 
@@ -165,6 +220,9 @@ pub struct SettingsPatch {
     pub silence_while_streaming: Option<bool>,
     pub pin_mode: Option<String>,
     pub terminal_font_size: Option<u32>,
+    pub terminal_font: Option<String>,
+    pub terminal_spacing: Option<String>,
+    pub terminal_colors: Option<String>,
     pub auto_run_claude: Option<bool>,
     pub plan_review_scope: Option<String>,
     pub autostart: Option<bool>,
@@ -202,6 +260,7 @@ pub fn load<R: Runtime>(app: &AppHandle<R>) -> Settings {
         .ok()
         .and_then(|c| serde_json::from_str::<Settings>(&c).ok())
         .unwrap_or_default();
+    settings.check_terminal_look();
     settings.autostart = app.autolaunch().is_enabled().unwrap_or(false);
     settings
 }
@@ -275,6 +334,16 @@ pub fn update<R: Runtime>(app: &AppHandle<R>, patch: SettingsPatch) -> Settings 
     if let Some(v) = patch.terminal_font_size {
         next.terminal_font_size = v;
     }
+    if let Some(v) = patch.terminal_font {
+        next.terminal_font = v;
+    }
+    if let Some(v) = patch.terminal_spacing {
+        next.terminal_spacing = v;
+    }
+    if let Some(v) = patch.terminal_colors {
+        next.terminal_colors = v;
+    }
+    next.check_terminal_look();
     if let Some(v) = patch.auto_run_claude {
         next.auto_run_claude = v;
     }
@@ -408,6 +477,30 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"mediaStrip":"collapsed"}"#).unwrap();
         assert_eq!(s.media_strip, MEDIA_STRIP_COLLAPSED);
         assert_eq!(s.media_group_minutes, 5);
+    }
+
+    #[test]
+    fn settings_without_a_terminal_look_get_the_default_one() {
+        // A settings.json written before the look could be chosen.
+        let s: Settings = serde_json::from_str(r#"{"terminalFontSize":16}"#).unwrap();
+        assert_eq!(s.terminal_font_size, 16);
+        // The values `src/terminal/look.ts` knows.
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["terminalFont"], "geist-mono");
+        assert_eq!(json["terminalSpacing"], "normal");
+        assert_eq!(json["terminalColors"], "clear");
+    }
+
+    #[test]
+    fn only_an_unknown_terminal_look_is_replaced() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"terminalFont":"fira","terminalSpacing":"compact","terminalColors":""}"#,
+        )
+        .unwrap();
+        s.check_terminal_look();
+        assert_eq!(s.terminal_font, TERMINAL_FONT_GEIST);
+        assert_eq!(s.terminal_spacing, TERMINAL_SPACING_COMPACT);
+        assert_eq!(s.terminal_colors, TERMINAL_COLORS_CLEAR);
     }
 
     #[test]

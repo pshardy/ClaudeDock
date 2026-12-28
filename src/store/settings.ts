@@ -1,8 +1,8 @@
 // Zustand store mirroring the backend's canonical app settings. The backend owns
 // the source of truth and emits the full `AppSettings` on every change; this
 // store just replaces its contents wholesale (same discipline as the sessions
-// store). Shared by the main panel (SDK filter, pin), the terminal window (font
-// size), and the Settings window (every control).
+// store). Shared by the main panel (SDK filter, pin), the terminal window (font,
+// spacing, colors), and the Settings window (every control).
 
 import { useEffect } from "react";
 import { create } from "zustand";

@@ -24,6 +24,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Link2, Link2Off } from "lucide-react";
 import { XtermPane, type PaneTerminal, type XtermPaneHandle } from "./XtermPane";
 import { localWire, remoteWire } from "./wire";
+import { useTerminalLook, type TerminalLook } from "./look";
 import { ConversationBar } from "./ConversationBar";
 import { MediaStrip } from "./MediaStrip";
 import { MediaViewer } from "./MediaViewer";
@@ -68,6 +69,7 @@ function TerminalPane({
   term: PaneTerminal;
   selected: boolean;
   fontSize: number;
+  look: TerminalLook;
   onAtLatestChange: (atLatest: boolean) => void;
   ref?: Ref<XtermPaneHandle>;
 }) {
@@ -85,6 +87,7 @@ export default function TerminalApp() {
   // Font size is a shared setting (so the Settings window can change it too).
   useSettingsSync();
   const fontSize = useSettings((s) => s.settings?.terminalFontSize ?? FONT_DEFAULT);
+  const look = useTerminalLook();
   // Until settings load, assume the default so the strip's height is already
   // reserved on the first fit. Otherwise the grid would resize once on load.
   const mediaStrip = useSettings((s) => s.settings?.mediaStrip ?? "expanded");
@@ -244,7 +247,7 @@ export default function TerminalApp() {
         </div>
       </header>
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {terminals.map((t) => (
+        {look && terminals.map((t) => (
           <TerminalPane
             key={t.id}
             pc={null}
@@ -252,10 +255,11 @@ export default function TerminalApp() {
             term={t}
             selected={t.id === selected}
             fontSize={fontSize}
+            look={look}
             onAtLatestChange={setAtLatest}
           />
         ))}
-        {pcs.flatMap((pc) =>
+        {look && pcs.flatMap((pc) =>
           pc.terminals.map((t) => (
             <TerminalPane
               key={t.key}
@@ -265,6 +269,7 @@ export default function TerminalApp() {
               term={{ ...t, id: t.key }}
               selected={t.key === selected}
               fontSize={fontSize}
+              look={look}
               onAtLatestChange={setAtLatest}
             />
           )),

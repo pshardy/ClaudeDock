@@ -9,7 +9,7 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 - Lists your Claude Code sessions, grouped by project. Each one shows whether it is working, idle or waiting for you. Sessions in git worktrees are listed under their main repo.
 - Brings a session's window to the front when you click it.
 - Counts how many sessions need your attention, and can send a Windows notification when one does.
-- Opens Claude in embedded terminals beside the panel. These terminals keep running when the dock is upgraded.
+- Opens Claude in embedded terminals beside the panel. These terminals keep running when the dock is upgraded. You can choose their font, spacing and colors in Settings.
 - Shows your 5-hour and weekly plan usage, and when each resets. The weekly Fable limit appears once you have used some of it.
 - Shows the images and videos a session produces, and can open a session's plan in its own window for review.
 - Shows the Claude sessions on your other PCs too, and lets you use them from here. See [Sessions on other PCs](#sessions-on-other-pcs).

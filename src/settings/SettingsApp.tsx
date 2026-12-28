@@ -34,6 +34,23 @@ const PLAN_REVIEW_HINTS: Record<AppSettings["planReviewScope"], string> = {
   off: "Plans are answered in the terminal, unless a session overrides it.",
 };
 
+const TERMINAL_FONTS: { value: AppSettings["terminalFont"]; label: string }[] = [
+  { value: "geist-mono", label: "Geist" },
+  { value: "jetbrains-mono", label: "JetBrains" },
+  { value: "cascadia", label: "Cascadia" },
+];
+
+const TERMINAL_SPACINGS: { value: AppSettings["terminalSpacing"]; label: string }[] = [
+  { value: "compact", label: "Compact" },
+  { value: "normal", label: "Normal" },
+  { value: "relaxed", label: "Relaxed" },
+];
+
+const TERMINAL_COLORS: { value: AppSettings["terminalColors"]; label: string }[] = [
+  { value: "clear", label: "Clear" },
+  { value: "console", label: "Windows console" },
+];
+
 const MEDIA_STRIP_MODES: { value: AppSettings["mediaStrip"]; label: string }[] = [
   { value: "expanded", label: "Thumbnails" },
   { value: "collapsed", label: "Collapsed" },
@@ -540,6 +557,33 @@ export default function SettingsApp() {
               </button>
             </div>
           </Row>
+          <StackedRow title="Font">
+            <Segmented
+              label="Font"
+              options={TERMINAL_FONTS}
+              value={s.terminalFont}
+              onChange={(v) => void updateSettings({ terminalFont: v })}
+            />
+          </StackedRow>
+          <StackedRow title="Spacing" description="More space shows fewer lines.">
+            <Segmented
+              label="Spacing"
+              options={TERMINAL_SPACINGS}
+              value={s.terminalSpacing}
+              onChange={(v) => void updateSettings({ terminalSpacing: v })}
+            />
+          </StackedRow>
+          <StackedRow
+            title="Colors"
+            description="Claude picks many of its own colors, and those stay the same."
+          >
+            <Segmented
+              label="Colors"
+              options={TERMINAL_COLORS}
+              value={s.terminalColors}
+              onChange={(v) => void updateSettings({ terminalColors: v })}
+            />
+          </StackedRow>
           <StackedRow
             title="Media strip"
             description="Images from this terminal's Claude session, under the terminal."

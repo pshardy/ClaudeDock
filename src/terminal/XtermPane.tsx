@@ -39,50 +39,19 @@ import { useMedia } from "@/store/media";
 import { filePathLinks } from "./fileLinks";
 import { findMediaLine, mediaLinks, namedItem, readItem } from "./mediaLinks";
 import { previewEnter, previewLeave } from "./MediaPreview";
+import type { TerminalLook } from "./look";
 import { stepUserMessage, type MessageRows } from "./userMessages";
 import type { Grid, Wire } from "./wire";
 
 /** Background of the terminal rows that refer to the hovered thumbnail. The
- *  decoration API takes only #RRGGBB, so this is a fixed dark blue that keeps
- *  Campbell's text readable. */
+ *  decoration API takes only #RRGGBB, so this is a fixed dark blue on which
+ *  the text of both color schemes is readable. */
 const MEDIA_LINE_BG = "#1E3550";
 
 /** Background of a message for a moment after an arrow button goes to it. It is
  *  lighter than the grey that Claude Code prints behind a sent message. */
 const MESSAGE_FLASH_BG = "#264F78";
 const MESSAGE_FLASH_MS = 1200;
-
-/** Cascadia Mono ships with Windows 11 and covers the braille spinner glyphs
- *  Claude Code animates with; Consolas is the everywhere-fallback. */
-const FONT_STACK = '"Cascadia Mono", Consolas, monospace';
-
-/** Campbell — Windows Terminal's default scheme, i.e. what a "typical
- *  PowerShell console" looks like. Chosen deliberately over the app's UI
- *  palette: the app foreground (#fafafa) read glaringly bright for walls of
- *  terminal text, and xterm's built-in ANSI colors are neon next to these.
- *  Background is Campbell's #0C0C0C, visually identical to the app's #0a0a0a. */
-const THEME = {
-  background: "#0C0C0C",
-  foreground: "#CCCCCC",
-  cursor: "#CCCCCC",
-  selectionBackground: "#404040",
-  black: "#0C0C0C",
-  red: "#C50F1F",
-  green: "#13A10E",
-  yellow: "#C19C00",
-  blue: "#0037DA",
-  magenta: "#881798",
-  cyan: "#3A96DD",
-  white: "#CCCCCC",
-  brightBlack: "#767676",
-  brightRed: "#E74856",
-  brightGreen: "#16C60C",
-  brightYellow: "#F9F1A5",
-  brightBlue: "#3B78FF",
-  brightMagenta: "#B4009E",
-  brightCyan: "#61D6D6",
-  brightWhite: "#F2F2F2",
-};
 
 const RESIZE_DEBOUNCE_MS = 50;
 
@@ -231,6 +200,7 @@ export function XtermPane({
   wire,
   selected,
   fontSize,
+  look,
   onAtLatestChange,
   ref,
 }: {
@@ -241,6 +211,8 @@ export function XtermPane({
   /** Shared, user-zoomable size (Ctrl+=/−/0 in TerminalApp); changing it
    *  reflows the PTY via the same fit→resize path a window resize takes. */
   fontSize: number;
+  /** The font, spacing and colors from the settings. */
+  look: TerminalLook;
   /** Receives whether the terminal is scrolled to the bottom, while it is
    *  selected. It is called often, usually with an unchanged value. */
   onAtLatestChange: (atLatest: boolean) => void;
@@ -273,10 +245,9 @@ export function XtermPane({
         if (!wire.remote || /^https?:\/\//i.test(uri)) openLink(event, uri, info.cwd);
       };
       const term = new Terminal({
-        fontFamily: FONT_STACK,
+        ...look.options,
         fontSize,
         scrollback: SCROLLBACK_ROWS,
-        theme: THEME,
         // registerDecoration is still a proposed API in xterm 6. The media
         // strip uses it to highlight the row that refers to a thumbnail.
         allowProposedApi: true,
@@ -464,11 +435,10 @@ export function XtermPane({
     }
 
     const handles = handlesRef.current;
-    // Zoom changes arrive as a prop; hidden panes pick the new size up on
-    // their next show (this effect only runs while selected).
-    if (handles.term.options.fontSize !== fontSize) {
-      handles.term.options.fontSize = fontSize;
-    }
+    // Changes of the size and the look arrive as props. A hidden pane picks
+    // them up on its next show, because this effect only runs while selected.
+    // xterm ignores an option that already has the same value.
+    Object.assign(handles.term.options, look.options, { fontSize });
     const scheduleFit = () => {
       window.clearTimeout(debounceRef.current);
       debounceRef.current = window.setTimeout(
@@ -488,7 +458,7 @@ export function XtermPane({
       ro.disconnect();
       window.clearTimeout(debounceRef.current);
     };
-  }, [selected, info.id, wire, fontSize]);
+  }, [selected, info.id, wire, fontSize, look]);
 
   // Another PC's dock took over the size, changed it, or gave it back.
   const imposedKey = imposed?.join("x");
@@ -579,7 +549,7 @@ export function XtermPane({
 
   return (
     <div
-      className={selected ? "relative min-h-0 flex-1 p-1.5" : "hidden"}
+      className={selected ? `relative min-h-0 flex-1 ${look.padding}` : "hidden"}
       onPointerDownCapture={takeSize}
       onKeyDownCapture={takeSize}
     >
