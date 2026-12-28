@@ -13,12 +13,16 @@ export const PC_COLORS = {
   blue: "#6f8dff",
   lime: "#b5cf4a",
   magenta: "#d86cf0",
-  orange: "#e5853f",
+  orange: "#d2902d",
 } as const;
 
 export type PcColor = keyof typeof PC_COLORS;
 
 const NAMES = Object.keys(PC_COLORS) as PcColor[];
+
+/** The colors that a name can get. Orange is only for the user to choose,
+ *  because beside a failed job it looks like an error too. */
+const FOR_NAMES: PcColor[] = NAMES.filter((n) => n !== "orange");
 
 /** The color that belongs to a PC's name. Case and spaces around it don't
  *  matter. The hash is FNV-1a over the UTF-16 code units. Changing it, or the
@@ -31,7 +35,13 @@ export function colorForName(name: string): PcColor {
     }
   }
   // The low bits of FNV-1a are its weakest, so the high ones are mixed in.
-  return NAMES[((hash ^ (hash >>> 15)) >>> 0) % NAMES.length];
+  const mixed = (hash ^ (hash >>> 15)) >>> 0;
+  const first = NAMES[mixed % NAMES.length];
+  // Only the names that fall on orange choose again, so all others keep the
+  // color that they had when it was still given out.
+  return FOR_NAMES.includes(first)
+    ? first
+    : FOR_NAMES[Math.floor(mixed / NAMES.length) % FOR_NAMES.length];
 }
 
 /** The CSS color of a PC: the user's choice, or the one for its name. */
