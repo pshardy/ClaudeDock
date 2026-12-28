@@ -191,7 +191,8 @@ function Segmented<T extends string>({
 }
 
 /** One button for each state, which shows or hides its name on the session
- *  rows. Each has the state's dot, so they also explain the colors. */
+ *  rows. Each has the state's dot, so they also explain the colors. A button
+ *  has the same width in both states, so that a click moves nothing. */
 function StateNames({ shown }: { shown: NamedState[] }) {
   return (
     <div role="group" aria-label="Status names" className="flex flex-wrap gap-1">
@@ -210,14 +211,14 @@ function StateNames({ shown }: { shown: NamedState[] }) {
               })
             }
             className={cn(
-              "flex flex-auto items-center justify-center gap-1.5 whitespace-nowrap rounded-md border px-1 py-1 text-xs outline-none transition-[color,background-color,border-color,opacity] focus-visible:ring-2 focus-visible:ring-ring",
+              "flex items-center gap-1.5 whitespace-nowrap rounded-md border px-1 py-1 text-xs outline-none transition-[color,background-color,border-color,opacity] focus-visible:ring-2 focus-visible:ring-ring",
               on
-                ? cn("border-foreground/40 bg-accent font-medium", text)
+                ? cn("border-foreground/40 bg-accent", text)
                 : "border-border text-muted-foreground opacity-60 hover:opacity-100",
             )}
           >
-            <span className={cn("h-2 w-2 rounded-full", dot)} />
-            {label}
+            <span className={cn("h-2 w-2 shrink-0 rounded-full", dot)} />
+            <span>{label}</span>
           </button>
         );
       })}
