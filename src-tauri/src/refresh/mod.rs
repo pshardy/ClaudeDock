@@ -26,7 +26,7 @@
 //     must be closed with Esc before the reading can reach us.
 //
 // It is deliberately invisible. It runs under a `--session-id` we generate, so:
-//   - it never appears in the Terminals list (it's never registered with
+//   - it never appears as a dock terminal (it's never registered with
 //     `TermManager` — this is its own minimal PTY), and
 //   - it never appears in the active-sessions list (the watcher actor drops its
 //     poll / hook / status by that id — see `actor::run`), and

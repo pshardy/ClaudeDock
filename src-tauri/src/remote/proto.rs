@@ -290,6 +290,14 @@ pub struct RemoteTerm {
     /// The rows and columns to show it at, while another viewer decides.
     #[serde(default)]
     pub imposed_size: Option<Grid>,
+    /// Whether it was opened to run Claude. A dock from before 2026-12-28
+    /// doesn't say, and nearly all of its terminals are.
+    #[serde(default = "yes")]
+    pub for_claude: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// One Claude session of another PC. The fields mean the same as in
@@ -382,6 +390,8 @@ impl RemoteSession {
             clean_all([&mut w.root]);
             clean_all([&mut w.branch, &mut w.parent].into_iter().flatten());
         }
+        // A dock from before 2026-12-28 still sends these.
+        self.current_task = self.current_task.take().filter(|t| !crate::ipc::is_machine_text(t));
         self.terminal = self.terminal.take().filter(|t| is_id(t));
         is_id(&self.id)
     }

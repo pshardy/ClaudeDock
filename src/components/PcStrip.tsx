@@ -1,175 +1,200 @@
-// One line for each PC, below the plan usage: its name, how many sessions run on
-// it, its jobs, and a button that filters the session list by it. A click on the
-// name shows the jobs and how busy the PC is. This PC comes first.
-// Another PC also gets a [+] button for a new terminal there, and a "Reconnect"
-// button while it isn't reachable. The strip is absent while no other PC is set
-// up in Settings.
+// The PC line, below the plan usage: one label for each PC, this one first, and
+// the [+] button. The labels wrap onto more lines when they don't fit. A label
+// has the PC's name, how many sessions run on it, its running jobs, and what
+// needs attention there. A click on the name shows only the sessions on that PC.
+// The arrow in the label opens that PC's details below the line: its jobs and
+// how busy it is. Those of one PC show at a time, so they don't repeat its name:
+// the open label is filled like the box with the details. With no other PC set up
+// there is nothing to filter, so the whole label opens the details.
 
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Filter, Monitor } from "lucide-react";
+import { ChevronDown } from "lucide-react";
+import { NewTerminal } from "./NewTerminal";
 import { PcDetails } from "./PcDetails";
-import { NewRemoteTerminal } from "./NewRemoteTerminal";
 import { cn } from "@/lib/utils";
 import { relativeTime } from "@/lib/format";
 import { isFailed, isUnfinished, jobsTooltip } from "@/lib/jobs";
-import { markOf, type PcMark } from "@/lib/remoteSessions";
+import { markOf } from "@/lib/remoteSessions";
 import { THIS_PC, useRemote } from "@/store/remote";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
 import type { Job, RemotePcView } from "@/types";
 
+/** What the line knows about one PC. `pc` is left out for this one. */
+interface Entry {
+  id: string;
+  /** Its own name, also for this PC. */
+  name: string;
+  pc?: RemotePcView;
+  color?: string;
+  jobs: Job[];
+  live: number;
+}
+
 export function PcStrip() {
   const pcs = useRemote((s) => s.pcs);
   const thisPc = useRemote((s) => s.thisPc);
-  const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
-  const counts = (list: { host: string; ended_at: number | null; activity: string }[]) => {
-    const live = list.filter((s) => s.ended_at == null && !(hideSdk && s.host === "SDK"));
-    return { live: live.length, waiting: live.filter((s) => s.activity === "waiting").length };
-  };
   const local = useSessions((s) => s.sessions);
   const jobs = useRemote((s) => s.jobs);
+  const open = useRemote((s) => s.open);
+  const hideSdk = useSettings((s) => s.settings?.hideSdkSessions ?? true);
+  /** What a drag that is running will do. */
+  const [hint, setHint] = useState<string | null>(null);
 
-  // Draws the lines again now and then, because they show how long ago a job
-  // started or failed.
+  // Draws the line again now and then, because the details show how long ago a
+  // job started or failed.
   const [, setTick] = useState(0);
-  const timed = pcs.length > 0 && (jobs.length > 0 || pcs.some((pc) => pc.jobs.length > 0));
+  const timed = jobs.length > 0 || pcs.some((pc) => pc.jobs.length > 0);
   useEffect(() => {
     if (!timed) return;
     const timer = window.setInterval(() => setTick((n) => n + 1), 30_000);
     return () => window.clearInterval(timer);
   }, [timed]);
 
-  if (pcs.length === 0) return null;
+  const live = (list: { host: string; ended_at: number | null }[]) =>
+    list.filter((s) => s.ended_at == null && !(hideSdk && s.host === "SDK")).length;
+  const entries: Entry[] = [
+    { id: THIS_PC, name: thisPc, jobs, live: live(local) },
+    ...pcs.map((pc) => ({
+      id: pc.id,
+      name: pc.name,
+      pc,
+      color: markOf(pc).color,
+      jobs: pc.jobs,
+      live: live(pc.sessions),
+    })),
+  ];
+  const opened = entries.find((e) => e.id === open);
   return (
-    // Many PCs scroll in here instead of pushing the sessions away.
-    <div className="max-h-[40vh] shrink-0 overflow-y-auto border-b border-border">
-      <PcLine id={THIS_PC} name={thisPc} jobs={jobs} {...counts(local)} />
-      {pcs.map((pc) => (
-        <PcLine key={pc.id} id={pc.id} name={pc.name} mark={markOf(pc)} pc={pc} jobs={pc.jobs} {...counts(pc.sessions)} />
-      ))}
+    <div className="shrink-0 border-b border-border text-xs">
+      <div className={cn("flex items-start gap-1.5 py-1 pl-3 pr-2 transition-colors", hint && "bg-accent/60")}>
+        {hint ? (
+          <span className="min-w-0 flex-1 truncate leading-6">{hint}</span>
+        ) : (
+          // Very many PCs scroll in here instead of pushing the sessions away.
+          <div className="flex max-h-[20vh] min-w-0 flex-1 flex-wrap items-center gap-1 overflow-y-auto py-px">
+            {entries.map((e) => (
+              <PcChip key={e.id} entry={e} alone={pcs.length === 0} />
+            ))}
+          </div>
+        )}
+        <NewTerminal pcs={pcs} onHint={setHint} />
+      </div>
+      {opened && (
+        <PcDetails
+          // Starts over for another PC, instead of showing the last one's numbers.
+          key={opened.id}
+          pc={opened.id}
+          jobs={opened.jobs}
+          away={opened.pc != null && opened.pc.status !== "connected"}
+          error={opened.pc?.status === "unreachable" ? (opened.pc.error ?? "Not reachable") : null}
+        />
+      )}
     </div>
   );
 }
 
-function PcLine({
-  id,
-  name,
-  mark,
-  pc,
-  jobs,
-  live,
-  waiting,
-}: {
-  id: string;
-  name: string;
-  /** Left out for this PC, with `pc`. */
-  mark?: PcMark;
-  pc?: RemotePcView;
-  jobs: Job[];
-  live: number;
-  waiting: number;
-}) {
+function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
+  const { id, name, pc, color, jobs, live } = entry;
   const filtering = useRemote((s) => s.filter === id);
   const toggleFilter = useRemote((s) => s.toggleFilter);
-  const open = useRemote((s) => s.open[id] === true);
+  const open = useRemote((s) => s.open === id);
   const setOpen = useRemote((s) => s.setOpen);
-  const running = jobs.filter((j) => j.state === "running").length;
+  const toggleOpen = () => setOpen(open ? null : id);
   const unfinished = jobs.filter(isUnfinished);
-  const waitingJobs = unfinished.length - running;
+  const running = jobs.filter((j) => j.state === "running").length;
+  const inLine = unfinished.length - running;
   const failed = jobs.filter(isFailed);
-  const Chevron = open ? ChevronDown : ChevronRight;
   const away = pc != null && pc.status !== "connected";
   const lost = pc?.status === "unreachable";
 
+  const details = `Click to ${open ? "hide" : "show"} its jobs and how busy it is`;
+  const title = [
+    pc ? name : `${name} (this PC)`,
+    away
+      ? `${lost ? "Not reachable" : "Connecting"}${pc.last_contact != null ? `, last contact ${relativeTime(pc.last_contact, Date.now())}` : ""}`
+      : `${live} session${live === 1 ? "" : "s"}`,
+    !away && unfinished.length > 0 && jobsTooltip(unfinished, Date.now()),
+    alone
+      ? details
+      : filtering
+        ? "Click to show all sessions again"
+        : "Click to show only its sessions",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const action =
+    "shrink-0 whitespace-nowrap rounded font-medium hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
   return (
-    <div className="border-t border-border py-1 pl-2 pr-2 text-xs first:border-t-0">
-      <div className="flex min-h-5 items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setOpen(id, !open)}
-          aria-expanded={open}
-          className={cn(
-            "flex min-w-0 items-center gap-1.5 rounded text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            away && "opacity-60",
-          )}
-          style={mark && { color: mark.color }}
-          title={pc && away && pc.last_contact != null ? `Last contact ${relativeTime(pc.last_contact, Date.now())}` : `${open ? "Hide" : "Show"} the jobs on ${name} and how busy it is`}
-        >
-          <Chevron className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
-          <Monitor className={cn("h-3.5 w-3.5 shrink-0", !mark && "text-muted-foreground")} aria-hidden />
-          <span className="truncate font-medium">{name}</span>
-          {!pc && <span className="shrink-0 text-muted-foreground">(This PC)</span>}
-        </button>
-        <span
-          className="min-w-0 truncate text-muted-foreground"
-          title={!away && unfinished.length > 0 ? jobsTooltip(unfinished, Date.now()) : undefined}
-        >
+    <span
+      className={cn(
+        "inline-flex h-5 min-w-0 max-w-full items-center gap-1.5 rounded-full border pl-2 transition-colors",
+        filtering ? "border-foreground/60" : "border-border",
+        open && "bg-accent",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => (alone ? toggleOpen() : toggleFilter(id))}
+        aria-pressed={alone ? undefined : filtering}
+        aria-expanded={alone ? open : undefined}
+        title={title}
+        className={cn(
+          "flex min-w-0 items-center gap-1.5 rounded hover:brightness-125 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          away && "opacity-60",
+        )}
+      >
+        <span className="truncate font-medium" style={{ color }}>
+          {pc ? name : "This PC"}
+        </span>
+        <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
           {lost
             ? "not reachable"
             : away
               ? "connecting…"
               : [
-                  `${live} session${live === 1 ? "" : "s"}`,
+                  live,
                   running > 0 && `${running} job${running === 1 ? "" : "s"}`,
-                  waitingJobs > 0 && `${waitingJobs} in line`,
+                  inLine > 0 && `${inLine} in line`,
                 ]
-                  .filter(Boolean)
+                  .filter((x) => x !== false)
                   .join(" · ")}
         </span>
-        <span className="ml-auto flex shrink-0 items-center gap-0.5">
-          {failed.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setOpen(id, !open)}
-              aria-expanded={open}
-              aria-label={`${failed.length} failed on ${name}`}
-              title={`${jobsTooltip(failed, Date.now())}\n\n${open ? "Clear a failed job with the x in the list below." : "Click to show the jobs, where you can clear a failed one."} Otherwise it goes away 24 hours after it failed${away ? ", once this PC is connected again" : ""}.`}
-              className="mr-1 whitespace-nowrap rounded font-medium text-red-400 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              {failed.length} failed
-            </button>
-          )}
-          {!away && waiting > 0 && (
-            <span className="mr-1 font-medium text-amber-300">
-              {waiting} need{waiting === 1 ? "s" : ""} you
-            </span>
-          )}
-          {pc && lost && (
-            <button
-              type="button"
-              onClick={() => void invoke("remote_reconnect", { pc: pc.id }).catch(() => {})}
-              title="Try to connect now. The dock also tries by itself."
-              className="mr-0.5 rounded border border-border px-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Reconnect
-            </button>
-          )}
-          {pc && !away && <NewRemoteTerminal pc={pc} />}
-          <button
-            type="button"
-            onClick={() => toggleFilter(id)}
-            aria-pressed={filtering}
-            aria-label={`Show only sessions on ${name}`}
-            title={filtering ? "Show all sessions again" : `Show only the sessions on ${name}`}
-            className={cn(
-              "flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              filtering
-                ? "bg-foreground text-background"
-                : "text-muted-foreground hover:bg-accent hover:text-foreground",
-            )}
-          >
-            <Filter className="h-3 w-3" />
-          </button>
-        </span>
-      </div>
-      {lost && pc.error && (
-        // The reason can come from ssh, and is what helps to fix a new setup.
-        <p className="truncate pl-5 text-[11px] text-muted-foreground" title={pc.error}>
-          {pc.error}
-        </p>
+      </button>
+      {failed.length > 0 && (
+        <button
+          type="button"
+          onClick={toggleOpen}
+          aria-expanded={open}
+          aria-label={`${failed.length} failed on ${name}`}
+          title={`${jobsTooltip(failed, Date.now())}\n\n${open ? "You can clear a failed job in the list below." : "Click to show the jobs, where you can clear a failed one."} Otherwise it goes away 24 hours after it failed${away ? ", once this PC is connected again" : ""}.`}
+          className={cn(action, "text-red-400")}
+        >
+          {failed.length} failed
+        </button>
       )}
-      {open && <PcDetails pc={id} jobs={jobs} away={away} />}
-    </div>
+      {pc && lost && (
+        <button
+          type="button"
+          onClick={() => void invoke("remote_reconnect", { pc: pc.id }).catch(() => {})}
+          title={`${pc.error ? `${pc.error}\n\n` : ""}Try to connect now. The dock also tries by itself.`}
+          className={cn(action, "text-foreground")}
+        >
+          Reconnect
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={toggleOpen}
+        aria-expanded={open}
+        aria-label={`Details of ${name}`}
+        title={details}
+        className="-ml-1 flex h-full shrink-0 items-center rounded-r-full pl-0.5 pr-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <ChevronDown className={cn("h-3 w-3 transition-transform", open && "rotate-180")} />
+      </button>
+    </span>
   );
 }

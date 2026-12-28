@@ -182,7 +182,7 @@ fn cwd_from_transcript(path: &Path) -> Option<String> {
 
 /// Backslashes, no trailing separator. Same shape `term::normalize_cwd`
 /// produces, so a folder picked from this menu and one picked from the file
-/// dialog read identically in the terminal list.
+/// dialog read identically in the panel.
 fn tidy(cwd: &str) -> String {
     let mut s = cwd.trim().replace('/', "\\");
     while s.len() > 3 && s.ends_with('\\') {

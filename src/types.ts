@@ -116,6 +116,8 @@ export interface TermInfo {
   /** Rows and columns to show the terminal at, while a dock on another PC
    *  decides its size. Absent when this window decides. */
   imposed_size?: [number, number];
+  /** Whether it was opened to run Claude. */
+  for_claude: boolean;
 }
 
 /** How busy a PC is. Mirrors `load::Load`. A value that can't be read is null. */
@@ -154,6 +156,8 @@ export interface RemoteTerm {
   exit_code: number | null;
   created_at: number;
   imposed_size: [number, number] | null;
+  /** Whether it was opened to run Claude. */
+  for_claude: boolean;
 }
 
 /** A Claude session of a dock on another PC. Mirrors
@@ -331,6 +335,16 @@ export interface Session {
     id: string;
     terminalId: string | null;
     terminalKey: string | null;
+  };
+  /** Set for a dock terminal in which no session runs (see
+   *  `@/lib/bareTerminals`). The fields about a conversation are then empty. */
+  bare?: {
+    /** "starting": Claude may still be starting. "none": it did not start, or it
+     *  has ended. "plain": the same, but the terminal was not opened to run
+     *  Claude. "exited": the shell has ended. */
+    state: "starting" | "none" | "plain" | "exited";
+    alive: boolean;
+    exitCode: number | null;
   };
 }
 

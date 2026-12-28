@@ -19,9 +19,9 @@ interface RemoteState {
   pcs: RemotePcView[];
   /** This PC's jobs. */
   jobs: Job[];
-  /** The PCs whose details are open. They close when the panel reloads, because
-   *  open details keep that PC measuring. */
-  open: Record<string, boolean>;
+  /** The PC whose details are open, or null. They close when the panel reloads,
+   *  because open details keep that PC measuring. */
+  open: string | null;
   ready: boolean;
   /** This PC's name. */
   thisPc: string;
@@ -31,13 +31,13 @@ interface RemoteState {
   /** Filters by a PC, or turns the filter off when it is already on for it. */
   toggleFilter: (id: string) => void;
   clearFilter: () => void;
-  setOpen: (id: string, open: boolean) => void;
+  setOpen: (id: string | null) => void;
 }
 
 export const useRemote = create<RemoteState>((set) => ({
   pcs: [],
   jobs: [],
-  open: {},
+  open: null,
   ready: false,
   thisPc: "This PC",
   filter: null,
@@ -50,10 +50,11 @@ export const useRemote = create<RemoteState>((set) => ({
         pcs.length > 0 && (s.filter === THIS_PC || pcs.some((p) => p.id === s.filter))
           ? s.filter
           : null,
+      open: s.open === THIS_PC || pcs.some((p) => p.id === s.open) ? s.open : null,
     })),
   toggleFilter: (id) => set((s) => ({ filter: s.filter === id ? null : id })),
   clearFilter: () => set({ filter: null }),
-  setOpen: (id, open) => set((s) => ({ open: { ...s.open, [id]: open } })),
+  setOpen: (open) => set({ open }),
 }));
 
 /** Opens a PC's details when the user clicked a notification about it. Only for
@@ -62,7 +63,7 @@ export function useOpenAskedPc() {
   useEffect(() => {
     const open = () =>
       void invoke<string | null>("pc_to_open")
-        .then((pc) => pc && useRemote.getState().setOpen(pc, true))
+        .then((pc) => pc != null && useRemote.setState({ open: pc }))
         .catch(() => {});
     const pending = listen("pc-open", open);
     // The click may have started the dock, before this window was ready.

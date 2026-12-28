@@ -1,9 +1,5 @@
-// What the user has done to the repo groups in the session list and in the
-// Terminals section: which ones are folded shut, and which ones they renamed.
-//
-// Names are shared between the two sections: both key on the lowercased repo
-// path, so renaming a repo heading renames it in both. Folds are kept apart,
-// because folding a repo's sessions says nothing about its terminals.
+// What the user has done to the repo groups in the session list: which ones are
+// folded shut, and which ones they renamed.
 //
 // Both are view state, not app state. They never leave the panel window and the
 // backend has no opinion about either, so they live in localStorage rather than
@@ -25,7 +21,6 @@ import { projectKey } from "@/lib/grouping";
 import { useSessionOrder } from "@/store/sessionOrder";
 
 const COLLAPSED_KEY = "claudedock.collapsedGroups";
-const TERM_COLLAPSED_KEY = "claudedock.collapsedTermGroups";
 const NAMES_KEY = "claudedock.groupNames";
 const PROJECTS_KEY = "claudedock.projectFolders";
 
@@ -81,8 +76,6 @@ function write(key: string, value: unknown) {
 interface GroupState {
   /** Session groups the user folded. */
   collapsed: Collapsed;
-  /** Terminal groups the user folded, kept apart from `collapsed`. */
-  termCollapsed: Collapsed;
   names: Names;
   /** The folder on this PC of each project that also has sessions on another
    *  PC, by its lowercased name. See `buildGroups` in `@/lib/grouping`. */
@@ -92,8 +85,6 @@ interface GroupState {
    *  heading, so Rust emits `group-rename` and App parks the key here. */
   renameRequest: string | null;
   toggle: (key: string) => void;
-  /** Fold or unfold one terminal group. */
-  toggleTerm: (key: string) => void;
   /** Fold or unfold every key at once. */
   setAll: (keys: string[], collapsed: boolean) => void;
   /** Name a group, or clear the name with an empty string. */
@@ -106,7 +97,6 @@ interface GroupState {
 
 export const useGroups = create<GroupState>((set) => ({
   collapsed: loadCollapsed(COLLAPSED_KEY),
-  termCollapsed: loadCollapsed(TERM_COLLAPSED_KEY),
   names: loadNames(NAMES_KEY),
   projects: loadNames(PROJECTS_KEY),
   renameRequest: null,
@@ -117,14 +107,6 @@ export const useGroups = create<GroupState>((set) => ({
       else next[key] = true;
       write(COLLAPSED_KEY, Object.keys(next));
       return { collapsed: next };
-    }),
-  toggleTerm: (key) =>
-    set((s) => {
-      const next = { ...s.termCollapsed };
-      if (next[key]) delete next[key];
-      else next[key] = true;
-      write(TERM_COLLAPSED_KEY, Object.keys(next));
-      return { termCollapsed: next };
     }),
   setAll: (keys, collapsed) =>
     set((s) => {

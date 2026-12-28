@@ -278,6 +278,7 @@ mod tests {
             exit_code: None,
             created_at: 0,
             imposed_size: None,
+            for_claude: true,
         };
         q.terminals(&Report::Terminals { terminals: vec![] });
         q.terminals(&Report::Terminals { terminals: vec![term] });

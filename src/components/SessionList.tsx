@@ -35,7 +35,11 @@
 // A group heading names the PC when all its sessions run on one other PC. It
 // shows an icon when they run on several, and then each row names its own.
 //
-// A PC's filter button (`PcStrip`) shows only the sessions on that PC. The filter
+// A dock terminal in which no session runs has a row too, in the group of its
+// folder (see `@/lib/bareTerminals`). It takes part in grouping and ordering
+// like a session, and is not counted as one.
+//
+// A click on a PC's name (`PcStrip`) shows only the sessions on that PC. The filter
 // is applied to the finished groups, after grouping and ordering, so it changes
 // neither. Rows cannot be dragged while it is on, because a dragged sub-group
 // could have hidden members that hold it at its old place. The header counts the
@@ -53,15 +57,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Filter, X } from "lucide-react";
 import { GroupHeading } from "./GroupHeading";
 import { SessionRow, type RowReorder } from "./SessionRow";
+import { TerminalRow } from "./TerminalRow";
 import { useGroups } from "@/store/groups";
 import { THIS_PC, useRemote } from "@/store/remote";
+import { bareTerminals, newBareStore } from "@/lib/bareTerminals";
 import { jobLines } from "@/lib/jobs";
 import { isPending, pcOfGroup, remoteSessions } from "@/lib/remoteSessions";
 import { cn } from "@/lib/utils";
-import { moveSection, startSectionDrag, useSections } from "@/store/sections";
 import { useSessionOrder } from "@/store/sessionOrder";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
+import { useTerminals } from "@/store/terminals";
 import { useReorder } from "@/lib/useReorder";
 import {
   applyFrozenOrder,
@@ -128,12 +134,6 @@ export function SessionList() {
   const renameRequest = useGroups((s) => s.renameRequest);
   const sessionRenameRequest = useSessions((s) => s.renameRequest);
   const [showEnded, setShowEnded] = useState(false);
-  // Folding the whole section hides the list but keeps the header, so the
-  // amber "needs you" count stays visible while it is closed.
-  const sectionCollapsed = useSections((s) => s.collapsed.sessions === true);
-  const toggleSection = useSections((s) => s.toggle);
-  const sectionDragging = useSections((s) => s.dragging === "sessions");
-
   const visible = useMemo(
     () => (hideSdk ? sessions.filter((s) => s.host !== "SDK") : sessions),
     [sessions, hideSdk],
@@ -162,7 +162,22 @@ export function SessionList() {
   const lastOrder = useRef<FrozenOrder>({ groups: [], rows: {} });
   const [, forceRender] = useState(0);
 
-  const groups = buildGroups(live, names, projects);
+  const terminals = useTerminals((s) => s.terminals);
+  const termsReady = useTerminals((s) => s.ready);
+  const [bareStore] = useState(newBareStore);
+  const { rows: bare, ids: bareIds, nextAt } = bareTerminals(
+    { terminals, sessions: streamed ? localSessions : null, pcs },
+    bareStore,
+    now,
+  );
+  // The state of a terminal without a session changes with time alone.
+  useEffect(() => {
+    if (nextAt == null) return;
+    const timer = window.setTimeout(() => forceRender((n) => n + 1), Math.max(0, nextAt - Date.now()) + 20);
+    return () => window.clearTimeout(timer);
+  }, [nextAt]);
+
+  const groups = buildGroups([...live, ...bare], names, projects);
   const shown = effectiveRanks(groups, ranks, now);
   groups.sort((a, b) => {
     const byRank = shown.get(a.key)! - shown.get(b.key)!;
@@ -241,9 +256,10 @@ export function SessionList() {
     order.adopt(
       rendered.groups,
       shownRows,
-      streamed && pcsReady
+      streamed && pcsReady && termsReady
         ? new Set([
             ...sessions.map((s) => s.session_id),
+            ...bareIds,
             ...order.rows.filter((id) => isPending(id, pcs)),
           ])
         : null,
@@ -315,9 +331,9 @@ export function SessionList() {
 
   /** Scroll to a session that needs you, in the order on screen: the first one,
    *  or the one after the last click's when that click was under `CYCLE_MS` ago.
-   *  After the last session it wraps to the first. Opens the section, the repo
-   *  group and the sub-group if any of them is folded, because a folded one
-   *  does not render its rows. With `hidden`, it goes to the sessions that the
+   *  After the last session it wraps to the first. Opens the repo group and the
+   *  sub-group if one of them is folded, because a folded one does not render
+   *  its rows. With `hidden`, it goes to the sessions that the
    *  filter hides and turns the filter off. */
   const revealWaiting = (hidden: boolean) => {
     const targets = (hidden ? ordered : shownGroups).flatMap((g) =>
@@ -338,7 +354,6 @@ export function SessionList() {
     }
     const { id, group } = targets[index];
     lastReveal.current = { id, index, at };
-    if (sectionCollapsed) toggleSection("sessions");
     const sub = group.subOf.get(id);
     useGroups.getState().setAll(sub ? [group.key, sub] : [group.key], false);
     setReveal({ id });
@@ -370,7 +385,6 @@ export function SessionList() {
 
   const endedShown = ended.filter(onFilteredPc);
   const EndedChevron = showEnded ? ChevronDown : ChevronRight;
-  const SectionChevron = sectionCollapsed ? ChevronRight : ChevronDown;
 
   const freeze = useCallback(() => {
     // Manual mode never reorders on its own, and a freeze there would hide a
@@ -443,12 +457,12 @@ export function SessionList() {
         <p className="text-sm text-muted-foreground">Connecting to watcher…</p>
       </div>
     );
-  } else if (live.length === 0 && ended.length === 0) {
+  } else if (live.length === 0 && bare.length === 0 && ended.length === 0) {
     body = (
       <div className="flex flex-1 flex-col items-center justify-center gap-1 p-6 text-center">
         <p className="text-sm font-medium text-foreground">No active sessions</p>
         <p className="text-xs text-muted-foreground">
-          Claude Code sessions in VS Code, Rider, or the CLI will appear here.
+          Claude Code sessions in VS Code, Rider or a terminal appear here. The + above starts one.
         </p>
       </div>
     );
@@ -460,7 +474,7 @@ export function SessionList() {
         onPointerMove={freeze}
         onPointerLeave={thaw}
         // `relative` makes this scroller the containing block of absolutely
-        // positioned descendants, such as the `sr-only` labels in PaddedTime.
+        // positioned descendants.
         // Without it their containing block is `main`, the scroller does not
         // clip them, and the rows below the fold make the whole page scroll.
         className="relative flex-1 scroll-pt-7 overflow-y-auto"
@@ -502,7 +516,7 @@ export function SessionList() {
                 <GroupBlock
                   key={g.key}
                   group={g}
-                  total={ordered.find((o) => o.key === g.key)?.sessions.length}
+                  total={countReal(ordered.find((o) => o.key === g.key)?.sessions ?? [])}
                   now={now}
                   collapsed={collapsed[g.key] === true}
                   onToggle={() => toggleGroup(g.key)}
@@ -558,47 +572,19 @@ export function SessionList() {
     );
   }
 
-  // A titled section header that mirrors the Terminals section: label + live
-  // count on the left, the "needs you" attention signal on the right. The
-  // header stays put while the body below scrolls (and renders under it for the
-  // empty / connecting states). Dragging the header, or Alt+Up/Down on it,
-  // moves the whole section above or below Terminals.
+  // The header stays put while the list below scrolls: the number of sessions on
+  // the left, and how many need you on the right.
   return (
-    <div
-      data-section="sessions"
-      className={cn(
-        "flex min-h-0 flex-1 flex-col",
-        sectionDragging && "bg-accent/40 opacity-80",
-      )}
-    >
-      {/* px-2 matches the list's p-2, so the section arrow lines up with the
-          group arrows below it. */}
-      <div className="flex items-center justify-between px-2 pb-1 pt-2">
-        <button
-          type="button"
-          onClick={() => toggleSection("sessions")}
-          data-section-header="sessions"
-          onPointerDown={(e) => startSectionDrag("sessions", e)}
-          onKeyDown={(e) => {
-            if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-              e.preventDefault();
-              moveSection("sessions", e.key === "ArrowUp" ? -1 : 1);
-            }
-          }}
-          title={`${
-            sectionCollapsed ? "Expand sessions" : "Collapse sessions"
-          } — drag to move the section (or Alt+↑/↓)`}
-          aria-expanded={!sectionCollapsed}
-          className="flex touch-none select-none items-center gap-1 rounded text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-        >
-          <SectionChevron className="h-3 w-3 shrink-0" />
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-center justify-between px-3 pb-1 pt-2">
+        <h2 className="text-xs font-medium text-muted-foreground">
           Sessions
           {ready && live.length > 0
             ? filter !== null
               ? ` (${live.filter(onFilteredPc).length} of ${live.length})`
               : ` (${live.length})`
             : ""}
-        </button>
+        </h2>
         <span className="flex items-center gap-2">
           {ready && waiting > 0 && (
             <button
@@ -626,7 +612,7 @@ export function SessionList() {
           )}
         </span>
       </div>
-      {!sectionCollapsed && body}
+      {body}
     </div>
   );
 }
@@ -668,7 +654,8 @@ function GroupBlock({
   const label = group.label;
   // The heading only claims mute when it is true of every session. Anything less
   // is the rows' own business, and they carry their own bell.
-  const allMuted = group.sessions.every((s) => s.muted);
+  const allMuted = areAllMuted(group.sessions);
+  const count = countReal(group.sessions);
   // `group.sessions` is already clustered, so this only splits it into entries.
   const { entries } = clusterRows(group);
   const pc = pcOfGroup(group.sessions);
@@ -684,11 +671,11 @@ function GroupBlock({
   return (
     <div
       data-reorder-block={group.key}
-      className={cn("flex flex-col gap-1.5", reorder?.dragging && "opacity-80")}
+      className={cn("flex flex-col gap-0.5", reorder?.dragging && "opacity-80")}
     >
       <GroupHeading
         group={group}
-        count={group.sessions.length}
+        count={count}
         total={total}
         pc={pc}
         collapsed={collapsed}
@@ -709,19 +696,17 @@ function GroupBlock({
               }
             : undefined
         }
-        title={`${group.path}\n${group.sessions.length} session${
-          group.sessions.length === 1 ? "" : "s"
-        } — click to ${
+        title={`${group.path}\n${count} session${count === 1 ? "" : "s"} — click to ${
           collapsed ? "expand" : "collapse"
         }, double-click to rename, right-click for group actions${
           reorder ? ", drag to move the group (or Alt+↑/↓)" : ""
         }`}
       />
       {!collapsed && (
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-0.5">
           {entries.map((e) =>
             e.kind === "row" ? (
-              <SessionRow
+              <Row
                 key={e.session.session_id}
                 session={e.session}
                 now={now}
@@ -787,7 +772,8 @@ function SubGroupBlock({
   const toggle = useGroups((s) => s.toggle);
   const renameRequest = useGroups((s) => s.renameRequest);
   const clearRename = useGroups((s) => s.clearRename);
-  const allMuted = sessions.every((s) => s.muted);
+  const allMuted = areAllMuted(sessions);
+  const count = countReal(sessions);
 
   const rowReorder = (id: string): RowReorder | undefined =>
     reorder && {
@@ -800,14 +786,14 @@ function SubGroupBlock({
     <div
       data-reorder-sub-block={sub.key}
       className={cn(
-        "flex flex-col gap-1.5",
+        "flex flex-col gap-0.5",
         reorder?.draggingSub === sub.key && "opacity-80",
       )}
     >
       <GroupHeading
         nested
         group={sub}
-        count={sessions.length}
+        count={count}
         collapsed={collapsed}
         onToggle={() => toggle(sub.key)}
         allMuted={allMuted}
@@ -826,18 +812,16 @@ function SubGroupBlock({
               }
             : undefined
         }
-        title={`${sub.path}\nThis worktree and its sub-worktrees: ${
-          sessions.length
-        } session${sessions.length === 1 ? "" : "s"} — click to ${
+        title={`${sub.path}\nThis worktree and its sub-worktrees: ${count} session${count === 1 ? "" : "s"} — click to ${
           collapsed ? "expand" : "collapse"
         }, double-click to rename, right-click for group actions${
           reorder ? ", drag to move the group (or Alt+↑/↓)" : ""
         }`}
       />
       {!collapsed && (
-        <div className="ml-1.5 flex flex-col gap-1.5 border-l border-border pl-2">
+        <div className="ml-1.5 flex flex-col gap-0.5 border-l border-border pl-2">
           {sessions.map((s) => (
-            <SessionRow
+            <Row
               key={s.session_id}
               session={s}
               now={now}
@@ -850,6 +834,36 @@ function SubGroupBlock({
       )}
     </div>
   );
+}
+
+/** How many of the rows are sessions, and not terminals without one. */
+function countReal(sessions: Session[]): number {
+  return sessions.filter((s) => !s.bare).length;
+}
+
+/** Whether every session is muted. A terminal without a session can't be. */
+function areAllMuted(sessions: Session[]): boolean {
+  const real = sessions.filter((s) => !s.bare);
+  return real.length > 0 && real.every((s) => s.muted);
+}
+
+/** A row of the list: a session, or a terminal without one. */
+function Row({
+  session,
+  now,
+  relativeTo,
+  showPc,
+  reorder,
+}: {
+  session: Session;
+  now: number;
+  relativeTo: string;
+  showPc: boolean;
+  reorder?: RowReorder;
+}) {
+  const { bare } = session;
+  const common = { session, relativeTo, showPc, reorder };
+  return bare ? <TerminalRow bare={bare} {...common} /> : <SessionRow now={now} {...common} />;
 }
 
 /** Remove these sessions from "Recently ended", each on its own PC. */
@@ -876,9 +890,10 @@ function openGroupMenu(
 ) {
   e.preventDefault();
   e.stopPropagation();
-  // Nothing in the menu could be done while none of its PCs is reachable. The
-  // heading can still be renamed with a double-click.
-  if (sessions.every((s) => s.remote && !s.remote.reachable)) return;
+  const real = sessions.filter((s) => !s.bare);
+  // Nothing in the menu could be done without a session, or while none of the
+  // PCs is reachable. The heading can still be renamed with a double-click.
+  if (real.every((s) => s.remote && !s.remote.reachable)) return;
   // Does not resolve until the menu closes — Windows runs a popup menu in its
   // own message loop. The chosen item acts a moment LATER, on the next
   // event-loop turn, so this resolving says nothing about what was picked; the
@@ -891,8 +906,8 @@ function openGroupMenu(
     groupKey: heading.key,
     label: heading.label,
     renamed: heading.renamed,
-    sessionIds: sessions.filter((s) => !s.remote).map((s) => s.session_id),
-    remoteKeys: sessions.filter((s) => s.remote?.reachable).map((s) => s.session_id),
+    sessionIds: real.filter((s) => !s.remote).map((s) => s.session_id),
+    remoteKeys: real.filter((s) => s.remote?.reachable).map((s) => s.session_id),
   }).catch((err: unknown) => {
     useSessions
       .getState()

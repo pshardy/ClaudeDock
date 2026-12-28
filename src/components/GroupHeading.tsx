@@ -1,18 +1,15 @@
-// The repo heading shared by the session list and the Terminals section: fold
-// arrow, repo or folder icon, label, member count, and the folded "N need you"
-// count. Double-clicking it opens an inline box that renames the heading.
+// A heading in the session list: fold arrow, repo or folder icon, label, member
+// count, and the folded "N need you" count. Double-clicking it opens an inline
+// box that renames the heading.
 //
 // The name is stored in `@/store/groups` under the group key, which is the
-// lowercased repo path in both sections, so a rename shows in both. Whatever
-// differs between the sections arrives as props: the Sessions heading adds a
-// native context menu and the rename request that menu sends. A heading whose
-// group can be dragged gets `dragKey`, which `@/lib/useReorder` looks for. The
-// Terminals heading always has one; the Sessions heading has one only when the
-// "Session order" setting is "manual".
+// lowercased repo path. A heading whose group can be dragged, which needs the
+// "Session order" setting on "manual", gets `dragKey`, which `@/lib/useReorder`
+// looks for.
 //
-// The same heading also names a sub-worktree group inside a repo group in the
-// session list (`nested`). Its key is the parent worktree's lowercased path, so
-// renaming and folding it work the same way and never touch the repo heading.
+// The same heading also names a sub-worktree group inside a repo group
+// (`nested`). Its key is the parent worktree's lowercased path, so renaming and
+// folding it work the same way and never touch the repo heading.
 
 import { useEffect, useState } from "react";
 import {
@@ -59,7 +56,7 @@ export function GroupHeading({
   nested = false,
 }: {
   group: GroupHeader;
-  /** How many members the group shows. */
+  /** How many sessions the group shows. With none, no number is shown. */
   count: number;
   /** How many it has, when a filter hides some of them. */
   total?: number;
@@ -93,8 +90,8 @@ export function GroupHeading({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
 
-  // `buildGroups` and `buildTermGroups` already resolved the user's name
-  // against the folder's, so the heading never has to decide that twice.
+  // `buildGroups` already resolved the user's name against the folder's, so the
+  // heading never has to decide that twice.
   const label = group.label;
   const Chevron = collapsed ? ChevronRight : ChevronDown;
   // A repo and a loose folder are different things to be working in, and the
@@ -181,7 +178,7 @@ export function GroupHeading({
         <span className="min-w-0 truncate opacity-70">{group.qualifier}</span>
       )}
       <span className="shrink-0 tabular-nums">
-        {total != null && total !== count ? `${count} of ${total}` : count}
+        {total != null && total !== count ? `${count} of ${total}` : count || null}
       </span>
       {pc === "mixed" ? (
         <span title="Its sessions run on several PCs" className="shrink-0">

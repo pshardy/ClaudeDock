@@ -1,6 +1,5 @@
-// The promote and close actions of a dock terminal, shared by the terminal row
-// in the Terminals section and the session row of the Claude session running
-// inside that terminal. Both rows show the same two hover buttons.
+// The promote and close actions of a dock terminal, shared by the row of the
+// Claude session that runs in it and the row of a terminal without a session.
 //
 // Both actions end the shell and anything running in it, so each one first
 // asks for confirmation in the panel's popover (see ConfirmPopover), which
@@ -11,9 +10,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { anchorOf, askConfirm } from "@/store/confirm";
 import { useSessions } from "@/store/sessions";
 
-/** Terminal ids with a promote in flight or done. The set is shared because two
- *  rows can promote one terminal: its row in the Terminals section and the row
- *  of the session running inside it. Ids are never reused, so an id stays here
+/** Terminal ids with a promote in flight or done. The set is shared because
+ *  a terminal's row is replaced when a session starts or ends in it. Ids are
+ *  never reused, so an id stays here
  *  after a successful promote. It is removed on failure, so a retry works. */
 const promoting = new Set<string>();
 
@@ -67,11 +66,10 @@ export function useTerminalActions(
   // running session (claude --resume) in the new window; a bare shell just
   // reopens in its folder.
   //
-  // The `promoting` set guards against a double-click, or a click on each of the
-  // two rows, firing two promotes. That would spawn two windows and resume the
-  // same session twice, which puts two writers on one transcript. The set is
-  // checked again after the confirmation, because the other row may have
-  // promoted the terminal while it was open.
+  // The `promoting` set guards against a double-click firing two promotes. That
+  // would spawn two windows and resume the same session twice, which puts two
+  // writers on one transcript. The set is checked again after the confirmation,
+  // because an earlier click may have promoted the terminal while it was open.
   const promote = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (promoting.has(termId)) return;

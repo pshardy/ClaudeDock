@@ -15,7 +15,7 @@ Claude Dock must be running for either to work.
 
 ## What a dock terminal is
 
-A dock terminal is a PowerShell running in a pseudo-terminal that Claude Dock owns. It appears as a row in the dock's terminal list, and the dock's terminal window shows its output. Opening one through this API does exactly what the dock's "new terminal" button does. The only difference is what gets typed: the button types `claude`, and the API types the caller's command.
+A dock terminal is a PowerShell running in a pseudo-terminal that Claude Dock owns. The dock's terminal window shows its output. In the dock's panel, the Claude session that runs in it has a row, or the terminal itself while no session does. Opening one through this API does exactly what the dock's "new terminal" button does. The only difference is what gets typed: the button types `claude`, and the API types the caller's command.
 
 Rules that follow from this:
 

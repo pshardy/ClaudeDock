@@ -1,5 +1,5 @@
 // Embedded terminals: ConPTY shells owned by ClaudeDock, rendered by xterm.js
-// in the "terminal" viewport window, managed from the panel's Terminals list.
+// in the "terminal" viewport window, and listed in the panel with the sessions.
 //
 // Why this exists: standalone terminal windows can't be focused reliably
 // (Windows Terminal adopts ConPTY shells with no PID linkage to its frame), and
@@ -118,6 +118,9 @@ pub struct TermInfo {
     /// dock on another PC decides its size (see `size`). `None` otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imposed_size: Option<size::Grid>,
+    /// Whether it was opened to run Claude. The panel marks such a terminal as
+    /// a problem while no session runs in it.
+    pub for_claude: bool,
 }
 
 /// The visible rects of the viewport and the panel, recorded the last time
@@ -168,11 +171,14 @@ struct TermMeta {
     linked: bool,
     /// The viewport and panel rects of `ViewportMemory`, each as x, y, w, h.
     geometry: Option<[[i32; 4]; 2]>,
-    /// The terminal's position in the panel's row order.
+    /// The terminal's position in `TermState::order`.
     order: usize,
     selected: bool,
     /// Set for a terminal that a program opened through the control API.
     tool: Option<ToolMark>,
+    /// `TermInfo::for_claude`. `None` in the meta of a dock from before
+    /// 2026-12-28.
+    for_claude: Option<bool>,
 }
 
 /// Marks a terminal that a program opened through the control API. Programs may
@@ -230,6 +236,7 @@ impl TermMeta {
             order,
             selected,
             tool: t.tool.clone(),
+            for_claude: Some(t.info.for_claude),
         }
     }
 
@@ -253,11 +260,26 @@ pub enum Startup<'a> {
     Command(&'a str),
 }
 
+impl Startup<'_> {
+    /// Whether this starts Claude. A command counts when its program is
+    /// `claude`, not when it is a script that may start it.
+    fn runs_claude(&self) -> bool {
+        match self {
+            Startup::Shell => false,
+            Startup::Claude { .. } => true,
+            Startup::Command(line) => {
+                let program = line.trim_start_matches(['&', ' ']).split_whitespace().next().unwrap_or("");
+                let name = program.trim_matches(['"', '\'']).rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+                matches!(name.as_str(), "claude" | "claude.exe" | "claude.cmd")
+            }
+        }
+    }
+}
+
 struct TermState {
     terms: HashMap<String, Term>,
     /// Display order of the keys in `terms`, newest appended. `HashMap` has no
-    /// order of its own, so this is where the panel's row order lives; the user
-    /// rewrites it by dragging rows. `payload()` is the only reader.
+    /// order of its own.
     order: Vec<String>,
     /// The terminal the viewport shows: a key of `terms`, or the key of a
     /// terminal on another PC (`remote::view_key`).
@@ -391,6 +413,7 @@ impl TermManager {
                     exit_code: e.exit_code,
                     linked: meta.linked,
                     imposed_size: None,
+                    for_claude: meta.for_claude.unwrap_or(meta.tool.is_none()),
                 };
                 let term = Term { info, host: host.clone(), geometry: meta.geometry(), sent_meta: Some(e.meta), size: Default::default(), tool: meta.tool.clone(), typing: Default::default() };
                 found.push((meta, term));
@@ -694,6 +717,7 @@ impl TermManager {
             exit_code: None,
             linked: true,
             imposed_size: None,
+            for_claude: startup.runs_claude(),
         };
         {
             // Same-folder terminals (the common quick-session pattern) get a
@@ -727,6 +751,7 @@ impl TermManager {
             order: usize::MAX,
             selected: false,
             tool: mark.clone(),
+            for_claude: Some(info.for_claude),
         };
         let meta = serde_json::to_value(&meta).unwrap_or_default();
         let shell_pid = host.spawn(&id, &shell, &cwd, shell_env(&id, env), START_ROWS, START_COLS, meta.clone())?;
@@ -984,6 +1009,7 @@ impl TermManager {
         terminals
             .into_iter()
             .map(|t| crate::remote::proto::RemoteTerm {
+                for_claude: t.for_claude,
                 imposed_size: st.terms.get(&t.id).and_then(|x| x.size.imposed_on(ViewerId::Remote(viewer))),
                 id: t.id,
                 title: t.title,
@@ -1126,21 +1152,6 @@ impl TermManager {
         }
         self.emit(app);
         Ok(())
-    }
-
-    /// Replace the panel's row order with `ids`. The panel sends the whole order
-    /// because a group drag moves several terminals at once. See `merge_order`
-    /// for how ids that are unknown or missing are handled.
-    pub fn set_order<R: Runtime>(&self, app: &AppHandle<R>, ids: &[String]) {
-        {
-            let mut st = self.lock();
-            let next = merge_order(&st.order, ids);
-            if next == st.order {
-                return;
-            }
-            st.order = next;
-        }
-        self.emit(app);
     }
 
     pub fn payload(&self) -> TerminalsPayload {
@@ -1896,52 +1907,22 @@ fn default_title(cwd: &str) -> String {
         .to_string()
 }
 
-/// The new row order from `current` and the order the panel asked for. Ids in
-/// `requested` that are open keep the requested order; unknown or repeated ids
-/// are dropped. Open terminals the request left out, such as one created while
-/// a drag was running, are appended in their current relative order, so a
-/// stale request can never hide a terminal.
-fn merge_order(current: &[String], requested: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(current.len());
-    for id in requested {
-        if current.contains(id) && !out.contains(id) {
-            out.push(id.clone());
-        }
-    }
-    for id in current {
-        if !out.contains(id) {
-            out.push(id.clone());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // -- merge_order --------------------------------------------------------
-
-    fn ids(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
+    // -- Startup::runs_claude -------------------------------------------------
 
     #[test]
-    fn merge_order_takes_a_full_permutation() {
-        let got = merge_order(&ids(&["a", "b", "c"]), &ids(&["c", "a", "b"]));
-        assert_eq!(got, ids(&["c", "a", "b"]));
-    }
-
-    #[test]
-    fn merge_order_drops_unknown_and_repeated_ids() {
-        let got = merge_order(&ids(&["a", "b"]), &ids(&["b", "gone", "b", "a"]));
-        assert_eq!(got, ids(&["b", "a"]));
-    }
-
-    #[test]
-    fn merge_order_appends_terminals_the_request_left_out() {
-        let got = merge_order(&ids(&["a", "b", "new1", "new2"]), &ids(&["b", "a"]));
-        assert_eq!(got, ids(&["b", "a", "new1", "new2"]));
+    fn only_a_command_whose_program_is_claude_runs_claude() {
+        for line in ["claude", "claude --resume x", r#"& "C:\bin\claude.exe" -c"#, "Claude.cmd"] {
+            assert!(Startup::Command(line).runs_claude(), "{line}");
+        }
+        for line in ["npm run dev", "python claude.py", "echo claude", ""] {
+            assert!(!Startup::Command(line).runs_claude(), "{line}");
+        }
+        assert!(Startup::Claude { resume: None }.runs_claude());
+        assert!(!Startup::Shell.runs_claude());
     }
 
     // -- attended (toast-suppression core) -----------------------------------
@@ -2097,6 +2078,7 @@ mod tests {
             geometry: Some([[10, 20, 800, 600], [0, 0, 300, 900]]),
             order: 3,
             selected: true,
+            for_claude: Some(true),
             tool: Some(ToolMark { key: Some("job-7".into()) }),
         };
         let back: TermMeta = serde_json::from_value(serde_json::to_value(&meta).unwrap()).unwrap();

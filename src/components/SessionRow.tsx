@@ -16,36 +16,38 @@
 //     waiting (the notification/question text), the submitted prompt while
 //     working, the last reply once finished. With several sessions in one repo
 //     this line is the only thing that tells them apart.
-//   - HOW LONG? The status badge carries the time — "Needs you 14m" / "Working
-//     8m" from the backend's transition stamp, the triage signal for which row
-//     to attend first. The word rides the badge so the meta line below doesn't
-//     repeat it (and, at the default width, doesn't collide with it).
+//   - HOW LONG? The time at the right end of the first line: how long it has
+//     been waiting or working, else how long ago something last happened.
 //   - HOW FULL? The model + context fill from the session's status line
 //     ("Fable 5 · ctx 72%"), dimmed once the report is stale (it only ticks
 //     mid-turn). Amber/red thresholds mirror the usage strip. Both show only
 //     when the "Show model and context" setting is on, except that a context
 //     fill of 90% or more always shows. The meta line is left out when nothing
-//     remains on it, so a session at the repo root takes two lines.
-// "Recently ended" tombstones render dimmed with an "ended Xm ago" label in
-// place of the live badge; they stay clickable (the IDE window may still be
-// open) but lose the mute menu.
+//     remains on it.
+// The state is the dot at the left. Only "Needs you" is also written out, and
+// such a row has an amber background. The name of an idle session is dimmer than
+// the others. The icon of the program that the session runs in follows the
+// name, except for a dock terminal, where most sessions run.
+// "Recently ended" tombstones render dimmed with "ended Xm" in place of the
+// time; they stay clickable (the IDE window may still be open) but lose the mute
+// menu.
 //
 // When the "Session order" setting is "manual", SessionList passes `reorder`.
 // The row then marks itself with `data-reorder-item` so the list's drag can name
 // it, and hands Alt+Up/Down to `reorder.onMove`. The list owns the drag itself
 // and swallows the click that ends one, so `activate` never sees it.
 //
-// A session running in a dock terminal acts as a second row for that terminal.
-// It is highlighted while its terminal is the one shown in the viewport, and on
-// hover it shows the same promote and close buttons as the terminal row, at the
-// right end of the title line.
+// A session running in a dock terminal is highlighted while its terminal is the
+// one shown in the viewport. On hover, the buttons that promote and close the
+// terminal take the place of the time.
 //
 // A session on another PC (`session.remote`) has that PC's name in its color on
 // the meta line and an edge in the same color. Under a heading that already
-// names the PC, only the edge remains. A click shows its terminal here, and a
-// session outside a dock terminal can't be opened. While the PC isn't reachable,
-// the row is dimmed and shows when it was last heard from. Its actions go to
-// that PC's dock, so none of them uses a window handle or a folder here.
+// names the PC, only the edge remains. A session on this PC has neither. A click
+// shows its terminal here, and a session outside a dock terminal can't be
+// opened. While the PC isn't reachable, the row is dimmed and shows when it was
+// last heard from. Its actions go to that PC's dock, so none of them uses a
+// window handle or a folder here.
 //
 // A job that the session has on another PC gets a line of its own with an arrow.
 //
@@ -67,10 +69,9 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
-import { PaddedTime, StatusBadge } from "./StatusBadge";
+import { OFF_HOVER, ON_HOVER, rowClass, STATES, StatusDot, TerminalButtons } from "./RowParts";
 import { WhereLabel } from "./WhereLabel";
 import { PcEdge, PcLabel } from "./PcLabel";
-import { renameRemote } from "./RemoteTerminals";
 import { cn } from "@/lib/utils";
 import {
   duration,
@@ -80,13 +81,13 @@ import {
   shortPath,
 } from "@/lib/format";
 import { jobLines, jobStatus } from "@/lib/jobs";
+import { renameRemote } from "@/lib/renameRemote";
 import { markOf } from "@/lib/remoteSessions";
 import { useRemote } from "@/store/remote";
 import { useSessions } from "@/store/sessions";
 import { useSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
 import { useTerminalActions } from "@/lib/useTerminalActions";
-import { TerminalActionButtons } from "./TerminalRow";
 import type { Session } from "@/types";
 
 /** After this long without a status-line report, model/ctx read as stale and
@@ -128,7 +129,8 @@ export function SessionRow({
 }: {
   session: Session;
   now: number;
-  /** Name the PC the session runs on, because no heading above says it. */
+  /** Name the other PC that the session runs on, because no heading above says
+   *  it. */
   showPc?: boolean;
   /** The group's repo root, when the row renders under one. The meta line then
    *  shows only the part of the cwd below it — usually nothing, since most
@@ -207,10 +209,8 @@ export function SessionRow({
         ? session.current_task
         : (session.last_reply ?? session.current_task);
 
-  // The time shown beside the status, with no state word: how long it's been in
-  // the state that matters (waiting/working), else plain recency. The word lives
-  // on the badge (or the "ended" tag), so a "waiting" here never sits next to a
-  // "Needs you" badge. Ended rows carry their own "ended Xm ago" in the badge slot.
+  // The time at the right, with no state word: how long it's been in
+  // the state that matters (waiting/working), else plain recency.
   const timeLabel =
     (session.activity === "waiting" ||
       session.activity === "busy" ||
@@ -218,7 +218,7 @@ export function SessionRow({
     session.activity_since != null
       ? duration(session.activity_since, now)
       : stamp != null
-        ? relativeTime(stamp, now)
+        ? duration(stamp, now)
         : null;
 
   const ctx =
@@ -232,7 +232,16 @@ export function SessionRow({
   const metaCtx = ctx != null && (showModel || ctx >= 90) ? ctx : null;
   const metaAgents = session.agents > 0 && !ended ? session.agents : null;
 
+  const state = STATES[session.activity];
+  const dot = ended
+    ? { color: "bg-slate-700", pulse: false, hint: "Ended" }
+    : away
+      ? { color: "bg-slate-700", pulse: false, hint: `${remote.mark.name} isn't reachable` }
+      : { color: state.dot, pulse: state.pulse, hint: state.hint };
+  const needsYou = !ended && !away && session.activity === "waiting";
+
   const tooltip = [
+    ended || away ? null : state.hint,
     session.cwd,
     remote ? `On ${remote.mark.name}${away ? ", which isn't reachable" : ""}` : null,
     session.worktree
@@ -404,54 +413,21 @@ export function SessionRow({
       }}
       title={tooltip}
       className={cn(
-        "group flex items-center gap-3 rounded-lg border border-border/60 px-3 py-2.5 transition-colors",
-        clickable
-          ? "cursor-pointer hover:border-border hover:bg-accent"
-          : "cursor-default",
-        (clickable || reorder) &&
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        reorder && "touch-none select-none",
-        // Muted and ended rows read as dialed-down at a glance.
-        (session.muted || ended || away) && "opacity-60",
-        selected && "border-border bg-accent",
-        remote && "relative overflow-hidden",
-        reorder?.dragging && "border-ring bg-accent opacity-80 shadow-lg",
+        rowClass({
+          clickable,
+          focusable: clickable || reorder != null,
+          selected,
+          // Muted and ended rows read as dialed-down at a glance.
+          dimmed: session.muted || ended || away,
+          remote: remote != null,
+          movable: reorder != null,
+          dragging: reorder?.dragging ?? false,
+        }),
+        needsYou && !selected && "bg-amber-400/10",
       )}
     >
       {remote && <PcEdge color={remote.mark.color} />}
-      {/* The row is `items-center`, which would float a lone icon between the
-          title and the lines under it. `self-start` pins this column to the top
-          instead, and `pt-0.5` centres the 16px icon on the 20px title line, so
-          the host icon reads as belonging to the name. Anything stacked below it
-          then lines up with the metadata line. */}
-      <div className="flex shrink-0 flex-col items-center gap-1 self-start pt-0.5">
-        <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        {/* Only when this session carries its OWN answer, not when it happens to
-            agree with the Plan review setting. The icon says which way it is set,
-            so an override that switches plan review off doesn't read as "on". */}
-        {session.plan_review != null && !ended && (
-          <span
-            title={
-              session.plan_review
-                ? "Plans open in a window for this session, overriding the Plan window setting. Right-click to change."
-                : "Plans are answered in this session's terminal, overriding the Plan window setting. Right-click to change."
-            }
-            className="text-muted-foreground"
-          >
-            {session.plan_review ? (
-              <FileText
-                className="h-3.5 w-3.5"
-                aria-label="Plan window overridden: opens in a window"
-              />
-            ) : (
-              <FileX
-                className="h-3.5 w-3.5"
-                aria-label="Plan window overridden: answered in its terminal"
-              />
-            )}
-          </span>
-        )}
-      </div>
+      <StatusDot {...dot} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           {editing ? (
@@ -478,40 +454,90 @@ export function SessionRow({
                 if (!ended && !away) startRename();
               }}
               title={ended ? displayName : `${displayName} — double-click to rename`}
-              className="truncate text-xs font-medium text-foreground"
+              className={cn(
+                "truncate text-xs font-medium",
+                session.activity === "idle" ? "text-foreground/70" : "text-foreground",
+              )}
             >
               {displayName}
             </span>
           )}
-          {managed && !editing && !away && (
-            // The buttons are 20px tall and the title line is 16px. The -2px
-            // margins let them overlap the row's padding, so showing them on
-            // hover does not change the row's height. They also show while the
-            // row or a button has keyboard focus. Focus left on the row by a
-            // mouse click is not keyboard focus, so it does not keep them shown.
-            <div className="-my-0.5 ml-auto hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-visible:flex group-has-[:focus-visible]:flex">
-              <TerminalActionButtons
-                alive={termAlive}
-                promote={remote ? undefined : termActions.promote}
-                close={termActions.close}
-              />
-            </div>
+          {session.host !== "Dock" && !editing && (
+            <Icon className="h-3 w-3 shrink-0 text-muted-foreground" aria-label={session.host} />
           )}
-          {clickable && !managed && !editing && (
-            <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+          {!editing && (
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
+              {/* Only when this session carries its OWN answer, not when it
+                  happens to agree with the Plan review setting. The icon says
+                  which way it is set, so an override that switches plan review
+                  off doesn't read as "on". */}
+              {session.plan_review != null && !ended && (
+                <span
+                  title={
+                    session.plan_review
+                      ? "Plans open in a window for this session, overriding the Plan window setting. Right-click to change."
+                      : "Plans are answered in this session's terminal, overriding the Plan window setting. Right-click to change."
+                  }
+                >
+                  {session.plan_review ? (
+                    <FileText className="h-3 w-3" aria-label="Plan window overridden: opens in a window" />
+                  ) : (
+                    <FileX className="h-3 w-3" aria-label="Plan window overridden: answered in its terminal" />
+                  )}
+                </span>
+              )}
+              {session.muted && !ended && (
+                <span title="Notifications muted — right-click to unmute">
+                  <BellOff className="h-3 w-3" aria-label="Notifications muted" />
+                </span>
+              )}
+              {needsYou && <span className="font-medium text-amber-300">{state.label}</span>}
+              {ended ? (
+                <span className="tabular-nums">ended {relativeTime(session.ended_at ?? now, now)}</span>
+              ) : away ? (
+                <span className="font-medium">Not reachable</span>
+              ) : (
+                <>
+                  <span className={cn("tabular-nums", clickable && OFF_HOVER)}>{timeLabel}</span>
+                  {managed ? (
+                    <TerminalButtons
+                      alive={termAlive}
+                      promote={remote ? undefined : termActions.promote}
+                      close={termActions.close}
+                    />
+                  ) : (
+                    clickable && (
+                      <span className={ON_HOVER}>
+                        <ExternalLink className="h-3 w-3" aria-hidden />
+                      </span>
+                    )
+                  )}
+                </>
+              )}
+            </span>
           )}
         </div>
+        {detail && (
+          <div
+            className={cn(
+              "mt-0.5 truncate text-xs",
+              !ended && session.activity === "waiting"
+                ? "text-amber-200/90"
+                : "text-muted-foreground",
+            )}
+          >
+            {detail}
+          </div>
+        )}
         {/* overflow-hidden is the hard stop: the path truncates (it has min-w-0,
             so it can shrink to ellipsis), and anything still over budget clips
-            at this box rather than painting across the status badge. Under a
+            at this box. Under a
             repo heading the path is the subfolder the session runs in, and
             empty for the common case of running at the root. */}
-        {(showPc || away || loc.worktree || where || metaModel || metaCtx != null || metaAgents != null) && (
+        {((showPc && remote) || away || loc.worktree || where || metaModel || metaCtx != null || metaAgents != null) && (
           <div className="mt-0.5 flex items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
             {[
-              showPc && (
-                <PcLabel key="pc" mark={remote?.mark} name={thisPc} className="shrink-0" />
-              ),
+              showPc && remote && <PcLabel key="pc" mark={remote.mark} className="shrink-0" />,
               away && remote.lastContact != null && (
                 <span key="contact" className="shrink-0">
                   last contact {relativeTime(remote.lastContact, now)}
@@ -556,18 +582,6 @@ export function SessionRow({
               )}
           </div>
         )}
-        {detail && (
-          <div
-            className={cn(
-              "mt-0.5 truncate text-xs",
-              !ended && session.activity === "waiting"
-                ? "text-amber-200/90"
-                : "text-muted-foreground",
-            )}
-          >
-            {detail}
-          </div>
-        )}
         {jobs.map(({ pc, jobs: [first, ...more] }) => (
           <div
             key={pc?.id ?? ""}
@@ -583,25 +597,6 @@ export function SessionRow({
           </div>
         ))}
       </div>
-      {session.muted && !ended && (
-        <span
-          title="Notifications muted — right-click to unmute"
-          className="shrink-0 text-muted-foreground"
-        >
-          <BellOff className="h-3.5 w-3.5" aria-label="Notifications muted" />
-        </span>
-      )}
-      {ended ? (
-        <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
-          ended <PaddedTime label={relativeTime(session.ended_at ?? now, now)} />
-        </span>
-      ) : away ? (
-        <span className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">
-          Not reachable
-        </span>
-      ) : (
-        <StatusBadge activity={session.activity} detail={timeLabel} />
-      )}
     </div>
   );
 

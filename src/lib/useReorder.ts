@@ -1,5 +1,5 @@
-// Drag-to-reorder for a list of repo groups, shared by the Terminals section
-// and the session list (when the "Session order" setting is "manual").
+// Drag-to-reorder for the repo groups of the session list, when the "Session
+// order" setting is "manual".
 //
 // A row can be dragged up and down inside its group, and a heading can be
 // dragged to move its whole group. Alt+Up/Down does the same from the
@@ -36,7 +36,7 @@ import { moveItem } from "@/lib/grouping";
 
 /** How far (px) the pointer must travel vertically with the button held
  *  before a press becomes a drag instead of a click. */
-export const DRAG_THRESHOLD = 8;
+const DRAG_THRESHOLD = 8;
 
 /** A press on a row or a heading that may become a reorder drag. `from` is
  *  the item's index among the items it can move among: for a row in a

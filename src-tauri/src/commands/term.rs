@@ -111,15 +111,6 @@ pub fn term_rename(
     mgr.rename(&app, &id, &title)
 }
 
-/// Replace the panel's terminal order with `ids`. The panel sends the whole
-/// order after a row drag, a group drag, or an Alt+Up/Down move, because a
-/// group move shifts several terminals at once. Unknown ids are ignored, and
-/// open terminals missing from `ids` keep a place at the end.
-#[tauri::command]
-pub fn term_set_order(app: AppHandle, mgr: State<'_, TermManager>, ids: Vec<String>) {
-    mgr.set_order(&app, &ids);
-}
-
 /// Promote a terminal to a standalone OS terminal that outlives Claude Dock,
 /// then drop it from the dock. A live ConPTY can't be migrated between
 /// processes, so this is a resume hand-off: the standalone terminal re-attaches

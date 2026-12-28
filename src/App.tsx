@@ -20,13 +20,11 @@ import { ConfirmPopover } from "@/components/ConfirmPopover";
 import { ConsentDialog } from "@/components/ConsentDialog";
 import { NavButtons } from "@/components/NavButtons";
 import { PcStrip } from "@/components/PcStrip";
-import { TerminalSection } from "@/components/TerminalSection";
 import { UsageStrip } from "@/components/UsageStrip";
 import { useGroups } from "@/store/groups";
 import { useNav } from "@/store/nav";
 import { useUnseen } from "@/lib/useUnseen";
 import { useOpenAskedPc, useRemoteSync } from "@/store/remote";
-import { useSections } from "@/store/sections";
 import { useSessions } from "@/store/sessions";
 import { useSettings, useSettingsSync, updateSettings } from "@/store/settings";
 import { useTerminals } from "@/store/terminals";
@@ -45,7 +43,6 @@ function App() {
   const setUsage = useUsage((s) => s.setUsage);
   const setTerminals = useTerminals((s) => s.setPayload);
   const setNav = useNav((s) => s.setNav);
-  const termsFirst = useSections((s) => (s.preview ?? s.order)[0] === "terminals");
 
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -330,15 +327,7 @@ function App() {
       <UsageStrip />
       <PcStrip />
 
-      {/* The user's section order, or the order on screen while a header drag
-          runs. Terminals renders in one of two slots, so swapping the sections
-          remounts Terminals and never moves the Sessions DOM node. Moving that
-          node would reset the scroll position of the session list and drop
-          focus from it. Terminals keeps its state in stores, so a remount
-          loses little. */}
-      {termsFirst && <TerminalSection key="terminals-top" />}
       <SessionList />
-      {!termsFirst && <TerminalSection key="terminals-bottom" />}
 
       {focusError && (
         <div

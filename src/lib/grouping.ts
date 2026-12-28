@@ -23,8 +23,7 @@
 // `network-tests`. A sub-group forms when a parent worktree and its
 // sub-worktrees hold two or more sessions in total, even if all of them run in
 // the same worktree. A session that would be alone in its sub-group stays a
-// plain row, as does every session in the main checkout. Sub-groups exist in
-// the session list only; terminals stay flat.
+// plain row, as does every session in the main checkout.
 // A sub-group's rows always sit together, at the slot of its first member
 // (`clusterRows`), so it sits where its most urgent session would sit.
 //
@@ -52,7 +51,7 @@
 // pushes the rows below down.
 
 import { basename, parentPath } from "@/lib/format";
-import type { Activity, Session, TermInfo } from "@/types";
+import type { Activity, Session } from "@/types";
 
 /** Sort weight per activity: what needs you first, what is done last. */
 export const PRIORITY: Record<Activity, number> = {
@@ -91,9 +90,7 @@ export function compareSessions(a: Session, b: Session): number {
   return a.session_id.localeCompare(b.session_id);
 }
 
-/** What a repo heading shows, shared by the session groups and the terminal
- *  groups. Both key on the same lowercased path, so a name the user gives a
- *  repo applies to its heading in both sections. */
+/** What a repo heading shows, for a repo group and for a sub-group in it. */
 export interface GroupHeader {
   /** Lowercased path. The identity the fold state and the freeze both key on;
    *  Windows spells the same path in several cases. */
@@ -265,7 +262,8 @@ function placeOf(
 /** Find the sub-groups of one repo group and fill `subs` and `subOf`. A
  *  session's nest key is its worktree's parent, or the worktree itself when it
  *  has no parent. A nest key becomes a sub-group when two or more sessions
- *  share it, whether or not they run in the same worktree. */
+ *  share it, whether or not they run in the same worktree. A terminal without a
+ *  session counts here like a session, because it is a row as well. */
 function findSubs(g: SessionGroup, names: Record<string, string>) {
   const countByNest = new Map<string, number>();
   const nestPath = new Map<string, string>();
@@ -333,49 +331,6 @@ export function buildGroups(
   }
   qualifyLabels(groups);
   return groups;
-}
-
-/** One repo's worth of dock terminals, as the Terminals section renders it. */
-export interface TermGroup extends GroupHeader {
-  /** Members, in the user's manual order. */
-  terms: TermInfo[];
-}
-
-/** Group the dock terminals by repo. Unlike sessions, terminals follow the
- *  user's manual order, which Rust owns: a group sits where its first terminal
- *  sits in `terms`, and members keep their relative order. Nothing here
- *  reorders by urgency.
- *
- *  `waitingIds` holds the ids of terminals whose hosted Claude session is
- *  waiting, so a folded heading can still show that count. */
-export function buildTermGroups(
-  terms: TermInfo[],
-  names: Record<string, string>,
-  waitingIds: ReadonlySet<string>,
-): TermGroup[] {
-  const by = new Map<string, TermGroup>();
-  for (const t of terms) {
-    const path = t.repo_root ?? t.cwd;
-    const key = path.toLowerCase();
-    let g = by.get(key);
-    if (!g) {
-      g = { ...makeHeader(path, t.repo_root != null, names), terms: [] };
-      by.set(key, g);
-    }
-    g.terms.push(t);
-    if (waitingIds.has(t.id)) g.waiting += 1;
-  }
-  // A Map iterates in insertion order, which is first-member order here.
-  const groups = [...by.values()];
-  qualifyLabels(groups);
-  return groups;
-}
-
-/** The flat terminal order that `term_set_order` takes: each group's members
- *  in turn. This also makes the order contiguous when Rust's order had a
- *  group's terminals spread out, such as A1, B1, A2. */
-export function flattenGroups(groups: TermGroup[]): string[] {
-  return groups.flatMap((g) => g.terms.map((t) => t.id));
 }
 
 /** `items` with the element at `from` moved to index `to`. */

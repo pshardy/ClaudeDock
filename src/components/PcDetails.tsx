@@ -1,10 +1,9 @@
-// The details of a PC: its jobs, and how busy it is, with one bar for each
-// graphics card, the processor and the memory. The numbers are asked for every
-// few seconds while they are shown. The dock on that PC measures only when it is
-// asked, so closed details cost nothing.
+// The details of a PC, in a box below the PC line: how busy it is, with one meter
+// for each graphics card, the processor and the memory, and then its jobs. The
+// numbers are asked for every few seconds while they are shown. The dock on that
+// PC measures only when it is asked, so closed details cost nothing.
 
 import { invoke } from "@tauri-apps/api/core";
-import { X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { isFailed, jobStatus } from "@/lib/jobs";
 import { cn } from "@/lib/utils";
@@ -15,28 +14,49 @@ const EVERY_MS = 3000;
  *  how soon the numbers are back. */
 const PAUSED_MS = 1000;
 
-/** `pc` is empty for this PC. While it is away, `jobs` are the last known ones. */
-export function PcDetails({ pc, jobs, away }: { pc: string; jobs: Job[]; away: boolean }) {
+/** `pc` is empty for this PC. While it is away, `jobs` are the last known ones.
+ *  `error` tells why it can't be reached. */
+export function PcDetails({
+  pc,
+  jobs,
+  away,
+  error,
+}: {
+  pc: string;
+  jobs: Job[];
+  away: boolean;
+  error: string | null;
+}) {
   const failed = jobs.filter(isFailed);
   return (
-    <div className="flex flex-col gap-0.5 py-1 pl-5 pr-1 text-[11px]">
-      {failed.length > 1 && (
-        <button
-          type="button"
-          onClick={() => clear(pc, failed)}
-          title="Remove the failed jobs from this list. The jobs themselves stay as they are."
-          className="self-end rounded px-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          Clear all failed
-        </button>
-      )}
-      {[...failed, ...jobs.filter((j) => !isFailed(j))].map((j) => (
-        <JobRow key={j.id} pc={pc} job={j} away={away} />
-      ))}
+    <div className="mx-2 mb-2 mt-0.5 flex max-h-[40vh] flex-col gap-3 overflow-y-auto rounded-md bg-accent/60 p-3 text-[11px] leading-4">
+      {/* The reason can come from ssh, and is what helps to fix a new setup. */}
+      {error && <p className="break-words text-muted-foreground">{error}</p>}
       {!away && <Load pc={pc} />}
+      {jobs.length > 0 && (
+        <div className="flex flex-col gap-2.5">
+          {[...failed, ...jobs.filter((j) => !isFailed(j))].map((j) => (
+            <JobRow key={j.id} pc={pc} job={j} away={away} />
+          ))}
+          {failed.length > 1 && (
+            <button
+              type="button"
+              onClick={() => clear(pc, failed)}
+              title="Remove the failed jobs from this list. The jobs themselves stay as they are."
+              className={cn(CLEAR, "self-end")}
+            >
+              Clear all failed
+            </button>
+          )}
+        </div>
+      )}
+      {away && !error && jobs.length === 0 && <p className="text-muted-foreground">Connecting…</p>}
     </div>
   );
 }
+
+const CLEAR =
+  "shrink-0 rounded text-muted-foreground transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
 function clear(pc: string, jobs: Job[]) {
   void invoke("job_clear", { pc, ids: jobs.map((j) => j.id) }).catch(() => {});
@@ -46,32 +66,43 @@ function JobRow({ pc, job, away }: { pc: string; job: Job; away: boolean }) {
   const failed = isFailed(job);
   const about = [job.by, job.card && `on ${job.card}`, job.timing && "measures time"].filter(Boolean).join(" · ");
   return (
-    <div className={cn("flex items-start gap-2 py-0.5", away && "opacity-60")} title={[job.name, about, job.reason].filter(Boolean).join("\n")}>
-      <span
-        className={cn(
-          "mt-1 h-[7px] w-[7px] shrink-0 rounded-full",
-          failed ? "bg-red-400" : job.state === "running" ? "bg-emerald-400" : "bg-slate-400",
-        )}
-      />
+    <div
+      className={cn("flex gap-2.5", away && "opacity-60")}
+      title={[job.name, about, job.reason].filter(Boolean).join("\n")}
+    >
+      <span className="flex h-4 shrink-0 items-center">
+        <span
+          className={cn(
+            "h-2 w-2 rounded-full",
+            failed ? "bg-red-400" : job.state === "running" ? "bg-emerald-400" : "bg-slate-500",
+          )}
+        />
+      </span>
       <div className="min-w-0 flex-1">
-        <div className="truncate font-medium">{job.name}</div>
-        {about && <div className="truncate text-muted-foreground">{about}</div>}
+        <div className="flex items-baseline gap-2">
+          <span className="min-w-0 flex-1 truncate text-xs font-medium">{job.name}</span>
+          <span className="max-w-[50%] shrink-0 truncate tabular-nums text-muted-foreground">
+            {away && !failed ? `last seen ${job.state}` : jobStatus(job, Date.now())}
+          </span>
+        </div>
+        {(about || failed) && (
+          <div className="flex items-baseline gap-2 text-muted-foreground">
+            <span className="min-w-0 flex-1 truncate">{about}</span>
+            {failed && (
+              <button
+                type="button"
+                onClick={() => clear(pc, [job])}
+                title="Remove this failed job from the list"
+                aria-label={`Clear ${job.name}`}
+                className={CLEAR}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
         {failed && job.reason && <div className="line-clamp-2 break-words text-red-300">{job.reason}</div>}
       </div>
-      <span className="max-w-[45%] shrink-0 truncate tabular-nums text-muted-foreground">
-        {away && !failed ? `last seen ${job.state}` : jobStatus(job, Date.now())}
-      </span>
-      {failed && (
-        <button
-          type="button"
-          onClick={() => clear(pc, [job])}
-          title="Remove this failed job from the list"
-          aria-label={`Clear ${job.name}`}
-          className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <X className="h-3 w-3" />
-        </button>
-      )}
     </div>
   );
 }
@@ -107,45 +138,66 @@ function Load({ pc }: { pc: string }) {
     };
   }, [pc]);
 
-  if (error) return <p className="py-0.5 text-muted-foreground">{error}</p>;
-  if (!load) return <p className="py-0.5 text-muted-foreground">Reading…</p>;
+  if (error) return <p className="text-muted-foreground">{error}</p>;
+  if (!load) return <p className="text-muted-foreground">Reading…</p>;
   return (
     <div
       className={cn(
-        "grid grid-cols-[minmax(0,auto)_minmax(2rem,1fr)_auto_auto] items-center gap-x-2 gap-y-1 py-0.5 text-muted-foreground",
+        // As many meters side by side as fit, all of the same width.
+        "grid grid-cols-[repeat(auto-fit,minmax(5.75rem,1fr))] gap-x-4 gap-y-3",
         paused && "opacity-50",
       )}
     >
       {load.cards.map((c, i) => (
-        <Row key={i} label={c.name} load={c.load} memory={c.memory} />
+        <Meter key={i} label={cardName(c.name)} title={c.name} percent={c.load} memory={c.memory} />
       ))}
-      <Row label="Processor" load={load.cpu} memory={null} />
-      <Row label="Memory" load={null} memory={load.memory} />
+      <Meter label="Processor" percent={load.cpu} />
+      <Meter label="Memory" percent={load.memory && share(load.memory)} memory={load.memory} />
     </div>
   );
 }
 
-/** The bar shows the memory in use, or the load for something without memory. */
-function Row({ label, load, memory }: { label: string; load: number | null; memory: MemoryUse | null }) {
-  if (load == null && memory == null) return null;
-  const filled = memory ? (memory.used_mb / Math.max(1, memory.total_mb)) * 100 : (load ?? 0);
+/** A graphics card's name without the maker, which every card of one PC shares
+ *  and which would leave no room for the model. */
+function cardName(name: string): string {
+  return name.replace(/^(NVIDIA|AMD|Intel(\(R\))?)\s+/i, "").replace(/^(GeForce|Radeon)\s+(?=\S)/i, "");
+}
+
+/** A percentage with a bar, and the memory in use below it. For a graphics card,
+ *  the percentage is how busy it is. */
+function Meter({
+  label,
+  title = label,
+  percent,
+  memory = null,
+}: {
+  label: string;
+  title?: string;
+  percent: number | null;
+  memory?: MemoryUse | null;
+}) {
+  if (percent == null && memory == null) return null;
   return (
-    <div className="col-span-4 grid grid-cols-subgrid items-center">
-      <span className="truncate" title={label}>
-        {label}
-      </span>
-      <span className="h-1 overflow-hidden rounded-full bg-muted">
+    <div className="flex min-w-0 flex-col gap-1">
+      <div className="flex items-baseline gap-2">
+        <span className="min-w-0 flex-1 truncate text-muted-foreground" title={title}>
+          {label}
+        </span>
+        <span className="shrink-0 font-medium tabular-nums">{percent != null && `${Math.round(percent)}%`}</span>
+      </div>
+      <span className="h-1 overflow-hidden rounded-full bg-foreground/10">
         <span
           className="block h-full rounded-full bg-emerald-400"
-          style={{ width: `${Math.min(100, Math.max(0, filled))}%` }}
+          style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }}
         />
       </span>
-      <span className="whitespace-nowrap text-right tabular-nums">{memory && memoryText(memory)}</span>
-      <span className="min-w-8 whitespace-nowrap text-right tabular-nums">
-        {load != null && `${Math.round(load)}%`}
-      </span>
+      {memory && <span className="whitespace-nowrap tabular-nums text-muted-foreground">{memoryText(memory)}</span>}
     </div>
   );
+}
+
+function share({ used_mb, total_mb }: MemoryUse): number {
+  return (used_mb / Math.max(1, total_mb)) * 100;
 }
 
 function memoryText({ used_mb, total_mb }: MemoryUse): string {

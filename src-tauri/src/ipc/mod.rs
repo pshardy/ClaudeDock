@@ -227,6 +227,24 @@ fn is_idle_nag(event: &event_schema::HookEvent) -> bool {
         && event.payload.get("notification_type").and_then(|v| v.as_str()) == Some("idle_prompt")
 }
 
+/// Whether a prompt was written by a program: a message from another agent, a
+/// background task's notification, or the output of a command. Claude Code
+/// submits those the same way as what the user types. Shown as a session's task,
+/// one would be a piece of markup.
+pub fn is_machine_text(prompt: &str) -> bool {
+    const STARTS: [&str; 7] = [
+        "<agent-message",
+        "<cross-session-message",
+        "<task-notification",
+        "<local-command-",
+        "<bash-",
+        "<system-reminder",
+        "Another Claude session sent a message",
+    ];
+    let prompt = prompt.trim_start();
+    STARTS.iter().any(|start| prompt.starts_with(start))
+}
+
 /// The human-readable text a hook carries, per event — what the user asked,
 /// what Claude needs or just said, the question being posed, or why a session
 /// ended. Field names verified against live captured payloads (2026-06-09).
@@ -235,7 +253,7 @@ fn signal_detail(event: &event_schema::HookEvent, tool_name: Option<&str>) -> Op
     let p = &event.payload;
     let text = |key: &str| p.get(key).and_then(|v| v.as_str());
     match event.event.as_str() {
-        "UserPromptSubmit" => text("prompt").and_then(|s| summarize(s, 160)),
+        "UserPromptSubmit" => text("prompt").filter(|s| !is_machine_text(s)).and_then(|s| summarize(s, 160)),
         // Permission requests and the other notification types pass through
         // verbatim. The idle nag never gets here (see `is_idle_nag`).
         "Notification" => text("message").and_then(|s| summarize(s, 160)),
@@ -433,6 +451,10 @@ mod tests {
             Some("fix the bug"),
             "first line only"
         );
+        for machine in ["<agent-message from=\"a1\">\nDone.</agent-message>", "\n<task-notification>x"] {
+            let event = hook_event("UserPromptSubmit", serde_json::json!({ "prompt": machine }));
+            assert_eq!(signal_detail(&event, None), None, "{machine}");
+        }
         let notif = hook_event(
             "Notification",
             serde_json::json!({

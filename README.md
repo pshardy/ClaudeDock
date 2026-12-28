@@ -15,7 +15,7 @@ Claude Dock is a small Windows panel that shows every Claude Code session on you
 - Shows the Claude sessions on your other PCs too, and lets you use them from here. See [Sessions on other PCs](#sessions-on-other-pcs).
 - Lives in the system tray, and can start there without showing the panel. The panel can stay on top of other windows, or not.
 
-To open a Claude terminal in a folder, drag the + button beside Terminals onto that folder in File Explorer. You can also drag a folder from Explorer and drop it anywhere on the dock.
+To open a Claude terminal in a folder, drag the + button onto that folder in File Explorer. You can also click the button and pick a folder, for example one you used recently, or drag a folder from Explorer and drop it anywhere on the dock.
 
 ![Dragging the + button onto a folder in File Explorer opens a Claude terminal in that folder](docs/images/ClaudeDockNewTerminal.gif)
 
@@ -26,6 +26,17 @@ Claude Dock lists every Claude Code session that runs on Windows, wherever it wa
 - Claude in a terminal, including Windows Terminal and the dock's own terminals
 - the Claude Code extension for VS Code
 - Claude in JetBrains Rider's built-in terminal
+
+The dot beside a session shows what it's doing:
+
+| Dot | Meaning |
+|---|---|
+| Amber | It needs you: a question, a permission or a plan to approve |
+| Green | Working |
+| Blue | Running a background task, and you can already type |
+| White | Finished while you were away |
+| Gray | Idle |
+| Red | A dock terminal with no Claude session in it, for example because Claude didn't start |
 
 Clicking a session brings its IDE window or dock terminal to the front. The dock also recognizes Cursor, Windsurf, IntelliJ IDEA, WebStorm, PyCharm, CLion, GoLand, PhpStorm and RubyMine, so clicking should work there too, but those are untested. Sessions in any other program are listed, but clicking them does nothing. That includes Windows Terminal, because it doesn't say which window or tab runs which program.
 
@@ -86,11 +97,11 @@ From then on, `ssh desk` only starts the connection program and doesn't give you
 
 ### Use it
 
-Each PC has its own line below the plan usage:
+Your PCs are listed below the plan usage:
 
-- Click the PC's name to see its jobs and how busy it is, with a bar for each graphics card. The dock measures this only while you have it open and are using this PC.
-- Click the filter button to show only the sessions that run on that PC or have a job there. Click it again to show everything.
-- Click the + button to open a terminal on that PC, in a folder where you've used Claude Code before.
+- Click a PC's name to show only the sessions that run on it or have a job there. Click it again to show everything.
+- Click the arrow beside the name to see that PC's jobs and how busy it is, with a bar for each graphics card. The dock measures this only while you have it open and are using this PC.
+- Click the + button and choose a PC to open a terminal there, in a folder where you've used Claude Code before.
 
 Remote sessions mostly work like local ones. You can rename, mute, close and resume them, and paste images into them. A few things are different:
 
