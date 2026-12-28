@@ -47,7 +47,7 @@ The sessions keep running on their own PC. If the connection drops or you close 
 
 On each PC that you want to reach:
 
-1. Install Claude Dock with `build-and-run.bat`, and turn on **Start at login** in its Settings. The dock runs in your desktop session, so you must be signed in to Windows there. If nobody uses the dock at that PC, turn on **Start in the tray** as well. A hidden panel shows no animation and doesn't measure how busy the PCs are.
+1. Install Claude Dock with `build-and-run.bat`. Let it add its hooks when it asks, because they tell it what each session is doing. Then turn on **Start at login** in its Settings. The dock runs in your desktop session, so you must be signed in to Windows there. If nobody uses the dock at that PC, turn on **Start in the tray** as well. A hidden panel shows no animation and doesn't measure how busy the PCs are.
 2. In Settings, under **Other PCs**, turn on **Let other PCs connect**. It is off by default.
 3. Set up the OpenSSH server of Windows, and allow your SSH key to sign in as the same Windows user that runs the dock. If that user is an administrator, limit the key as described below.
 
@@ -90,7 +90,10 @@ Windows gives an administrator's SSH sign-in full administrator rights, without 
 - Sessions of the same repository are grouped together, whichever PC they run on. The dock compares the repository name at the end of the address of the remote `origin`, or the folder's name if there is no `origin`. A heading names the PC when all its sessions run on one other PC, and shows an icon with two screens when they run on several.
 - You can rename, mute, close and resume remote sessions as usual. Sessions outside a dock terminal, for example in VS Code, are listed, but you can't open them from another PC.
 - While your dock is connected, it shows the notifications for the other PC, and the dock there stays silent. These notifications name only the PC, because Windows keeps them in its notification center.
-- While your dock shows a terminal of the other PC, its plans are answered in the terminal and not in the plan window.
+- A plan is shown in the terminal itself, not in the plan window, and you answer it there.
+- You can paste an image as usual. The dock sends it to the other PC and saves it there for a day, in `%LOCALAPPDATA%\ClaudeDock\pasted`.
+- The media strip shows the images and videos of a remote session. They are loaded from the other PC when you look at them, and nothing is saved here. SVG drawings are left out, because they can hold code.
+- The path of any other file isn't a link in a remote terminal, because the file is on the other PC.
 - A terminal has one size. The PC where you last clicked or typed in it decides that size, and the other one shows it with empty borders.
 
 ### Jobs
@@ -105,12 +108,6 @@ If you use a tool that runs tests, builds or other long work in a queue, it can 
 ### When a PC can't be reached
 
 When a PC can't be reached, its sessions stay in the list, dimmed, with the time of the last contact. The dock keeps trying to connect, and **Reconnect** tries at once. The line of the PC shows the reason, for example an error from SSH.
-
-You can paste an image into a remote session as usual. The dock sends it to the other PC and saves it there for a day, in `%LOCALAPPDATA%\ClaudeDock\pasted`.
-
-The media strip shows the images and videos of a remote session. They are loaded from the other PC when you look at them, and nothing is saved here. SVG drawings are left out, because they can hold code.
-
-The path of any other file isn't a link in a remote terminal, because the file is on the other PC. A plan is shown in the terminal itself, not in the plan window, and you answer it there.
 
 ## Changes to your Claude Code settings
 
