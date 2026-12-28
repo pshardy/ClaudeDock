@@ -4,8 +4,8 @@
 //
 // Every color has a contrast of at least 5:1 against the panel's background,
 // its cards and a highlighted row, so the PC's name is readable in it. Each one
-// is also clearly apart from the colors that stand for a state: green, sky blue,
-// amber, red and slate.
+// is also clearly apart from the near-white of this PC's name, and from the
+// colors that stand for a state: green, sky blue, amber, red and slate.
 
 export const PC_COLORS = {
   violet: "#b79dfb",
@@ -13,7 +13,7 @@ export const PC_COLORS = {
   blue: "#6f8dff",
   lime: "#b5cf4a",
   magenta: "#d86cf0",
-  sand: "#cdb89a",
+  orange: "#e5853f",
 } as const;
 
 export type PcColor = keyof typeof PC_COLORS;
