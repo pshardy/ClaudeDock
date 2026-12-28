@@ -608,7 +608,9 @@ export function XtermPane({
 
   return (
     <div
-      className={selected ? `relative min-h-0 flex-1 ${look.padding}` : "hidden"}
+      // Clipped, because a new terminal has 80x24 characters until the first fit.
+      // In a smaller window, that would give the whole page scrollbars for a moment.
+      className={selected ? `relative min-h-0 flex-1 overflow-clip ${look.padding}` : "hidden"}
       onPointerDownCapture={takeSize}
       onKeyDownCapture={takeSize}
     >
