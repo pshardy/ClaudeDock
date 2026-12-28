@@ -73,7 +73,7 @@ export function PcStrip() {
           <span className="min-w-0 flex-1 truncate leading-6">{hint}</span>
         ) : (
           // Very many PCs scroll in here instead of pushing the sessions away.
-          <div className="flex max-h-[20vh] min-w-0 flex-1 flex-wrap items-center gap-1 overflow-y-auto py-px">
+          <div className="-m-2 flex max-h-[20vh] min-w-0 flex-1 flex-wrap items-center gap-1 overflow-y-auto p-2">
             {entries.map((e) => (
               <PcChip key={e.id} entry={e} alone={pcs.length === 0} />
             ))}
@@ -98,6 +98,8 @@ export function PcStrip() {
 function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
   const { id, name, pc, color, jobs, live } = entry;
   const filtering = useRemote((s) => s.filter === id);
+  /** The list shows only the sessions of another PC than this one. */
+  const filteredOut = useRemote((s) => s.filter !== null && s.filter !== id);
   const toggleFilter = useRemote((s) => s.toggleFilter);
   const open = useRemote((s) => s.open === id);
   const setOpen = useRemote((s) => s.setOpen);
@@ -109,6 +111,7 @@ function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
   const away = pc != null && pc.status !== "connected";
   const lost = pc?.status === "unreachable";
 
+  const glow = color ?? "var(--foreground)";
   const details = `Click to ${open ? "hide" : "show"} its jobs and how busy it is`;
   const title = [
     pc ? name : `${name} (this PC)`,
@@ -130,10 +133,20 @@ function PcChip({ entry, alone }: { entry: Entry; alone: boolean }) {
   return (
     <span
       className={cn(
-        "inline-flex h-5 min-w-0 max-w-full items-center gap-1.5 rounded-full border pl-2 transition-colors",
-        filtering ? "border-foreground/60" : "border-border",
+        "inline-flex h-5 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-border pl-2 transition",
         open && "bg-accent",
+        filteredOut && "opacity-50 hover:opacity-100",
       )}
+      // A filter that was turned on by accident must be hard to miss.
+      style={
+        filtering
+          ? {
+              borderColor: glow,
+              backgroundColor: `color-mix(in srgb, ${glow} 22%, transparent)`,
+              boxShadow: `0 0 10px color-mix(in srgb, ${glow} 45%, transparent)`,
+            }
+          : undefined
+      }
     >
       <button
         type="button"
