@@ -26,9 +26,10 @@
 //     remains on it.
 // The state is the dot at the left. The "Status names" setting decides which
 // states are also written out, by default only "Needs you". A row that needs you
-// has an amber background. The name of an idle session is dimmer than
-// the others. The icon of the program that the session runs in follows the
-// name, except for a dock terminal, where most sessions run.
+// has no background of its own, because a filled row is the one whose terminal
+// is open. The name of an idle session is dimmer than the others. The icon of
+// the program that the session runs in follows the name, except for a dock
+// terminal, where most sessions run.
 // "Recently ended" tombstones render dimmed with "ended Xm" in place of the
 // time; they stay clickable (the IDE window may still be open) but lose the mute
 // menu.
@@ -243,7 +244,6 @@ export function SessionRow({
   const named = useSettings((s) =>
     (s.settings?.namedStates ?? ["waiting"]).some((x) => x === session.activity),
   );
-  const needsYou = !ended && !away && session.activity === "waiting";
 
   const tooltip = [
     ended || away ? null : state.hint,
@@ -417,19 +417,16 @@ export function SessionRow({
         }
       }}
       title={tooltip}
-      className={cn(
-        rowClass({
-          clickable,
-          focusable: clickable || reorder != null,
-          selected,
-          // Muted and ended rows read as dialed-down at a glance.
-          dimmed: session.muted || ended || away,
-          remote: remote != null,
-          movable: reorder != null,
-          dragging: reorder?.dragging ?? false,
-        }),
-        needsYou && "bg-amber-400/10",
-      )}
+      className={rowClass({
+        clickable,
+        focusable: clickable || reorder != null,
+        selected,
+        // Muted and ended rows read as dialed-down at a glance.
+        dimmed: session.muted || ended || away,
+        remote: remote != null,
+        movable: reorder != null,
+        dragging: reorder?.dragging ?? false,
+      })}
     >
       {remote && <PcEdge color={remote.mark.color} />}
       <StatusDot {...dot} />
